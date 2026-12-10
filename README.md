@@ -161,9 +161,10 @@ cargo test --locked --workspace -- --test-threads=1
 3. 페어링 링크 QR 코드 표시.
 4. Mac에서 화면 캡처·펜 입력과 유선/무선 연결을 실기기로 검증하고 메뉴 막대 UI와 앱 패키징 개발.
 5. iPadOS 16.5 실기기에서 계정 로그인·USB 유선 모드 검증.
-6. 확장(가상) 디스플레이와 외부 네트워크용 선택적 릴레이.
+6. 운영 서버 구축: [docs/server-deployment.md](docs/server-deployment.md) 계획에 따라 센터 배포·백업·모니터링 적용.
+7. 확장(가상) 디스플레이와 외부 네트워크용 선택적 릴레이.
 
-자세한 제품 정의는 [docs/PRODUCT.md](docs/PRODUCT.md)를 참고하세요.
+자세한 제품 정의는 [docs/PRODUCT.md](docs/PRODUCT.md), 연결·인증 구조는 [docs/connection-plan.md](docs/connection-plan.md), 운영 서버 구축 절차는 [docs/server-deployment.md](docs/server-deployment.md)를 참고하세요.
 
 ### 앱 아이콘
 
