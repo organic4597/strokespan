@@ -1,12 +1,14 @@
 # StrokeSpan
 
-<img src="assets/strokespan.svg" alt="아이보리 바탕에 화면 경계를 건너는 먹색 붓 획" width="104" height="104">
-
 **iPad에서 데스크톱 화면을 보며 Apple Pencil로 그리세요.**
 
-StrokeSpan은 같은 네트워크에서 기존 모니터를 iPad로 복제하고, 펜 입력을 데스크톱 앱으로 보냅니다. Windows 호스트와 iPad 연결은 실기기에서 확인했으며, macOS 호스트는 개발 중입니다.
+<img src="assets/connection.svg" alt="데스크톱 모니터와 iPad를 한 획으로 이은 연결 개념도" width="900" height="300">
 
-[연결하기](#빌드와-실행) · [iPad 앱 설치](#ipad-앱) · [개발 로드맵](#다음-작업) · [CI 실행 기록](https://github.com/organic4597/strokespan/actions/workflows/ci.yml)
+StrokeSpan은 같은 네트워크에서 데스크톱 화면을 iPad로 복제합니다. 그림은 데스크톱 앱에서 작업하고, Apple Pencil 입력은 iPad에서 보냅니다.
+
+**Windows + iPadOS 16.5에서 화면 표시와 펜 드래그를 확인했습니다.** macOS 호스트는 CI를 통과했으며, 화면 캡처와 입력은 Mac 실기기에서 검증할 예정입니다.
+
+[Windows에서 연결하기](#windows에서-연결하기) · [iPad 앱 빌드·설치](#ipad-앱-빌드설치) · [개발 로드맵](#다음-작업) · [CI 실행 기록](https://github.com/organic4597/strokespan/actions/workflows/ci.yml)
 
 ## 지원 상태
 
@@ -22,40 +24,41 @@ macOS는 화면 기록(Screen Recording)과 손쉬운 사용(Accessibility) 권�
 
 현재 macOS 백엔드는 CLI입니다. iPad 앱과 프로토콜은 두 플랫폼이 동일합니다.
 
-## 저장소 구조
+현재 연결 방식은 **LAN 화면 복제**입니다. USB, 가상 모니터를 통한 화면 확장, 외부 네트워크 접속은 개발 계획에 있습니다.
 
-```
-src/
-  main.rs, host.rs      실행 진입점과 CLI
-  protocol.rs           펜 샘플 검증, 좌표 변환, 스트로크 상태
-  session.rs            TLS/WSS 서버, 토큰 인증, 단일 클라이언트, 캡처 페이싱
-  desktop/
-    mod.rs              플랫폼 공통 Monitor 정의
-    windows.rs          GDI 캡처, 합성 펜, SendInput 클릭
-    macos.rs            Quartz 캡처, CGEvent 주입
-tests/                  프로토콜·세션·캡처·입력 주입 테스트
-ipad/                   SwiftUI iPad 앱과 IPA 빌드 스크립트
-docs/PRODUCT.md         제품 정의와 원칙
-.github/workflows/      CI와 릴리스
-```
+## Windows에서 연결하기
 
-## 빌드와 실행
+Rust stable, [iPad 앱](#ipad-앱-빌드설치), 두 기기가 접속할 수 있는 로컬 네트워크가 필요합니다.
 
-Rust stable이 필요합니다.
+1. Windows에서 `ipconfig`로 LAN IPv4 주소를 확인합니다.
+2. 저장소 루트에서 다음 명령을 실행합니다. `192.168.1.50`과 `1`을 PC 주소와 연결할 모니터 번호로 바꾸세요.
 
 ```powershell
-cargo test --locked
 cargo run --release --locked -- --list-monitors
-cargo run --release --locked -- --listen 192.168.1.18:45902
+cargo run --release --locked -- --listen 192.168.1.50:45902 --monitor 1
 ```
 
-호스트는 시작할 때 페어링 링크를 한 줄 출력합니다.
+3. 호스트가 출력한 `wss://` 페어링 링크 전체를 iPad 앱에 붙여넣고 **Connect**를 누릅니다. 호스트를 다시 시작하면 새 링크를 사용합니다.
 
-```
-wss://192.168.1.18:45902/session#<인증서 SHA-256>.<토큰>
+## iPad 앱 빌드·설치
+
+Windows에서 Swift, LLVM, Python 3, Windows IPA Builder와 iPhoneOS 16.5 SDK를 준비한 뒤 실행합니다.
+
+```powershell
+Set-Location ipad
+powershell -ExecutionPolicy Bypass -File .\build-ipa.ps1 -Builder "C:\tools\WindowsIPABuilder"
 ```
 
-iPad 앱에 그대로 붙여넣으면 연결됩니다. `--listen`에는 이 PC의 실제 LAN IPv4 주소나 `127.0.0.1`만 넣을 수 있습니다.
+결과물은 `ipad/build/PencilDisplay.ipa`입니다. 기존 Swift 링커가 iOS 링크를 거부하면 첫 실행에 `-FixLinker`를 추가합니다. TrollStore에서 IPA 파일을 열어 설치합니다. **iPadOS 16.5(20F66)에서 이전 빌드를 설치해 확인했습니다.** 현재 빌드의 최소 OS는 16.0입니다.
+
+> TrollStore를 사용하는 검증 기기는 iPadOS 16.5에 유지합니다.
+
+| 입력 모드 | Apple Pencil | 손가락 |
+| --- | --- | --- |
+| **Pen** | 그리기·드래그 | 무시 |
+| **Tap** | 그리기·드래그 | 한 손가락 탭으로 좌클릭, 두 손가락 탭으로 우클릭 |
+
+## 호스트 옵션
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
@@ -88,40 +91,23 @@ iPad 앱에 그대로 붙여넣으면 연결됩니다. `--listen`에는 이 PC�
 - **검은 화면**: 모니터 번호가 맞는지 `--list-monitors`로 확인합니다. macOS는 화면 기록 권한도 확인합니다.
 - **펜은 그려지는데 클릭이 안 됨**: 클릭은 손 모드에서만 동작합니다. 관리자 권한 앱에는 UIPI 때문에 입력이 전달되지 않습니다.
 
-## iPad 앱
+## 개발
 
-`ipad/PencilDisplay`는 SwiftUI 앱입니다. 화면은 두 가지 입력 모드를 가집니다.
+| 위치 | 역할 |
+| --- | --- |
+| [`src/desktop/`](src/desktop/) | Windows·macOS 화면 캡처와 입력 주입 |
+| [`src/host.rs`](src/host.rs), [`src/session.rs`](src/session.rs) | 호스트 CLI와 WSS 스트리밍 |
+| [`src/protocol.rs`](src/protocol.rs) | 입력 검증과 데스크톱 좌표 변환 |
+| [`ipad/`](ipad/) | SwiftUI 앱과 IPA 빌드 스크립트 |
+| [`tests/`](tests/) | 프로토콜·세션·Windows 캡처와 입력 테스트 |
 
-- **펜 모드**: 펜으로 그리기·드래그, 손가락은 무시(손바닥 거부).
-- **손 모드**: 한 손가락 탭 = 좌클릭, 두 손가락 탭 = 우클릭. 펜은 계속 그리기.
-
-빌드는 Windows에서 크로스 컴파일합니다.
-
-```powershell
-Set-Location ipad
-powershell -ExecutionPolicy Bypass -File .\build-ipa.ps1 -FixLinker
+```text
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -- --test-threads=1
 ```
 
-결과물은 `ipad/build/PencilDisplay.ipa`입니다. `-FixLinker`는 Swift for Windows의 오래된 `ld64.lld`를 LLVM 것으로 한 번만 바꾸는 옵션입니다. `-MinOs 15.0`으로 최소 버전을 낮출 수 있지만, 이 툴체인의 하한은 iOS 16.0입니다(그 아래는 `_swift_FORCE_LOAD_$_swiftCompatibility56` 미해결).
-
-### TrollStore로 설치
-
-TrollStore로 ad-hoc 서명 `.ipa`를 설치하므로 개발자 계정과 프로비저닝 프로파일이 필요 없습니다.
-
-| iPadOS | TrollStore | 비고 |
-| --- | --- | --- |
-| 15.5 – 16.6.1 | 지원 | 현재 검증된 기기: 16.5 (20F66) |
-| 16.7 RC (20H18) | 지원 | |
-| 16.7.x 정식 / 17.0 이상 | 미지원 | TrollStore 설치 불가 |
-
-> **iPadOS를 업데이트하지 마세요.** 16.6.1 이하가 서명 해제되어 재설치가 불가능하고, TrollStore 2.1.1의 지원도 16.6.1에서 끝납니다.
-
-## CI/CD
-
-- `.github/workflows/ci.yml`: `windows-latest`와 `macos-latest`에서 `fmt --check`, `clippy -D warnings`, `test`.
-- `.github/workflows/release.yml`: `v*` 태그 푸시 시 Windows x64, macOS arm64/x64 바이너리를 빌드해 GitHub Release에 첨부.
-
-macOS 백엔드는 Windows 개발 PC에서 컴파일할 수 없으므로(macOS용 C 툴체인 부재), CI의 macOS 러너가 유일한 컴파일 검증 경로입니다.
+[CI](.github/workflows/ci.yml)는 Windows와 macOS에서 이 검사를 실행합니다. [릴리스 워크플로](.github/workflows/release.yml)는 `v*` 태그에서 Windows x64, macOS arm64/x64 CLI 바이너리를 패키징합니다. IPA는 위의 별도 빌드 절차를 사용합니다.
 
 ## 다음 작업
 
@@ -136,7 +122,7 @@ macOS 백엔드는 Windows 개발 PC에서 컴파일할 수 없으므로(macOS�
 
 ### 앱 아이콘
 
-[SVG 원본](assets/strokespan.svg)은 종이를 닮은 아이보리 바탕과 한 획으로 구성했습니다. 획이 화면 테두리의 열린 부분을 가로지르는 형태는 기기 사이로 펜 입력을 보내는 동작을 나타냅니다. iPad는 화면 전체를 채우고, Mac 아이콘은 Dock에서 모양이 읽히도록 투명 여백을 둡니다.
+[SVG 원본](assets/strokespan.svg)은 아이보리 바탕에 열린 타원과 먹색 획을 담았습니다. 직선과 모서리를 없애 작은 크기에서도 붓 획의 곡선이 먼저 보이게 했습니다. Mac 아이콘은 Dock에서 모양이 읽히도록 투명 여백을 둡니다.
 
 - iPad: Windows IPA 빌드와 Xcode용 AppIcon에 적용했습니다.
 - Mac: [StrokeSpan.icns](assets/StrokeSpan.icns)를 준비했습니다. Mac에서 앱을 패키징할 때 `Contents/Resources`에 넣고 `Info.plist`의 `CFBundleIconFile`을 `StrokeSpan.icns`로 설정합니다.

@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
   <title>StrokeSpan</title>
-  <desc>An ink stroke passes through the open edge of a screen on ivory paper.</desc>
+  <desc>A brush stroke curves through an open oval on ivory paper.</desc>
   <path fill="#f5edda" d="M0 0h1024v1024H0z"/>
-  <path fill="none" stroke="#3f372c" stroke-linecap="round" stroke-width="48"
-        d="M749 541v103a64 64 0 0 1-64 64H273a64 64 0 0 1-64-64V373a64 64 0 0 1 64-64h412a64 64 0 0 1 64 64v25"/>
+  <path fill="none" stroke="#3f372c" stroke-linecap="round" stroke-width="44"
+        d="M793 544c-18 116-132 197-285 197-166 0-286-105-286-230 0-130 123-230 290-230 115 0 214 49 258 120"/>
   <path fill="#211e19"
-        d="M137 584c58-26 127-29 195-9 79 24 142 22 201-19 49-34 91-85 154-106
-           63-22 128-17 201 13-65-9-115 3-163 31-58 33-95 97-158 126-79 37-149 25-249-15
-           -57-24-116-30-181-21z"/>
+        d="M139 580c61-42 128-39 202-13 74 26 139 27 198-17 54-41 90-91 152-108
+           75-22 138-5 199 25-73-12-122 0-170 28-57 33-93 93-157 124-74 36-146 22-238-18
+           -63-27-122-34-186-21z"/>
 </svg>
