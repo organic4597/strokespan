@@ -1,0 +1,484 @@
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use futures_util::{SinkExt, StreamExt};
+use jpeg_encoder::{ColorType, Encoder};
+use pencil_display::protocol::{DisplayRect, PenPhase, PixelPen};
+use pencil_display::session::{
+    BoundSessionServer, FrameSource, PenSink, SESSION_PATH, SessionBackend, SessionServerOptions,
+};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
+use tokio_tungstenite::{WebSocketStream, client_async};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct TestFrameSource {
+    counter: u8,
+}
+
+impl FrameSource for TestFrameSource {
+    fn next_jpeg(&mut self) -> Result<Option<Vec<u8>>> {
+        self.counter = self.counter.wrapping_add(1);
+        let mut pixels = vec![0u8; 16 * 16 * 4];
+        for chunk in pixels.as_chunks_mut::<4>().0 {
+            chunk[0] = self.counter;
+            chunk[1] = 128;
+            chunk[2] = 200;
+            chunk[3] = 255;
+        }
+        let mut frame = Vec::new();
+        Encoder::new(&mut frame, 80).encode(&pixels, 16, 16, ColorType::Bgra)?;
+        Ok(Some(frame))
+    }
+}
+
+struct RecordingPenSink {
+    events: Arc<Mutex<Vec<PixelPen>>>,
+    notify: Arc<Notify>,
+}
+
+impl PenSink for RecordingPenSink {
+    fn inject(&mut self, pen: PixelPen) -> Result<()> {
+        self.events.lock().unwrap().push(pen);
+        self.notify.notify_waiters();
+        Ok(())
+    }
+}
+
+struct TestBackend {
+    events: Arc<Mutex<Vec<PixelPen>>>,
+    notify: Arc<Notify>,
+}
+
+impl TestBackend {
+    fn new() -> Self {
+        Self {
+            events: Arc::new(Mutex::new(Vec::new())),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl SessionBackend for TestBackend {
+    fn open_capture(&self, _display: DisplayRect) -> Result<Box<dyn FrameSource>> {
+        Ok(Box::new(TestFrameSource { counter: 0 }))
+    }
+
+    fn open_pen(&self) -> Result<Box<dyn PenSink>> {
+        Ok(Box::new(RecordingPenSink {
+            events: Arc::clone(&self.events),
+            notify: Arc::clone(&self.notify),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct PinnedFingerprintVerifier {
+    expected_fingerprint: String,
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl PinnedFingerprintVerifier {
+    fn new(expected_fingerprint: &str) -> Self {
+        let provider = ClientConfig::builder().crypto_provider().clone();
+        Self {
+            expected_fingerprint: expected_fingerprint.to_owned(),
+            algs: provider.signature_verification_algorithms,
+        }
+    }
+}
+
+impl ServerCertVerifier for PinnedFingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let digest = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
+        let actual = digest
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        if actual == self.expected_fingerprint {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(format!(
+                "certificate fingerprint mismatch: expected {}, got {actual}",
+                self.expected_fingerprint
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+struct TestServer {
+    addr: SocketAddr,
+    fingerprint: String,
+    token: String,
+    handle: axum_server::Handle<SocketAddr>,
+    task: tokio::task::JoinHandle<Result<()>>,
+    backend: Arc<TestBackend>,
+}
+
+impl TestServer {
+    async fn start() -> Self {
+        let backend = Arc::new(TestBackend::new());
+        let display = DisplayRect::new(-1920, 0, 0, 1080).unwrap();
+        let options = SessionServerOptions::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            display,
+            Duration::from_millis(20),
+        );
+        let bound = BoundSessionServer::bind(options, Arc::clone(&backend) as Arc<_>).unwrap();
+        let addr = bound.address();
+        let fingerprint = bound.fingerprint().to_owned();
+        let token = bound.token().to_owned();
+        let handle = bound.handle();
+        let task = tokio::spawn(async move { bound.serve().await });
+        // Ensure accept loop is listening before clients connect.
+        timeout(TEST_TIMEOUT, handle.listening())
+            .await
+            .expect("server listening timeout")
+            .expect("server bound address");
+        Self {
+            addr,
+            fingerprint,
+            token,
+            handle,
+            task,
+            backend,
+        }
+    }
+
+    async fn connect_tls(&self) -> TlsStream<TcpStream> {
+        let mut config = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedFingerprintVerifier::new(
+                &self.fingerprint,
+            )))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let connector = TlsConnector::from(Arc::new(config));
+        let tcp = timeout(TEST_TIMEOUT, TcpStream::connect(self.addr))
+            .await
+            .expect("tcp connect timeout")
+            .expect("tcp connect");
+        let server_name = ServerName::from(self.addr.ip());
+        let tls = timeout(TEST_TIMEOUT, connector.connect(server_name, tcp))
+            .await
+            .expect("tls handshake timeout")
+            .expect("tls handshake");
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            Some(b"http/1.1".as_slice()),
+            "server should negotiate HTTP/1.1 for WebSocket compatibility"
+        );
+        tls
+    }
+
+    async fn connect_ws(
+        &self,
+        bearer_token: Option<&str>,
+    ) -> std::result::Result<
+        (
+            WebSocketStream<TlsStream<TcpStream>>,
+            tokio_tungstenite::tungstenite::handshake::client::Response,
+        ),
+        WsError,
+    > {
+        let tls = self.connect_tls().await;
+        let url = format!("wss://{}{SESSION_PATH}", self.addr);
+        let mut request = url.into_client_request().unwrap();
+        if let Some(token) = bearer_token {
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+            );
+        }
+        timeout(TEST_TIMEOUT, client_async(request, tls))
+            .await
+            .expect("websocket handshake timeout")
+    }
+
+    async fn wait_for_pen_events(&self, expected_count: usize) -> Vec<PixelPen> {
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                let notified = self.backend.notify.notified();
+                {
+                    let guard = self.backend.events.lock().unwrap();
+                    if guard.len() >= expected_count {
+                        return guard.clone();
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for pen events")
+    }
+
+    async fn shutdown(self) {
+        self.handle.shutdown();
+        let _ = timeout(TEST_TIMEOUT, self.task).await;
+    }
+}
+
+async fn next_jpeg_frame(ws: &mut WebSocketStream<TlsStream<TcpStream>>) -> Vec<u8> {
+    timeout(TEST_TIMEOUT, async {
+        while let Some(message) = ws.next().await {
+            match message.expect("ws receive error") {
+                WsMessage::Binary(bytes) => return bytes.to_vec(),
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+                other => panic!("expected binary JPEG frame, got {other:?}"),
+            }
+        }
+        panic!("stream ended before JPEG frame arrived");
+    })
+    .await
+    .expect("timed out waiting for first JPEG frame")
+}
+
+fn assert_valid_jpeg(bytes: &[u8]) {
+    assert!(
+        bytes.len() > 4,
+        "JPEG frame too short: {} bytes",
+        bytes.len()
+    );
+    assert_eq!(&bytes[..2], &[0xFF, 0xD8], "missing JPEG SOI marker");
+    assert_eq!(
+        &bytes[bytes.len() - 2..],
+        &[0xFF, 0xD9],
+        "missing JPEG EOI marker"
+    );
+}
+
+#[tokio::test]
+async fn plain_https_without_auth_returns_401() {
+    let server = TestServer::start().await;
+    let mut tls = server.connect_tls().await;
+    let req = format!(
+        "GET {SESSION_PATH} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        server.addr
+    );
+    timeout(TEST_TIMEOUT, tls.write_all(req.as_bytes()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut response = Vec::new();
+    timeout(TEST_TIMEOUT, tls.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(
+        text.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+        "unexpected HTTPS response: {text}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn wrong_token_websocket_upgrade_returns_401() {
+    let server = TestServer::start().await;
+    let err = server
+        .connect_ws(Some("00000000000000000000000000000000"))
+        .await
+        .expect_err("wrong token must be rejected");
+    match err {
+        WsError::Http(response) => assert_eq!(response.status(), StatusCode::UNAUTHORIZED),
+        other => panic!("expected HTTP 401 response, got {other:?}"),
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn valid_session_streams_jpeg_rejects_second_client_and_allows_reconnect() {
+    let server = TestServer::start().await;
+
+    // 1. Valid client connects and receives 101 + valid JPEG frame.
+    let (mut client1, response1) = server
+        .connect_ws(Some(&server.token))
+        .await
+        .expect("valid client should upgrade");
+    assert_eq!(response1.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let first_frame = next_jpeg_frame(&mut client1).await;
+    assert_valid_jpeg(&first_frame);
+
+    // 2. Heartbeat Ping receives Pong while streaming.
+    client1
+        .send(WsMessage::Ping(b"hb".as_slice().into()))
+        .await
+        .unwrap();
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            match client1.next().await.unwrap().unwrap() {
+                WsMessage::Pong(payload) if payload.as_ref() == b"hb" => break,
+                WsMessage::Binary(_) => continue,
+                other => panic!("unexpected message while awaiting pong: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Pong");
+
+    // 3. Second concurrent client with valid token is rejected with 409 Conflict.
+    let err = server
+        .connect_ws(Some(&server.token))
+        .await
+        .expect_err("second concurrent client must be rejected");
+    match err {
+        WsError::Http(response) => assert_eq!(response.status(), StatusCode::CONFLICT),
+        other => panic!("expected HTTP 409 Conflict, got {other:?}"),
+    }
+
+    // 4. Pen input flows through and abrupt disconnect releases contact.
+    client1
+        .send(WsMessage::Text(
+            r#"{"phase":"down","x":1.0,"y":0.0,"pressure":0.5,"tilt_x":-15.0,"tilt_y":10.0}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+    client1
+        .send(WsMessage::Text(
+            r#"{"phase":"move","x":0.5,"y":0.5,"pressure":0.75,"tilt_x":-5.0,"tilt_y":5.0}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let events = server.wait_for_pen_events(2).await;
+    assert_eq!(events[0].phase, PenPhase::Down);
+    assert_eq!((events[0].x, events[0].y, events[0].pressure), (-1, 0, 512));
+    assert_eq!(events[1].phase, PenPhase::Move);
+
+    // Disconnect without sending "up".
+    client1.close(None).await.unwrap();
+    drop(client1);
+
+    // Server must inject synthetic PenPhase::Up on disconnect.
+    let events = server.wait_for_pen_events(3).await;
+    assert_eq!(events[2].phase, PenPhase::Up);
+    assert_eq!(events[2].pressure, 0);
+    assert_eq!((events[2].x, events[2].y), (events[1].x, events[1].y));
+
+    // 5. After disconnect, a new client can reconnect and receive a JPEG frame.
+    let mut reconnected = None;
+    for _ in 0..20 {
+        match server.connect_ws(Some(&server.token)).await {
+            Ok((ws, response)) => {
+                assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+                reconnected = Some(ws);
+                break;
+            }
+            Err(WsError::Http(response)) if response.status() == StatusCode::CONFLICT => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(other) => panic!("unexpected reconnect error: {other:?}"),
+        }
+    }
+    let mut client2 = reconnected.expect("reconnect should succeed after first client closes");
+    let reconnect_frame = next_jpeg_frame(&mut client2).await;
+    assert_valid_jpeg(&reconnect_frame);
+
+    client2.close(None).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_pen_payload_closes_session_and_releases_slot() {
+    let server = TestServer::start().await;
+    let (mut client1, response) = server.connect_ws(Some(&server.token)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let _ = next_jpeg_frame(&mut client1).await;
+
+    // Out-of-range x (1.5) should terminate the session.
+    client1
+        .send(WsMessage::Text(
+            r#"{"phase":"down","x":1.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+    // Drain until the server closes the connection.
+    timeout(TEST_TIMEOUT, async {
+        while let Some(Ok(msg)) = client1.next().await {
+            if matches!(msg, WsMessage::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("server should close session on invalid pen payload");
+    drop(client1);
+
+    // Slot should be freed for a new connection.
+    let mut reconnected = None;
+    for _ in 0..20 {
+        match server.connect_ws(Some(&server.token)).await {
+            Ok((ws, _)) => {
+                reconnected = Some(ws);
+                break;
+            }
+            Err(WsError::Http(response)) if response.status() == StatusCode::CONFLICT => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(other) => panic!("unexpected reconnect error: {other:?}"),
+        }
+    }
+    let mut client2 =
+        reconnected.expect("slot should be released after invalid payload disconnect");
+    assert_valid_jpeg(&next_jpeg_frame(&mut client2).await);
+
+    client2.close(None).await.unwrap();
+    server.shutdown().await;
+}
+
+#[test]
+fn rejects_public_listen_address() {
+    let backend = Arc::new(TestBackend::new());
+    let display = DisplayRect::new(0, 0, 1920, 1080).unwrap();
+    let options = SessionServerOptions::new(
+        SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 45902),
+        display,
+        Duration::from_millis(40),
+    );
+    assert!(BoundSessionServer::bind(options, backend).is_err());
+}

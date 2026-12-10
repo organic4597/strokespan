@@ -1,0 +1,5 @@
+/target/
+/ipad/build/
+/ipad/PencilDisplay.xcodeproj/xcuserdata/
+*.ipa
+.DS_Store

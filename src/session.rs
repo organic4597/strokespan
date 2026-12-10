@@ -1,0 +1,311 @@
+use std::net::{SocketAddr, SocketAddrV4, TcpListener};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::extract::ws::{
+    Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
+};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Router, routing::get};
+use axum_server::Handle;
+use axum_server::accept::NoDelayAcceptor;
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use futures_util::{SinkExt, StreamExt};
+use rcgen::CertifiedKey;
+use subtle::ConstantTimeEq;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use crate::protocol::{DisplayRect, PenSample, PixelPen, Stroke};
+
+pub const SESSION_PATH: &str = "/session";
+const INPUT_LIMIT: usize = 512;
+pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+const SLEEP_SLICE: Duration = Duration::from_millis(50);
+
+pub trait FrameSource {
+    /// Returns an encoded frame, or `None` when the display has not changed.
+    fn next_jpeg(&mut self) -> Result<Option<Vec<u8>>>;
+}
+
+pub trait PenSink {
+    fn inject(&mut self, pen: PixelPen) -> Result<()>;
+}
+
+pub trait SessionBackend: Send + Sync + 'static {
+    fn open_capture(&self, display: DisplayRect) -> Result<Box<dyn FrameSource>>;
+    fn open_pen(&self) -> Result<Box<dyn PenSink>>;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SessionServerOptions {
+    pub listen: SocketAddrV4,
+    pub display: DisplayRect,
+    pub interval: Duration,
+    pub client_timeout: Duration,
+    pub write_timeout: Duration,
+}
+
+impl SessionServerOptions {
+    pub fn new(listen: SocketAddrV4, display: DisplayRect, interval: Duration) -> Self {
+        Self {
+            listen,
+            display,
+            interval,
+            client_timeout: DEFAULT_CLIENT_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SessionConfig {
+    token: Arc<str>,
+    slot: Arc<Semaphore>,
+    display: DisplayRect,
+    interval: Duration,
+    client_timeout: Duration,
+    write_timeout: Duration,
+    backend: Arc<dyn SessionBackend>,
+}
+
+pub struct BoundSessionServer {
+    address: SocketAddr,
+    fingerprint: String,
+    token: String,
+    handle: Handle<SocketAddr>,
+    server: axum_server::Server<SocketAddr, RustlsAcceptor<NoDelayAcceptor>>,
+    router: Router,
+}
+
+impl BoundSessionServer {
+    pub fn bind(options: SessionServerOptions, backend: Arc<dyn SessionBackend>) -> Result<Self> {
+        let ip = options.listen.ip();
+        ensure!(
+            ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+            "use the specific LAN IPv4 address of this computer or 127.0.0.1"
+        );
+        let listener = TcpListener::bind(options.listen)
+            .with_context(|| format!("listen on {}", options.listen))?;
+        listener
+            .set_nonblocking(true)
+            .context("configure non-blocking listener")?;
+        let (tls, fingerprint) = session_certificate(&ip.to_string())?;
+        let address = listener.local_addr()?;
+        let token = Uuid::new_v4().simple().to_string();
+        let config = SessionConfig {
+            token: Arc::from(token.as_str()),
+            slot: Arc::new(Semaphore::new(1)),
+            display: options.display,
+            interval: options.interval,
+            client_timeout: options.client_timeout,
+            write_timeout: options.write_timeout,
+            backend,
+        };
+        let router = Router::new()
+            .route(SESSION_PATH, get(upgrade))
+            .with_state(config);
+        let handle = Handle::new();
+        let acceptor = RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor::new());
+        let server = axum_server::from_tcp(listener)?
+            .acceptor(acceptor)
+            .handle(handle.clone());
+        Ok(Self {
+            address,
+            fingerprint,
+            token,
+            handle,
+            server,
+            router,
+        })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn pairing_link(&self) -> String {
+        format!(
+            "wss://{}{SESSION_PATH}#{}.{}",
+            self.address, self.fingerprint, self.token
+        )
+    }
+
+    pub fn handle(&self) -> Handle<SocketAddr> {
+        self.handle.clone()
+    }
+
+    pub async fn serve(self) -> Result<()> {
+        self.server.serve(self.router.into_make_service()).await?;
+        Ok(())
+    }
+}
+
+fn session_certificate(ip: &str) -> Result<(RustlsConfig, String)> {
+    let CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![ip.into()])?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, cert.der());
+    let fingerprint = digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+        )?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok((RustlsConfig::from_config(Arc::new(config)), fingerprint))
+}
+
+async fn upgrade(
+    State(config): State<SessionConfig>,
+    headers: HeaderMap,
+    socket: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if !token.is_some_and(|value| bool::from(value.as_bytes().ct_eq(config.token.as_bytes()))) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let socket = match socket {
+        Ok(socket) => socket,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let Ok(permit) = config.slot.clone().try_acquire_owned() else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    socket
+        .max_frame_size(INPUT_LIMIT)
+        .max_message_size(INPUT_LIMIT)
+        .on_upgrade(move |socket| stream(socket, config, permit))
+}
+
+async fn stream(socket: WebSocket, config: SessionConfig, _permit: OwnedSemaphorePermit) {
+    let (frame_tx, mut frames) = watch::channel(None);
+    let (input, input_rx) = mpsc::channel(64);
+    let display = config.display;
+    let client_timeout = config.client_timeout;
+    let write_timeout = config.write_timeout;
+    let pen_backend = Arc::clone(&config.backend);
+    let capture = tokio::task::spawn_blocking(move || capture_frames(config, frame_tx));
+    let mut pen =
+        tokio::task::spawn_blocking(move || inject_samples(pen_backend, display, input_rx));
+    let (mut writer, mut reader) = socket.split();
+
+    let pen_finished = tokio::select! {
+        result = &mut pen => {
+            log_worker("Pen", result);
+            true
+        }
+        _ = async {
+            while frames.changed().await.is_ok() {
+                let frame = frames.borrow_and_update().clone();
+                if let Some(frame) = frame
+                    && !matches!(
+                        timeout(write_timeout, writer.send(Message::Binary(frame))).await,
+                        Ok(Ok(()))
+                    )
+                {
+                    break;
+                }
+            }
+        } => false,
+        _ = async {
+            while let Ok(Some(Ok(message))) = timeout(client_timeout, reader.next()).await {
+                match message {
+                    Message::Text(text) => {
+                        let Ok(sample) = serde_json::from_str::<PenSample>(text.as_str()) else {
+                            break;
+                        };
+                        if sample.to_pixels(display).is_none()
+                            || !matches!(
+                                timeout(Duration::from_millis(100), input.send(sample)).await,
+                                Ok(Ok(()))
+                            )
+                        {
+                            break;
+                        }
+                    }
+                    Message::Ping(_) | Message::Pong(_) => (),
+                    Message::Close(_) | Message::Binary(_) => break,
+                }
+            }
+        } => false,
+    };
+
+    drop(input);
+    drop(frames);
+    if !pen_finished {
+        log_worker("Pen", pen.await);
+    }
+    log_worker("Desktop capture", capture.await);
+}
+
+fn log_worker(worker: &str, result: Result<Result<()>, tokio::task::JoinError>) {
+    match result {
+        Ok(Ok(())) => (),
+        Ok(Err(error)) => eprintln!("{worker}: {error:#}"),
+        Err(error) => eprintln!("{worker}: {error}"),
+    }
+}
+
+fn capture_frames(config: SessionConfig, frames: watch::Sender<Option<Bytes>>) -> Result<()> {
+    let mut capture = config.backend.open_capture(config.display)?;
+    while !frames.is_closed() {
+        let start = Instant::now();
+        if let Some(jpeg) = capture.next_jpeg()?
+            && frames.send(Some(jpeg.into())).is_err()
+        {
+            break;
+        }
+        let mut remaining = config.interval.saturating_sub(start.elapsed());
+        while !remaining.is_zero() && !frames.is_closed() {
+            let slice = remaining.min(SLEEP_SLICE);
+            thread::sleep(slice);
+            remaining = remaining.saturating_sub(slice);
+        }
+    }
+    Ok(())
+}
+
+fn inject_samples(
+    backend: Arc<dyn SessionBackend>,
+    display: DisplayRect,
+    mut events: mpsc::Receiver<PenSample>,
+) -> Result<()> {
+    let mut device = backend.open_pen()?;
+    let mut stroke = Stroke::default();
+    let mut result = Ok(());
+    while let Some(sample) = events.blocking_recv() {
+        if let Some(pen) = stroke.accept(sample, display)
+            && let Err(error) = device.inject(pen)
+        {
+            result = Err(error);
+            break;
+        }
+    }
+    if let Some(pen) = stroke.release() {
+        let release = device.inject(pen);
+        result = result.and(release);
+    }
+    result
+}

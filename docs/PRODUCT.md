@@ -1,0 +1,71 @@
+# Product
+
+<!-- impeccable:product-schema 1 -->
+
+## Platform
+
+adaptive
+
+iPadOS 앱과 Windows/macOS 데스크톱 프로그램이 한 쌍으로 동작한다. 두 표면의 디자인 언어는 각 OS의 관습을 따르되, 상태 표시와 모드 개념은 공유한다.
+
+## Users
+
+Windows PC에서 그림을 그리는 사람이 iPad와 Apple Pencil로 그 PC 화면을 직접 조작한다. 현재 확인된 사용자는 개발자 본인 1명이며, 실사용 환경은 Windows 11 데스크톱(모니터 3대)과 iPadOS 16.5(빌드 20F66) iPad다. 사용 장면은 책상에 앉아 PC 모니터와 iPad를 나란히 두고 펜으로 그리는 상황이다.
+
+## Product Purpose
+
+Windows 그림 프로그램의 화면을 iPad에 띄우고, Apple Pencil의 필압과 기울기를 Windows 입력으로 전달한다. 별도 Mac이나 유료 원격 필기 솔루션 없이, iPad를 Windows용 액정 타블렛처럼 쓰게 하는 것이 목적이다. 성공은 "Photoshop이나 Krita에서 필압이 살아 있는 선이 그어진다"로 판정한다.
+
+## Positioning
+
+Apple 생태계 없이 Windows와 iPad를 조합해 필압·기울기 입력을 Windows 앱에 직접 전달한다. 일반 원격 데스크톱은 마우스 입력만 전달하므로 필압이 사라지고, 상용 필기 솔루션은 별도 드라이버와 라이선스가 필요하다. 이 제품은 자체 WSS 프로토콜과 `InjectSyntheticPointerInput`으로 그 간극을 메운다.
+
+## Operating Context
+
+- Windows 11 x64, 모니터 3대(주 2560×1440, 보조 1920×1080 음수 좌표, 보조 2560×1440). PC는 유선 이더넷 192.168.1.18, iPad는 같은 서브넷의 Wi-Fi.
+- iPad는 TrollStore로 ad-hoc 서명 `.ipa`를 설치해 쓴다. Apple 개발자 계정, 프로비저닝 프로파일, AltStore는 사용하지 않는다.
+- iPadOS 업데이트는 금지 사항이다. TrollStore 2.1.1 지원 범위가 16.6.1에서 끝나므로 16.7 이상으로 올라가면 앱을 설치할 수 없다.
+- 빌드는 Windows에서 이뤄진다. Xcode 없이 WindowsIPABuilder로 크로스 컴파일한다.
+
+## Capabilities and Constraints
+
+확인된 기능:
+
+- Wi-Fi 연결(WSS + TLS 인증서 핀닝 + Bearer 토큰), 한 번에 한 클라이언트
+- 기존 모니터 화면을 GDI로 캡처해 JPEG로 전송, 픽셀이 바뀔 때만 전송
+- Apple Pencil 위치·필압·기울기 전달, Windows에 `InjectSyntheticPointerInput`으로 주입
+- 손바닥 거부(펜 타입 터치만 처리)
+- 좌·우 마우스 클릭 주입(`SendInput`, 가상 데스크톱 절대 좌표)
+- 다중 모니터 선택, FPS·해상도·품질을 실행 인자로 지정
+
+제약:
+
+- 화면 확장(가상 모니터)은 없다. 기존 모니터 복제만 가능하다.
+- 유선 USB 연결은 없다. LAN 전용이다.
+- 펜 주입은 `WM_POINTER`를 처리하는 앱에만 도달하며, 관리자 권한 앱에는 UIPI 때문에 전달되지 않는다.
+- 매 실행마다 새 인증서와 토큰을 만들어 재페어링이 필요하다(개선 예정).
+- iPad 앱이 백그라운드로 가면 연결이 끊긴다.
+
+미확정:
+
+- 실제 Apple Pencil의 필압이 드로잉 앱에서 의도한 곡선으로 반영되는지의 정도
+- iPad 모델과 Apple Pencil 세대(더블탭 지원 여부)
+
+## Brand Commitments
+
+제품 이름은 Pencil Display다. 기존 로고나 브랜드 자산은 없다. 기능 비교 기준은 Windows용 EasyCanvas2025이며, 그것을 대체하는 것이 목표다.
+
+## Evidence on Hand
+
+- 자동 테스트 14개: 프로토콜 4, WSS 세션 5, GDI 캡처 1, 펜 주입 1, 펜 드래그 1, 모니터 캡처 1, 마우스 클릭 1
+- 실기기 확인: TrollStore 설치, 페어링, 화면 표시, 드래그 동작
+- `pencil-display/ipad/build/PencilDisplay.ipa` (iPadOS 16.0 이상, ad-hoc 서명)
+- EasyCanvas2025 설치 파일과 REA 역공학 자료. 다만 EasyCanvas의 UI를 그대로 복제하지는 않는다.
+
+## Product Principles
+
+1. 펜 지연과 필압 충실도가 모든 기능보다 우선한다. 어떤 UI도 입력 경로에 끼어들지 않는다.
+2. iPad는 "화면 + 입력 장치"로 물러난다. 그리는 동안 UI는 보이지 않아야 한다.
+3. 그리기와 클릭은 모드로 분리한다. 펜이 하는 일과 손가락이 하는 일이 섞이면 사고가 난다.
+4. 연결 상태와 모드는 항상 한눈에 보여야 한다. 지금 무엇이 켜져 있는지 모르면 사용자는 펜을 의심한다.
+5. 연결은 스스로 복구를 시도한다. 사용자가 링크를 다시 붙여넣는 일은 실패로 취급한다.

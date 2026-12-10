@@ -1,0 +1,321 @@
+import Combine
+import CryptoKit
+import Foundation
+import Security
+import UIKit
+
+struct PenSample: Encodable {
+    enum Phase: String, Encodable { case down, move, up }
+    enum Click: String, Encodable { case left, right }
+
+    var phase: Phase
+    let x: Double
+    let y: Double
+    var pressure: Double
+    let tilt_x: Double
+    let tilt_y: Double
+    /// Present only for discrete clicks; `nil` is omitted by the encoder.
+    var click: Click? = nil
+}
+
+/// Which input the screen accepts.
+///
+/// The two modes exist because one surface cannot serve both jobs: a pen that
+/// draws cannot also press buttons, and a finger that presses buttons cannot
+/// stay out of the way of a resting palm.
+enum InputMode: String, CaseIterable, Identifiable {
+    case pen
+    case tap
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .pen: "Pen"
+        case .tap: "Tap"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .pen: "pencil.tip"
+        case .tap: "hand.tap"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .pen: "Pen draws. Fingers are ignored."
+        case .tap: "Tap the screen to click. The pen still draws."
+        }
+    }
+}
+
+@MainActor
+final class DisplayConnection: ObservableObject {
+    enum Status: Equatable {
+        case idle
+        case connecting
+        case streaming
+        case failed(String)
+    }
+
+    private static let pairingKey = "pairingLink"
+    private static let retryLimit = 3
+
+    @Published private(set) var status = Status.idle
+    @Published private(set) var frame: UIImage?
+    /// 0 while the user is connecting by hand, 1... while retrying.
+    @Published private(set) var attempt = 0
+    @Published private(set) var remoteAddress: String?
+
+    private let defaults = UserDefaults.standard
+    private var session: URLSession?
+    private var socket: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private var sendTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
+    private var pending: [PenSample] = []
+    private var link: String?
+
+    var savedLink: String? { defaults.string(forKey: Self.pairingKey) }
+    var hasSavedLink: Bool { savedLink != nil }
+
+    init() {
+        if let saved = savedLink, let pairing = PairingLink(saved) {
+            remoteAddress = pairing.host
+        }
+    }
+
+    func connectSaved() {
+        guard let saved = savedLink else { return }
+        connect(saved)
+    }
+
+    func connect(_ text: String) {
+        attempt = 0
+        start(text)
+    }
+
+    /// Drops the connection but keeps the saved pairing.
+    func disconnect() {
+        retryTask?.cancel()
+        retryTask = nil
+        attempt = 0
+        status = .idle
+        stop()
+    }
+
+    func forget() {
+        retryTask?.cancel()
+        retryTask = nil
+        defaults.removeObject(forKey: Self.pairingKey)
+        remoteAddress = nil
+        attempt = 0
+        status = .idle
+        stop()
+    }
+
+    func send(_ sample: PenSample) {
+        guard status == .streaming, let socket else { return }
+        if sample.click == nil, sample.phase == .move, pending.last?.phase == .move {
+            pending[pending.count - 1] = sample
+        } else {
+            guard pending.count < 64 else {
+                fail("The connection is too slow for pen input.")
+                return
+            }
+            pending.append(sample)
+        }
+        guard sendTask == nil else { return }
+        sendTask = Task { [weak self] in
+            let encoder = JSONEncoder()
+            do {
+                while !Task.isCancelled, let self, self.socket === socket {
+                    guard !self.pending.isEmpty else {
+                        self.sendTask = nil
+                        return
+                    }
+                    let data = try encoder.encode(self.pending.removeFirst())
+                    try await socket.send(.string(String(decoding: data, as: UTF8.self)))
+                }
+            } catch {
+                guard let self, self.socket === socket else { return }
+                self.fail("Windows disconnected during pen input.")
+            }
+        }
+    }
+
+    private func start(_ text: String) {
+        retryTask = nil
+        stop()
+        guard let pairing = PairingLink(text) else {
+            status = .failed(
+                "That is not a complete pairing link. Copy the whole wss:// line from the PC."
+            )
+            return
+        }
+        link = text
+        remoteAddress = pairing.host
+
+        let delegate = PinnedServer(fingerprint: pairing.fingerprint, host: pairing.host)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 15
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        var request = URLRequest(url: pairing.endpoint)
+        request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
+        let socket = session.webSocketTask(with: request)
+        socket.maximumMessageSize = 8 * 1024 * 1024
+        self.session = session
+        self.socket = socket
+        status = .connecting
+        socket.resume()
+
+        receiveTask = Task { [weak self] in
+            do {
+                while !Task.isCancelled {
+                    let message = try await socket.receive()
+                    guard let self, self.socket === socket else { return }
+                    guard case let .data(data) = message, let image = UIImage(data: data) else {
+                        self.fail("The PC sent an image this iPad cannot read.")
+                        return
+                    }
+                    self.frame = image
+                    if self.status != .streaming {
+                        self.status = .streaming
+                        self.attempt = 0
+                        self.defaults.set(text, forKey: Self.pairingKey)
+                    }
+                }
+            } catch {
+                guard let self, self.socket === socket else { return }
+                if (error as NSError).code == NSURLErrorServerCertificateUntrusted {
+                    self.fail(
+                        "The PC's certificate changed. Copy a new pairing link from the PC.",
+                        retry: false
+                    )
+                } else {
+                    self.fail("The connection to the PC dropped.")
+                }
+            }
+        }
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                } catch {
+                    return
+                }
+                guard self?.socket === socket else { return }
+                socket.sendPing { [weak self] error in
+                    guard error != nil, let self else { return }
+                    Task { @MainActor in
+                        guard self.socket === socket else { return }
+                        self.fail("The PC stopped responding.")
+                    }
+                }
+            }
+        }
+    }
+
+    private func stop() {
+        receiveTask?.cancel()
+        heartbeatTask?.cancel()
+        sendTask?.cancel()
+        socket?.cancel(with: .goingAway, reason: nil)
+        session?.invalidateAndCancel()
+        receiveTask = nil
+        heartbeatTask = nil
+        sendTask = nil
+        socket = nil
+        session = nil
+        pending.removeAll(keepingCapacity: true)
+        frame = nil
+    }
+
+    private func fail(_ message: String, retry: Bool = true) {
+        stop()
+        guard retry, attempt < Self.retryLimit, let link else {
+            status = .failed(message)
+            return
+        }
+        attempt += 1
+        status = .connecting
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.start(link)
+        }
+    }
+}
+
+private struct PairingLink {
+    let endpoint: URL
+    let host: String
+    let fingerprint: String
+    let token: String
+
+    init?(_ text: String) {
+        guard var link = URLComponents(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              link.scheme == "wss", link.path == "/session",
+              link.user == nil, link.password == nil, link.query == nil,
+              let host = link.host, !host.isEmpty,
+              let port = link.port, (1...65535).contains(port),
+              let fragment = link.fragment
+        else { return nil }
+
+        let parts = fragment.split(separator: ".", omittingEmptySubsequences: false)
+        let hexDigits = Set("0123456789abcdef")
+        guard parts.count == 2, parts[0].count == 64, parts[1].count == 32,
+              parts.allSatisfy({ $0.allSatisfy { hexDigits.contains($0) } })
+        else { return nil }
+
+        link.fragment = nil
+        guard let endpoint = link.url else { return nil }
+        self.endpoint = endpoint
+        self.host = host
+        self.fingerprint = String(parts[0])
+        self.token = String(parts[1])
+    }
+}
+
+private final class PinnedServer: NSObject, URLSessionTaskDelegate {
+    let fingerprint: String
+    let host: String
+
+    init(fingerprint: String, host: String) {
+        self.fingerprint = fingerprint
+        self.host = host
+    }
+
+    func urlSession(
+        _ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust, space.host == host,
+              let trust = space.serverTrust,
+              let certificates = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              let leaf = certificates.first
+        else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        let digest = SHA256.hash(data: SecCertificateCopyData(leaf) as Data)
+        let actual = digest.map { String(format: "%02x", $0) }.joined()
+        guard actual == fingerprint else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}

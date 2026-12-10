@@ -1,0 +1,129 @@
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl DisplayRect {
+    pub fn new(left: i32, top: i32, right: i32, bottom: i32) -> Option<Self> {
+        (right.checked_sub(left)? > 0 && bottom.checked_sub(top)? > 0).then_some(Self {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    pub fn origin(self) -> (i32, i32) {
+        (self.left, self.top)
+    }
+
+    pub fn size(self) -> (i32, i32) {
+        (self.right - self.left, self.bottom - self.top)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PenPhase {
+    Down,
+    Move,
+    Up,
+}
+
+/// A discrete mouse click sent instead of a pen contact.
+///
+/// Drawing apps treat a pen tap as ink, so pressing a button in a Windows
+/// application needs a real mouse event rather than another pen sample.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickButton {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PenSample {
+    pub phase: PenPhase,
+    pub x: f64,
+    pub y: f64,
+    pub pressure: f64,
+    pub tilt_x: f64,
+    pub tilt_y: f64,
+    /// When present the sample is a click command, not part of a stroke.
+    pub click: Option<ClickButton>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PixelPen {
+    pub phase: PenPhase,
+    pub x: i32,
+    pub y: i32,
+    pub pressure: u32,
+    pub tilt_x: i32,
+    pub tilt_y: i32,
+    pub click: Option<ClickButton>,
+}
+
+impl PenSample {
+    pub fn to_pixels(self, display: DisplayRect) -> Option<PixelPen> {
+        if ![self.x, self.y, self.pressure]
+            .iter()
+            .all(|value| (0.0..=1.0).contains(value))
+            || ![self.tilt_x, self.tilt_y]
+                .iter()
+                .all(|value| (-90.0..=90.0).contains(value))
+        {
+            return None;
+        }
+
+        let (left, top) = display.origin();
+        let (width, height) = display.size();
+        Some(PixelPen {
+            phase: self.phase,
+            x: left + (self.x * f64::from(width - 1)).round() as i32,
+            y: top + (self.y * f64::from(height - 1)).round() as i32,
+            pressure: if self.phase == PenPhase::Up {
+                0
+            } else {
+                (self.pressure * 1024.0).round() as u32
+            },
+            tilt_x: self.tilt_x.round() as i32,
+            tilt_y: self.tilt_y.round() as i32,
+            click: self.click,
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Stroke(Option<PixelPen>);
+
+impl Stroke {
+    pub fn accept(&mut self, sample: PenSample, display: DisplayRect) -> Option<PixelPen> {
+        let pen = sample.to_pixels(display)?;
+        // Clicks are one-shot commands and must not disturb stroke tracking.
+        if pen.click.is_some() {
+            return Some(pen);
+        }
+        match (self.0.is_some(), pen.phase) {
+            (false, PenPhase::Down) | (true, PenPhase::Move) => self.0 = Some(pen),
+            (true, PenPhase::Up) => self.0 = None,
+            _ => return None,
+        }
+        Some(pen)
+    }
+
+    pub fn release(&mut self) -> Option<PixelPen> {
+        Some(PixelPen {
+            phase: PenPhase::Up,
+            pressure: 0,
+            click: None,
+            ..self.0.take()?
+        })
+    }
+}

@@ -1,0 +1,384 @@
+use std::ffi::c_void;
+use std::io;
+use std::mem::size_of;
+use std::ptr::{null, null_mut};
+
+use crate::protocol::{ClickButton, DisplayRect, PenPhase, PixelPen};
+use anyhow::{Context, Result, ensure};
+
+use super::Monitor;
+use jpeg_encoder::{ColorType, Encoder};
+use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW,
+    HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
+    SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+};
+use windows_sys::Win32::UI::Controls::{
+    CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
+    POINTER_FEEDBACK_NONE, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEINPUT, SendInput,
+};
+use windows_sys::Win32::UI::Input::Pointer::{
+    InjectSyntheticPointerInput, POINTER_CHANGE_FIRSTBUTTON_DOWN, POINTER_CHANGE_FIRSTBUTTON_UP,
+    POINTER_FLAG_DOWN, POINTER_FLAG_FIRSTBUTTON, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
+    POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, MONITORINFOF_PRIMARY, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y,
+    PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+pub fn initialize() -> Result<()> {
+    check(unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+        .context("set per-monitor DPI awareness")
+}
+
+pub fn monitors() -> Result<Vec<Monitor>> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        context: LPARAM,
+    ) -> i32 {
+        // EnumDisplayMonitors calls this synchronously with the Vec from monitors().
+        let list = unsafe { &mut *(context as *mut Vec<Monitor>) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return 0;
+        }
+        let rect = info.rcMonitor;
+        if let Some(rect) = DisplayRect::new(rect.left, rect.top, rect.right, rect.bottom) {
+            list.push(Monitor {
+                rect,
+                primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+            });
+        }
+        1
+    }
+
+    let mut list: Vec<Monitor> = Vec::new();
+    check(unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect),
+            &mut list as *mut Vec<Monitor> as LPARAM,
+        )
+    })
+    .context("enumerate desktop monitors")?;
+    list.sort_by_key(|monitor| (!monitor.primary, monitor.rect.origin()));
+    Ok(list)
+}
+
+pub struct Capture {
+    desktop: ScreenDc,
+    surface: CaptureSurface,
+    rect: DisplayRect,
+    width: u16,
+    height: u16,
+    quality: u8,
+    /// `CAPTUREBLT` makes DWM redraw layered windows and the cursor on every
+    /// capture, which shows up as a cursor blinking at the capture rate. It is
+    /// opt-in for that reason; the iPad draws its own pointer anyway.
+    layered: bool,
+    frame: Vec<u8>,
+    previous: Vec<u8>,
+    has_previous: bool,
+}
+
+impl Capture {
+    pub fn new(rect: DisplayRect, max_edge: u16, quality: u8) -> Result<Self> {
+        let (width, height) = rect.size();
+        let ratio = (f64::from(max_edge) / f64::from(width.max(height))).min(1.0);
+        let width = (f64::from(width) * ratio).round().max(1.0) as u16;
+        let height = (f64::from(height) * ratio).round().max(1.0) as u16;
+        let desktop = ScreenDc(non_null(unsafe { GetDC(null_mut()) }).context("open desktop DC")?);
+        let surface = CaptureSurface::new(desktop.0, width, height)?;
+        let byte_len = usize::from(width) * usize::from(height) * 4;
+        Ok(Self {
+            desktop,
+            surface,
+            rect,
+            width,
+            height,
+            quality,
+            layered: false,
+            frame: vec![0; byte_len],
+            previous: vec![0; byte_len],
+            has_previous: false,
+        })
+    }
+
+    /// Includes layered windows and the system cursor in the stream.
+    ///
+    /// Use when an app paints on a layered window; expect the cursor to blink
+    /// at the capture rate while it is enabled.
+    pub fn with_layered(mut self, layered: bool) -> Self {
+        self.layered = layered;
+        self
+    }
+
+    /// Captures the display and encodes it only when the pixels changed.
+    pub fn jpeg_if_changed(&mut self) -> Result<Option<Vec<u8>>> {
+        let (left, top) = self.rect.origin();
+        let (width, height) = self.rect.size();
+        check(unsafe {
+            StretchBlt(
+                self.surface.dc.0,
+                0,
+                0,
+                i32::from(self.width),
+                i32::from(self.height),
+                self.desktop.0,
+                left,
+                top,
+                width,
+                height,
+                SRCCOPY | if self.layered { CAPTUREBLT } else { 0 },
+            )
+        })
+        .context("capture desktop")?;
+        check(unsafe { GdiFlush() }).context("flush captured pixels")?;
+
+        let byte_len = usize::from(self.width) * usize::from(self.height) * 4;
+        // The selected top-down DIB owns exactly width * height BGRA pixels.
+        let pixels =
+            unsafe { std::slice::from_raw_parts(self.surface.bits.cast::<u8>(), byte_len) };
+        self.frame.copy_from_slice(pixels);
+        if self.has_previous && self.previous == self.frame {
+            return Ok(None);
+        }
+        let mut jpeg = Vec::new();
+        Encoder::new(&mut jpeg, self.quality)
+            .encode(&self.frame, self.width, self.height, ColorType::Bgra)
+            .context("encode captured desktop as JPEG")?;
+        std::mem::swap(&mut self.previous, &mut self.frame);
+        self.has_previous = true;
+        Ok(Some(jpeg))
+    }
+}
+
+struct ScreenDc(HDC);
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        unsafe { ReleaseDC(null_mut(), self.0) };
+    }
+}
+
+struct MemoryDc(HDC);
+
+impl Drop for MemoryDc {
+    fn drop(&mut self) {
+        unsafe { DeleteDC(self.0) };
+    }
+}
+
+struct Bitmap(HBITMAP);
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.0) };
+    }
+}
+
+struct CaptureSurface {
+    dc: MemoryDc,
+    _bitmap: Bitmap,
+    previous_bitmap: HGDIOBJ,
+    bits: *mut c_void,
+}
+
+impl CaptureSurface {
+    fn new(desktop: HDC, width: u16, height: u16) -> Result<Self> {
+        let dc = MemoryDc(non_null(unsafe { CreateCompatibleDC(desktop) })?);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: i32::from(width),
+                biHeight: -i32::from(height),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bitmap = Bitmap(non_null(unsafe {
+            CreateDIBSection(dc.0, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
+        })?);
+        let bits = non_null(bits)?;
+        check(unsafe { SetStretchBltMode(dc.0, HALFTONE) })?;
+        check(unsafe { SetBrushOrgEx(dc.0, 0, 0, null_mut()) })?;
+        let previous_bitmap = non_null(unsafe { SelectObject(dc.0, bitmap.0) })?;
+        Ok(Self {
+            dc,
+            _bitmap: bitmap,
+            previous_bitmap,
+            bits,
+        })
+    }
+}
+
+impl Drop for CaptureSurface {
+    fn drop(&mut self) {
+        unsafe { SelectObject(self.dc.0, self.previous_bitmap) };
+    }
+}
+
+pub struct PenDevice(HSYNTHETICPOINTERDEVICE);
+
+impl PenDevice {
+    pub fn new() -> Result<Self> {
+        Ok(Self(
+            non_null(unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE) })
+                .context("create Windows pen device")?,
+        ))
+    }
+
+    pub fn inject(&self, pen: PixelPen) -> Result<()> {
+        if let Some(button) = pen.click {
+            return click(pen.x, pen.y, button);
+        }
+        let contact = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON;
+        let (flags, button) = match pen.phase {
+            PenPhase::Down => (POINTER_FLAG_DOWN | contact, POINTER_CHANGE_FIRSTBUTTON_DOWN),
+            PenPhase::Move => (POINTER_FLAG_UPDATE | contact, 0),
+            PenPhase::Up => (POINTER_FLAG_UP, POINTER_CHANGE_FIRSTBUTTON_UP),
+        };
+        let (left, top) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+            )
+        };
+        let x = pen
+            .x
+            .checked_sub(left)
+            .context("invalid virtual desktop X")?;
+        let y = pen
+            .y
+            .checked_sub(top)
+            .context("invalid virtual desktop Y")?;
+        ensure!(
+            x >= 0 && y >= 0,
+            "monitor has been removed from the desktop"
+        );
+        let input = POINTER_TYPE_INFO {
+            r#type: PT_PEN,
+            Anonymous: POINTER_TYPE_INFO_0 {
+                penInfo: POINTER_PEN_INFO {
+                    pointerInfo: POINTER_INFO {
+                        pointerType: PT_PEN,
+                        pointerId: 1,
+                        pointerFlags: flags,
+                        ptPixelLocation: POINT { x, y },
+                        ButtonChangeType: button,
+                        ..Default::default()
+                    },
+                    penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                    pressure: pen.pressure,
+                    tiltX: pen.tilt_x,
+                    tiltY: pen.tilt_y,
+                    ..Default::default()
+                },
+            },
+        };
+        check(unsafe { InjectSyntheticPointerInput(self.0, &input, 1) })
+            .context("send pen input to Windows")
+    }
+}
+
+impl Drop for PenDevice {
+    fn drop(&mut self) {
+        unsafe { DestroySyntheticPointerDevice(self.0) };
+    }
+}
+
+/// Presses and releases a mouse button at a pixel position of the virtual
+/// desktop.
+///
+/// Absolute mouse coordinates are normalized to 0..=65535 across the whole
+/// virtual desktop, so monitors with negative origins need
+/// `MOUSEEVENTF_VIRTUALDESK` and the virtual-screen metrics.
+fn click(x: i32, y: i32, button: ClickButton) -> Result<()> {
+    let (origin_x, origin_y) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        )
+    };
+    let (width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    ensure!(
+        width > 1 && height > 1,
+        "virtual desktop has no usable size"
+    );
+    let relative_x = i64::from(x) - i64::from(origin_x);
+    let relative_y = i64::from(y) - i64::from(origin_y);
+    ensure!(
+        relative_x >= 0 && relative_y >= 0,
+        "monitor has been removed from the desktop"
+    );
+    let absolute_x = (relative_x * 65535 / i64::from(width - 1)) as i32;
+    let absolute_y = (relative_y * 65535 / i64::from(height - 1)) as i32;
+
+    let position = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    let (down, up) = match button {
+        ClickButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        ClickButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    };
+    for flags in [position, position | down, position | up] {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: absolute_x,
+                    dy: absolute_y,
+                    mouseData: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+        ensure!(
+            sent == 1,
+            "inject mouse click: {}",
+            io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+fn check(value: i32) -> io::Result<()> {
+    if value == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn non_null(pointer: *mut c_void) -> io::Result<*mut c_void> {
+    if pointer.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pointer)
+}
