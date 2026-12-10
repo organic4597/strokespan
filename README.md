@@ -164,7 +164,7 @@ cargo test --locked --workspace -- --test-threads=1
 6. 운영 서버 구축: [docs/server-deployment.md](docs/server-deployment.md) 계획에 따라 센터 배포·백업·모니터링 적용.
 7. 확장(가상) 디스플레이와 외부 네트워크용 선택적 릴레이.
 
-자세한 제품 정의는 [docs/PRODUCT.md](docs/PRODUCT.md), 연결·인증 구조는 [docs/connection-plan.md](docs/connection-plan.md), 운영 서버 구축 절차는 [docs/server-deployment.md](docs/server-deployment.md)를 참고하세요.
+자세한 제품 정의는 [docs/PRODUCT.md](docs/PRODUCT.md), 전체 개발 로드맵은 [docs/ROADMAP.md](docs/ROADMAP.md), 연결·인증 구조는 [docs/connection-plan.md](docs/connection-plan.md), 운영 서버 구축 절차는 [docs/server-deployment.md](docs/server-deployment.md)를 참고하세요.
 
 ### 앱 아이콘
 
