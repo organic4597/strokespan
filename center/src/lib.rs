@@ -1,3 +1,5 @@
+pub mod releases;
+
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
@@ -27,6 +29,7 @@ pub struct Center {
     authority: Authority,
     limits: Mutex<HashMap<String, (u64, u32)>>,
     dummy_hash: String,
+    releases: releases::ReleaseCatalog,
 }
 
 #[derive(Debug)]
@@ -82,6 +85,14 @@ pub struct Device {
 
 impl Center {
     pub fn open(path: &Path, key: &[u8]) -> Result<Arc<Self>> {
+        Self::open_with_releases(path, key, None)
+    }
+
+    pub fn open_with_releases(
+        path: &Path,
+        key: &[u8],
+        releases_dir: Option<std::path::PathBuf>,
+    ) -> Result<Arc<Self>> {
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch("PRAGMA foreign_keys=ON;
@@ -94,6 +105,7 @@ impl Center {
             authority: Authority::from_pkcs8(key)?,
             limits: Mutex::default(),
             dummy_hash: password_hash(&random_token())?,
+            releases: releases::ReleaseCatalog::new(releases_dir),
         }))
     }
 
@@ -126,6 +138,7 @@ impl Center {
             .route("/v1/sessions/{id}", post(session))
             .layer(DefaultBodyLimit::max(8192))
             .with_state(Arc::clone(self))
+            .merge(releases::router(self.releases.clone()))
     }
 
     fn limit(&self, key: String, max: u32) -> std::result::Result<(), Failure> {

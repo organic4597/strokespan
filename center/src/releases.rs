@@ -1,0 +1,698 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path as UrlPath, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::get,
+};
+use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Default)]
+pub struct ReleaseCatalog {
+    dir: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct StoredReleaseMeta {
+    version: Option<String>,
+    published_at: Option<String>,
+    notes: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ReleaseManifest {
+    pub version: String,
+    pub published_at: Option<String>,
+    pub notes: String,
+    pub center_origin: String,
+    pub assets: Vec<ReleaseAsset>,
+    pub checksums_url: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ReleaseAsset {
+    pub id: &'static str,
+    pub filename: &'static str,
+    pub title: &'static str,
+    pub badge: &'static str,
+    pub description: &'static str,
+    pub available: bool,
+    pub size_bytes: Option<u64>,
+    pub size_human: Option<String>,
+    pub sha256: Option<String>,
+    pub download_url: String,
+    pub install_url: Option<String>,
+}
+
+struct KnownArtifact {
+    id: &'static str,
+    filename: &'static str,
+    title: &'static str,
+    badge: &'static str,
+    description: &'static str,
+    content_type: &'static str,
+    is_ipad_ipa: bool,
+}
+
+const CLIENT_ARTIFACTS: &[KnownArtifact] = &[
+    KnownArtifact {
+        id: "ipad",
+        filename: "StrokeSpan-iPad.ipa",
+        title: "iPadOS 클라이언트 (.ipa)",
+        badge: "iPadOS 16.0+ · TrollStore",
+        description: "Apple Pencil 필압·기울기 전송 및 직접 연결 클라이언트. TrollStore 2.1.1로 설치합니다 (iPadOS 16.5 검증).",
+        content_type: "application/octet-stream",
+        is_ipad_ipa: true,
+    },
+    KnownArtifact {
+        id: "windows-x64",
+        filename: "strokespan-windows-x64.zip",
+        title: "Windows 데스크톱 호스트",
+        badge: "Windows 10 / 11 · x64",
+        description: "단일 실행 파일(pencil-display.exe). 모니터 GDI 캡처 및 Windows WM_POINTER 펜 입력 주입을 수행합니다.",
+        content_type: "application/zip",
+        is_ipad_ipa: false,
+    },
+    KnownArtifact {
+        id: "macos-arm64",
+        filename: "strokespan-macos-arm64.tar.gz",
+        title: "macOS 호스트 (Apple Silicon)",
+        badge: "macOS · Apple Silicon (M1–M4)",
+        description: "Apple Silicon(arm64) Mac용 pencil-display 호스트 바이너리 압축본입니다.",
+        content_type: "application/gzip",
+        is_ipad_ipa: false,
+    },
+    KnownArtifact {
+        id: "macos-x64",
+        filename: "strokespan-macos-x64.tar.gz",
+        title: "macOS 호스트 (Intel)",
+        badge: "macOS · Intel (x86_64)",
+        description: "Intel(x86_64) 기반 Mac용 pencil-display 호스트 바이너리 압축본입니다.",
+        content_type: "application/gzip",
+        is_ipad_ipa: false,
+    },
+];
+
+const CHECKSUM_FILENAME: &str = "SHA256SUMS.txt";
+
+pub fn router(catalog: ReleaseCatalog) -> Router {
+    Router::new()
+        .route("/", get(release_page))
+        .route("/releases", get(release_page))
+        .route("/api/releases/latest", get(release_manifest_json))
+        .route("/downloads/{file}", get(download_artifact))
+        .with_state(catalog)
+}
+
+impl ReleaseCatalog {
+    pub fn new(dir: Option<PathBuf>) -> Self {
+        Self { dir }
+    }
+
+    pub fn build_manifest(&self, headers: &HeaderMap) -> ReleaseManifest {
+        let origin = infer_origin(headers);
+        let (version, published_at, notes) = self.read_meta();
+        let checksum_map = self.read_checksums();
+
+        let assets = CLIENT_ARTIFACTS
+            .iter()
+            .map(|spec| {
+                let file_info = self
+                    .dir
+                    .as_deref()
+                    .and_then(|dir| inspect_file(&dir.join(spec.filename), &checksum_map));
+                let available = file_info.is_some();
+                let (size_bytes, sha256) = match file_info {
+                    Some((size, hash)) => (Some(size), Some(hash)),
+                    None => (None, None),
+                };
+                let download_url = format!("/downloads/{}", spec.filename);
+                let install_url = if spec.is_ipad_ipa && available && !origin.is_empty() {
+                    Some(format!(
+                        "apple-magnifier://install?url={origin}/downloads/{}",
+                        spec.filename
+                    ))
+                } else {
+                    None
+                };
+                ReleaseAsset {
+                    id: spec.id,
+                    filename: spec.filename,
+                    title: spec.title,
+                    badge: spec.badge,
+                    description: spec.description,
+                    available,
+                    size_bytes,
+                    size_human: size_bytes.map(format_size),
+                    sha256,
+                    download_url,
+                    install_url,
+                }
+            })
+            .collect();
+
+        let checksums_url = self
+            .dir
+            .as_deref()
+            .filter(|dir| dir.join(CHECKSUM_FILENAME).is_file())
+            .map(|_| format!("/downloads/{CHECKSUM_FILENAME}"));
+
+        let center_origin = if origin.is_empty() {
+            "https://strokespan.pyochang.online".to_owned()
+        } else {
+            origin
+        };
+
+        ReleaseManifest {
+            version,
+            published_at,
+            notes,
+            center_origin,
+            assets,
+            checksums_url,
+        }
+    }
+
+    fn read_meta(&self) -> (String, Option<String>, String) {
+        let default_version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let default_notes =
+            "계정 로그인 센터 인증, 로컬 직접 스트리밍 및 USB 유선 연결을 포함한 배포본입니다."
+                .to_owned();
+        let Some(dir) = self.dir.as_deref() else {
+            return (default_version, None, default_notes);
+        };
+        let Ok(raw) = std::fs::read_to_string(dir.join("release.json")) else {
+            return (default_version, None, default_notes);
+        };
+        let Ok(parsed) = serde_json::from_str::<StoredReleaseMeta>(&raw) else {
+            return (default_version, None, default_notes);
+        };
+        let version = parsed
+            .version
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(default_version);
+        let published_at = parsed.published_at.filter(|v| !v.trim().is_empty());
+        let notes = parsed
+            .notes
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(default_notes);
+        (version, published_at, notes)
+    }
+
+    fn read_checksums(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let Some(dir) = self.dir.as_deref() else {
+            return map;
+        };
+        let Ok(raw) = std::fs::read_to_string(dir.join(CHECKSUM_FILENAME)) else {
+            return map;
+        };
+        for line in raw.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(sum), Some(name)) = (parts.next(), parts.next()) {
+                let clean_name = name.trim_start_matches('*');
+                if sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    map.insert(clean_name.to_owned(), sum.to_ascii_lowercase());
+                }
+            }
+        }
+        map
+    }
+
+    pub fn read_download(&self, requested: &str) -> Option<(&'static str, &'static str, Vec<u8>)> {
+        let dir = self.dir.as_deref()?;
+        if requested == CHECKSUM_FILENAME {
+            let bytes = std::fs::read(dir.join(CHECKSUM_FILENAME)).ok()?;
+            return Some((CHECKSUM_FILENAME, "text/plain; charset=utf-8", bytes));
+        }
+        let spec = CLIENT_ARTIFACTS.iter().find(|a| a.filename == requested)?;
+        let bytes = std::fs::read(dir.join(spec.filename)).ok()?;
+        Some((spec.filename, spec.content_type, bytes))
+    }
+}
+
+fn inspect_file(path: &Path, checksums: &HashMap<String, String>) -> Option<(u64, String)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let hash = match checksums.get(name) {
+        Some(existing) => existing.clone(),
+        None => {
+            let bytes = std::fs::read(path).ok()?;
+            digest(&SHA256, &bytes)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+    };
+    Some((meta.len(), hash))
+}
+
+fn infer_origin(headers: &HeaderMap) -> String {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return String::new();
+    };
+    let host = host.trim();
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return String::new();
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .filter(|p| matches!(*p, "http" | "https"))
+        .unwrap_or(
+            if host.starts_with("127.") || host.starts_with("localhost") {
+                "http"
+            } else {
+                "https"
+            },
+        );
+    format!("{proto}://{host}")
+}
+
+fn format_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+async fn release_page(
+    State(catalog): State<ReleaseCatalog>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let manifest = catalog.build_manifest(&headers);
+    let version = escape_html(&manifest.version);
+    let notes = escape_html(&manifest.notes);
+    let origin = escape_html(&manifest.center_origin);
+    let published_badge = manifest
+        .published_at
+        .as_deref()
+        .map(|d| {
+            format!(
+                r#"<span class="pill muted">배포일 {}</span>"#,
+                escape_html(d)
+            )
+        })
+        .unwrap_or_default();
+
+    let mut cards_html = String::new();
+    for asset in &manifest.assets {
+        let title = escape_html(asset.title);
+        let badge = escape_html(asset.badge);
+        let desc = escape_html(asset.description);
+        let filename = escape_html(asset.filename);
+        let url = escape_html(&asset.download_url);
+
+        let meta_line = match (&asset.size_human, &asset.sha256) {
+            (Some(size), Some(sha)) => format!(
+                r#"<div class="meta"><span>용량 <strong>{}</strong></span><span class="hash" title="{}">SHA-256: <code>{}</code></span></div>"#,
+                escape_html(size),
+                escape_html(sha),
+                escape_html(sha),
+            ),
+            _ => {
+                r#"<div class="meta"><span class="pending">서버에 파일 동기화 대기 중</span></div>"#
+                    .to_owned()
+            }
+        };
+
+        let mut actions = if asset.available {
+            format!(
+                r#"<a class="btn primary" href="{url}" download="{filename}">다운로드 ({filename})</a>"#
+            )
+        } else {
+            r#"<span class="btn disabled">준비 중</span>"#.to_owned()
+        };
+
+        if let Some(install_url) = &asset.install_url {
+            actions.push_str(&format!(
+                r#"<a class="btn secondary" href="{}">TrollStore로 바로 열기</a>"#,
+                escape_html(install_url)
+            ));
+        }
+
+        cards_html.push_str(&format!(
+            r#"<article class="card">
+  <div class="card-top">
+    <span class="badge">{badge}</span>
+    <h2>{title}</h2>
+    <p>{desc}</p>
+  </div>
+  <div class="card-bottom">
+    {meta_line}
+    <div class="actions">{actions}</div>
+  </div>
+</article>"#
+        ));
+    }
+
+    let checksum_link = manifest
+        .checksums_url
+        .as_deref()
+        .map(|u| {
+            format!(
+                r#"<a href="{}">SHA256SUMS.txt 다운로드</a> · "#,
+                escape_html(u)
+            )
+        })
+        .unwrap_or_default();
+
+    let html = format!(
+        r##"<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>StrokeSpan 릴리즈 및 다운로드 ({version})</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1024 1024'%3E%3Cpath fill='%23f5edda' d='M0 0h1024v1024H0z'/%3E%3Cpath fill='none' stroke='%233f372c' stroke-linecap='round' stroke-width='44' d='M793 544c-18 116-132 197-285 197-166 0-286-105-286-230 0-130 123-230 290-230 115 0 214 49 258 120'/%3E%3Cpath fill='%23211e19' d='M139 580c61-42 128-39 202-13 74 26 139 27 198-17 54-41 90-91 152-108 75-22 138-5 199 25-73-12-122 0-170 28-57 33-93 93-157 124-74 36-146 22-238-18-63-27-122-34-186-21z'/%3E%3C/svg%3E">
+  <style>
+    :root {{
+      --bg: #f5edda;
+      --surface: #fffdf8;
+      --ink: #211e19;
+      --muted: #5f5648;
+      --line: #ded3bc;
+      --accent: #211e19;
+      --accent-fg: #faf6ec;
+      --ok-bg: #e4f2e8;
+      --ok-fg: #1b653a;
+      --code-bg: #efe7d4;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }}
+    .wrap {{
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 36px 20px 56px;
+    }}
+    header {{
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      padding-bottom: 26px;
+      border-bottom: 1px solid var(--line);
+    }}
+    .brand {{
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }}
+    .brand svg {{
+      width: 56px;
+      height: 56px;
+      border-radius: 14px;
+      box-shadow: 0 2px 8px rgba(33, 30, 25, 0.12);
+      flex-shrink: 0;
+    }}
+    h1 {{
+      margin: 0;
+      font-size: 1.85rem;
+      letter-spacing: -0.02em;
+    }}
+    .pills {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }}
+    .pill {{
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      background: var(--code-bg);
+      color: var(--ink);
+    }}
+    .pill.ok {{
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+    }}
+    .pill.muted {{
+      color: var(--muted);
+      font-weight: 500;
+    }}
+    .lead {{
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.98rem;
+      max-width: 760px;
+    }}
+    .grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 16px;
+      margin-top: 26px;
+    }}
+    .card {{
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 16px;
+    }}
+    .badge {{
+      display: inline-block;
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--code-bg);
+      padding: 3px 9px;
+      border-radius: 6px;
+      margin-bottom: 8px;
+    }}
+    .card h2 {{
+      margin: 0 0 6px;
+      font-size: 1.15rem;
+    }}
+    .card p {{
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }}
+    .meta {{
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 0.8rem;
+      color: var(--muted);
+      padding-top: 10px;
+      border-top: 1px dashed var(--line);
+    }}
+    .hash {{
+      overflow-wrap: anywhere;
+    }}
+    .hash code {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.75rem;
+      background: var(--code-bg);
+      padding: 1px 5px;
+      border-radius: 4px;
+      user-select: all;
+    }}
+    .actions {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }}
+    .btn {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 42px;
+      padding: 9px 15px;
+      border-radius: 10px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      text-decoration: none;
+      transition: opacity 0.15s ease;
+    }}
+    .btn:hover {{ opacity: 0.88; }}
+    .btn.primary {{
+      background: var(--accent);
+      color: var(--accent-fg);
+    }}
+    .btn.secondary {{
+      background: var(--code-bg);
+      color: var(--ink);
+      border: 1px solid var(--line);
+    }}
+    .btn.disabled {{
+      background: var(--code-bg);
+      color: var(--muted);
+      cursor: not-allowed;
+    }}
+    .guide {{
+      margin-top: 28px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 22px;
+    }}
+    .guide h3 {{
+      margin: 0 0 12px;
+      font-size: 1.08rem;
+    }}
+    .guide ol {{
+      margin: 0;
+      padding-left: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      font-size: 0.92rem;
+    }}
+    pre {{
+      margin: 8px 0 0;
+      padding: 12px 14px;
+      background: var(--code-bg);
+      border-radius: 10px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      line-height: 1.45;
+    }}
+    footer {{
+      margin-top: 28px;
+      font-size: 0.83rem;
+      color: var(--muted);
+      text-align: center;
+    }}
+    footer a {{
+      color: var(--ink);
+    }}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <div class="brand">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" aria-hidden="true">
+          <path fill="#f5edda" d="M0 0h1024v1024H0z"/>
+          <path fill="none" stroke="#3f372c" stroke-linecap="round" stroke-width="44"
+                d="M793 544c-18 116-132 197-285 197-166 0-286-105-286-230 0-130 123-230 290-230 115 0 214 49 258 120"/>
+          <path fill="#211e19"
+                d="M139 580c61-42 128-39 202-13 74 26 139 27 198-17 54-41 90-91 152-108
+                   75-22 138-5 199 25-73-12-122 0-170 28-57 33-93 93-157 124-74 36-146 22-238-18
+                   -63-27-122-34-186-21z"/>
+        </svg>
+        <div>
+          <h1>StrokeSpan</h1>
+          <div class="pills">
+            <span class="pill">{version}</span>
+            <span class="pill ok">인증서버 정상 동작 중</span>
+            {published_badge}
+          </div>
+        </div>
+      </div>
+      <p class="lead">{notes} 이 서버는 로그인과 일회용 연결 티켓 발급만 처리하며, 화면 영상과 Apple Pencil 입력은 데스크톱과 iPad 사이 로컬 네트워크(또는 USB 케이블)로 직접 오갑니다.</p>
+    </header>
+
+    <section class="grid" aria-label="플랫폼별 다운로드">
+      {cards_html}
+    </section>
+
+    <section class="guide">
+      <h3>빠른 연결 안내 (인증서버 · 데스크톱 호스트 · iPad)</h3>
+      <ol>
+        <li>
+          <strong>Windows 호스트 실행</strong> — 압축 해제 후 PC의 로컬 IPv4 주소와 모니터 번호를 지정해 실행합니다.
+          <pre>.\pencil-display.exe --listen 192.168.1.50:45902 --monitor 1 --center {origin} --email &lt;계정ID&gt; --name "작업실 PC"</pre>
+        </li>
+        <li>
+          <strong>macOS 호스트 실행</strong> — 압축 해제 후 터미널에서 실행합니다.
+          <pre>tar -xzf strokespan-macos-arm64.tar.gz
+./pencil-display --listen 192.168.1.50:45902 --monitor 1 --center {origin} --email &lt;계정ID&gt; --name "MacBook"</pre>
+        </li>
+        <li>
+          <strong>iPad 앱 승인 및 직접 연결</strong> — TrollStore로 <code>StrokeSpan-iPad.ipa</code> 설치 후 <em>Account login · direct local connection</em>에서 센터 주소 <code>{origin}</code>으로 로그인하고, 데스크톱에 표시된 <strong>6자리 코드</strong>를 입력하면 즉시 직접 연결됩니다.
+        </li>
+      </ol>
+    </section>
+
+    <footer>
+      {checksum_link}<a href="/api/releases/latest">릴리즈 JSON</a> · <a href="/healthz">서버 상태(/healthz)</a>
+    </footer>
+  </main>
+</body>
+</html>"##
+    );
+
+    ([(header::CACHE_CONTROL, "no-store")], Html(html))
+}
+
+async fn release_manifest_json(
+    State(catalog): State<ReleaseCatalog>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(catalog.build_manifest(&headers)),
+    )
+}
+
+async fn download_artifact(
+    State(catalog): State<ReleaseCatalog>,
+    UrlPath(file): UrlPath<String>,
+) -> Response {
+    let Some((filename, content_type, bytes)) = catalog.read_download(&file) else {
+        return (StatusCode::NOT_FOUND, "Release artifact not found.").into_response();
+    };
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    (
+        [
+            (header::CONTENT_TYPE, content_type.to_owned()),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        bytes,
+    )
+        .into_response()
+}

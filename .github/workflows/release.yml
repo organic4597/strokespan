@@ -62,10 +62,28 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Collect release archives and checksums
+      - name: Collect release archives, carry forward verified iPad IPA, and build checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp artifacts/*/* dist/
+          if [ ! -f dist/StrokeSpan-iPad.ipa ]; then
+            IPA_TAG=$(gh release list -R "$REPO" --limit 20 --json tagName --jq '.[].tagName' | while read -r t; do
+              if gh release view "$t" -R "$REPO" --json assets --jq '.assets[].name' | grep -qx 'StrokeSpan-iPad.ipa'; then
+                echo "$t"
+                break
+              fi
+            done)
+            if [ -n "$IPA_TAG" ]; then
+              mkdir -p prev_ipa
+              gh release download "$IPA_TAG" -R "$REPO" -p 'StrokeSpan-iPad.ipa' -p 'SHA256SUMS.txt' -D prev_ipa
+              (cd prev_ipa && grep 'StrokeSpan-iPad.ipa' SHA256SUMS.txt | sha256sum -c -)
+              cp prev_ipa/StrokeSpan-iPad.ipa dist/StrokeSpan-iPad.ipa
+            fi
+          fi
           (cd dist && sha256sum * | sort -k2 > SHA256SUMS.txt)
       - uses: softprops/action-gh-release@v2
         with:

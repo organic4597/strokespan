@@ -224,3 +224,72 @@ async fn plain_account_identifier_and_eight_byte_password_are_supported() {
     assert_eq!(status, StatusCode::OK);
     assert!(login["token"].as_str().is_some());
 }
+
+#[tokio::test]
+async fn release_page_lists_all_platform_downloads() {
+    let dir = std::env::temp_dir().join(format!("strokespan-rel-{}", unix_time()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("StrokeSpan-iPad.ipa"), b"ipa-bytes").unwrap();
+    std::fs::write(dir.join("strokespan-windows-x64.zip"), b"zip-bytes").unwrap();
+    let center = Center::open_with_releases(
+        std::path::Path::new(":memory:"),
+        &Authority::generate_pkcs8().unwrap(),
+        Some(dir.clone()),
+    )
+    .unwrap();
+    let get = |path: &str| {
+        Request::builder()
+            .uri(path)
+            .header("Host", "strokespan.example.test")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = center.router().oneshot(get("/")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("/downloads/StrokeSpan-iPad.ipa"));
+    assert!(html.contains("/downloads/strokespan-windows-x64.zip"));
+    assert!(html.contains("apple-magnifier://install?url=https://strokespan.example.test/downloads/StrokeSpan-iPad.ipa"));
+    assert!(html.contains("strokespan-macos-arm64.tar.gz"));
+    assert!(html.contains("준비 중"));
+    let manifest_res = center
+        .router()
+        .oneshot(get("/api/releases/latest"))
+        .await
+        .unwrap();
+    assert_eq!(manifest_res.status(), StatusCode::OK);
+    let manifest: Value =
+        serde_json::from_slice(&manifest_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(manifest["assets"].as_array().unwrap().len(), 4);
+    assert_eq!(manifest["assets"][0]["available"], true);
+    assert_eq!(manifest["assets"][2]["available"], false);
+    let response = center
+        .router()
+        .oneshot(get("/downloads/StrokeSpan-iPad.ipa"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        &response.into_body().collect().await.unwrap().to_bytes()[..],
+        b"ipa-bytes"
+    );
+    for bad in [
+        "/downloads/..%2Fcenter.key",
+        "/downloads/strokespan-macos-x64.tar.gz",
+        "/downloads/other.bin",
+    ] {
+        let response = center.router().oneshot(get(bad)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{bad}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

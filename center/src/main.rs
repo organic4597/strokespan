@@ -23,18 +23,21 @@ enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
+        #[arg(long)]
+        releases_dir: Option<PathBuf>,
     },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
-    let center = Center::open(&options.database, &load_key(&options.key)?)?;
+    let key = load_key(&options.key)?;
     match options.command {
         Command::AddUser {
             email,
             password_stdin,
         } => {
+            let center = Center::open(&options.database, &key)?;
             let password = if password_stdin {
                 let mut line = String::new();
                 std::io::stdin().lock().read_line(&mut line)?;
@@ -45,7 +48,11 @@ async fn main() -> Result<()> {
             center.add_user(&email, &password)?;
             println!("Account created.");
         }
-        Command::Serve { listen } => {
+        Command::Serve {
+            listen,
+            releases_dir,
+        } => {
+            let center = Center::open_with_releases(&options.database, &key, releases_dir)?;
             eprintln!(
                 "Login center listening on {listen}; terminate public HTTPS at a reverse proxy."
             );
