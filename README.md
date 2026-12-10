@@ -8,7 +8,7 @@ StrokeSpan은 같은 네트워크에서 데스크톱 화면을 iPad로 복제합
 
 **Windows + iPadOS 16.5에서 화면 표시와 펜 드래그를 확인했습니다.** macOS 호스트는 CI를 통과했으며, 화면 캡처와 입력은 Mac 실기기에서 검증할 예정입니다.
 
-[Windows에서 연결하기](#windows에서-연결하기) · [iPad 앱 빌드·설치](#ipad-앱-빌드설치) · [개발 로드맵](#다음-작업) · [CI 실행 기록](https://github.com/organic4597/strokespan/actions/workflows/ci.yml)
+[릴리스 다운로드](https://github.com/organic4597/strokespan/releases) · [Windows에서 연결하기](#windows에서-연결하기) · [iPad 앱 빌드·설치](#ipad-앱-빌드설치) · [개발 로드맵](#다음-작업) · [CI 실행 기록](https://github.com/organic4597/strokespan/actions/workflows/ci.yml)
 
 ## 지원 상태
 
@@ -28,7 +28,14 @@ macOS는 화면 기록(Screen Recording)과 손쉬운 사용(Accessibility) 권�
 
 ## Windows에서 연결하기
 
-Rust stable, [iPad 앱](#ipad-앱-빌드설치), 두 기기가 접속할 수 있는 로컬 네트워크가 필요합니다.
+[릴리스](https://github.com/organic4597/strokespan/releases)에서 Windows ZIP과 iPad IPA를 받을 수 있습니다. 두 기기는 같은 로컬 네트워크에 연결합니다.
+
+Windows ZIP을 풀고 PowerShell에서 실행합니다. 소스에서 실행하려면 대신 아래 `cargo` 명령을 사용하세요.
+
+```powershell
+.\pencil-display.exe --list-monitors
+.\pencil-display.exe --listen 192.168.1.50:45902 --monitor 1
+```
 
 1. Windows에서 `ipconfig`로 LAN IPv4 주소를 확인합니다.
 2. 저장소 루트에서 다음 명령을 실행합니다. `192.168.1.50`과 `1`을 PC 주소와 연결할 모니터 번호로 바꾸세요.

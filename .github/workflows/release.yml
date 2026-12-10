@@ -55,4 +55,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*/*
+          fail_on_unmatched_files: true
+          draft: ${{ contains(github.ref_name, '-preview.') }}
+          prerelease: ${{ contains(github.ref_name, '-preview.') }}
           generate_release_notes: true
