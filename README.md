@@ -1,14 +1,10 @@
-# Pencil Display
+# StrokeSpan
 
-Windows 또는 macOS 화면을 iPad에 띄우고, Apple Pencil의 필압·기울기를 데스크톱 입력으로 되돌려 보내는 도구입니다. iPad를 유선/무선 액정 타블렛처럼 쓰는 것이 목적입니다.
+**iPad에서 데스크톱 화면을 보며 Apple Pencil로 그리세요.**
 
-```
-[iPad]  Apple Pencil ──▶ PencilSurface ──▶ WSS(JSON) ──┐
-   ▲                                                    │
-   └──────── JPEG 프레임 ────────── 호스트 ◀─────────────┘
-                                      │
-                                      └─▶ OS 입력 주입 (Windows: InjectSyntheticPointerInput, macOS: CGEvent)
-```
+StrokeSpan은 같은 네트워크에서 기존 모니터를 iPad로 복제하고, 펜 입력을 데스크톱 앱으로 보냅니다. Windows 호스트와 iPad 연결은 실기기에서 확인했으며, macOS 호스트는 개발 중입니다.
+
+[연결하기](#빌드와-실행) · [iPad 앱 설치](#ipad-앱) · [개발 로드맵](#다음-작업) · [CI 실행 기록](https://github.com/organic4597/strokespan/actions/workflows/ci.yml)
 
 ## 지원 상태
 
@@ -66,7 +62,7 @@ iPad 앱에 그대로 붙여넣으면 연결됩니다. `--listen`에는 이 PC�
 | `--fps` | `24` | 초당 프레임 상한 (최대 60) |
 | `--max-edge` | `1600` | 전송 이미지의 긴 변 픽셀 |
 | `--quality` | `78` | JPEG 품질 (40–95) |
-| `--capture-layered` | 꺼짐 | 레이어 창과 시스템 커서까지 캡처. Windows에서 커서가 캡처 주기로 깜빡임 |
+| `--capture-layered` | 꺼짐 | Windows의 레이어 창을 캡처하는 옵션. 커서 깜빡임을 비교할 때는 끈 상태로 테스트 |
 | `--list-monitors` | | 모니터 목록을 출력하고 종료 |
 
 ## 프로토콜
@@ -85,7 +81,7 @@ iPad 앱에 그대로 붙여넣으면 연결됩니다. `--listen`에는 이 PC�
 
 ## 문제 해결
 
-- **연결하면 PC 커서가 빠르게 깜빡임**: `CAPTUREBLT`가 DWM에 매 프레임 커서를 다시 그리게 하던 문제입니다. 기본 캡처는 `SRCCOPY`만 쓰므로 깜빡이지 않습니다. 레이어 창이 필요한 앱에서만 `--capture-layered`를 쓰세요.
+- **연결하면 PC 커서가 빠르게 깜빡임**: 원인 후보인 `CAPTUREBLT`를 기본 캡처에서 뺐습니다. 새 빌드에서 증상 재현 여부는 실기기 확인이 필요합니다.
 - **iPad가 연결되지 않음**: `--listen`에 LAN IPv4를 넣었는지, Windows 방화벽에서 해당 포트 인바운드가 허용됐는지 확인합니다.
 - **검은 화면**: 모니터 번호가 맞는지 `--list-monitors`로 확인합니다. macOS는 화면 기록 권한도 확인합니다.
 - **펜은 그려지는데 클릭이 안 됨**: 클릭은 손 모드에서만 동작합니다. 관리자 권한 앱에는 UIPI 때문에 입력이 전달되지 않습니다.
@@ -125,19 +121,13 @@ TrollStore로 ad-hoc 서명 `.ipa`를 설치하므로 개발자 계정과 프로
 
 macOS 백엔드는 Windows 개발 PC에서 컴파일할 수 없으므로(macOS용 C 툴체인 부재), CI의 macOS 러너가 유일한 컴파일 검증 경로입니다.
 
-## GitHub에 올리기
-
-```powershell
-gh auth login
-gh repo create pencil-display --private --source . --remote origin --push
-```
-
 ## 다음 작업
 
 1. Windows 트레이 아이콘 + 설정 창 + 화면 오버레이 (모니터·FPS·품질·연결 상태).
 2. 인증서·토큰을 파일로 보존해 재실행 후에도 iPad가 자동 재연결.
 3. 페어링 링크 QR 코드 표시.
 4. macOS 실기기 검증과 트레이 UI.
-5. 유선 USB 모드, 확장(가상) 디스플레이.
+5. 계정 로그인·기기 코드로 외부 네트워크에서 릴레이 연결. 같은 네트워크에서는 LAN 직접 연결 유지.
+6. 유선 USB 모드와 확장(가상) 디스플레이.
 
 자세한 제품 정의는 [docs/PRODUCT.md](docs/PRODUCT.md)를 참고하세요.

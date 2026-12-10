@@ -16,8 +16,7 @@ import sys
 import zipfile
 
 LOCAL_NETWORK_REASON = (
-    "Pencil Display streams your Windows screen over the local network and "
-    "sends Apple Pencil input to the paired PC."
+    "StrokeSpan uses your local network to receive your desktop screen and send pen input."
 )
 
 ALL_ORIENTATIONS = [
@@ -28,6 +27,7 @@ ALL_ORIENTATIONS = [
 ]
 
 ADDITIONS = {
+    "CFBundleDisplayName": "StrokeSpan",
     "NSLocalNetworkUsageDescription": LOCAL_NETWORK_REASON,
     "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
     "UIApplicationSceneManifest": {"UIApplicationSupportsMultipleScenes": False},

@@ -125,7 +125,7 @@ private struct DisplayScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Pencil Display")
+                    Text("StrokeSpan")
                         .font(.largeTitle.bold())
                     Text("Draw in Windows apps with your Apple Pencil.")
                         .font(.title3)

@@ -53,7 +53,7 @@ Apple 생태계 없이 Windows와 iPad를 조합해 필압·기울기 입력을 
 
 ## Brand Commitments
 
-제품 이름은 Pencil Display다. 기존 로고나 브랜드 자산은 없다. 기능 비교 기준은 Windows용 EasyCanvas2025이며, 그것을 대체하는 것이 목표다.
+제품 이름은 StrokeSpan(스트로크스팬)이다. 펜의 획(stroke)이 기기 사이를 건넌다는 뜻이다. 기능 비교 기준은 Windows용 EasyCanvas2025다.
 
 ## Evidence on Hand
 
