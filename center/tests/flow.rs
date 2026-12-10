@@ -202,3 +202,25 @@ async fn login_attempts_are_bounded() {
         StatusCode::TOO_MANY_REQUESTS,
     );
 }
+
+#[tokio::test]
+async fn plain_account_identifier_and_eight_byte_password_are_supported() {
+    let center = Center::open(
+        std::path::Path::new(":memory:"),
+        &Authority::generate_pkcs8().unwrap(),
+    )
+    .unwrap();
+    assert!(center.add_user("bad id", "password123").is_err());
+    assert!(center.add_user("operator01", "short77").is_err());
+    center.add_user("Operator01", "Pass1234567").unwrap();
+    let (status, login) = call(
+        &center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"Pass1234567"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(login["token"].as_str().is_some());
+}

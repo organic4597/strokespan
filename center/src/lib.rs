@@ -99,10 +99,13 @@ impl Center {
 
     pub fn add_user(&self, email: &str, password: &str) -> Result<()> {
         let email = email.trim().to_ascii_lowercase();
-        ensure!(email.contains('@') && email.len() <= 254, "invalid email");
         ensure!(
-            (12..=1024).contains(&password.len()),
-            "password must have 12..1024 UTF-8 bytes"
+            !email.is_empty() && email.len() <= 254 && !email.chars().any(char::is_whitespace),
+            "invalid account identifier"
+        );
+        ensure!(
+            (8..=1024).contains(&password.len()),
+            "password must have 8..1024 UTF-8 bytes"
         );
         let hash = password_hash(password)?;
         self.db.lock().unwrap().execute(

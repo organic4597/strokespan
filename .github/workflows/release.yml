@@ -16,20 +16,30 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: linux-center-x64
+            os: ubuntu-latest
+            package: strokespan-center
+            archive: strokespan-center-linux-x64.tar.gz
           - name: windows-x64
             os: windows-latest
+            package: pencil-display
             archive: strokespan-windows-x64.zip
           - name: macos-arm64
             os: macos-latest
+            package: pencil-display
             archive: strokespan-macos-arm64.tar.gz
           - name: macos-x64
             os: macos-15-intel
+            package: pencil-display
             archive: strokespan-macos-x64.tar.gz
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked -p ${{ matrix.package }}
+      - name: Package (Linux center)
+        if: runner.os == 'Linux'
+        run: tar -czf ${{ matrix.archive }} -C target/release strokespan-center
       - name: Package (Windows)
         if: runner.os == 'Windows'
         run: Compress-Archive -Path target\release\pencil-display.exe -DestinationPath ${{ matrix.archive }}
@@ -52,9 +62,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Collect release archives and checksums
+        run: |
+          mkdir -p dist
+          cp artifacts/*/* dist/
+          (cd dist && sha256sum * | sort -k2 > SHA256SUMS.txt)
       - uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*/*
+          files: dist/*
           fail_on_unmatched_files: true
           draft: ${{ contains(github.ref_name, '-preview.') }}
           prerelease: ${{ contains(github.ref_name, '-preview.') }}
