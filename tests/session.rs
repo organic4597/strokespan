@@ -161,6 +161,12 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Self {
+        Self::start_with_authority(None).await
+    }
+
+    async fn start_with_authority(
+        authority: Option<&pencil_display::authorization::Authority>,
+    ) -> Self {
         let backend = Arc::new(TestBackend::new());
         let display = DisplayRect::new(-1920, 0, 0, 1080).unwrap();
         let options = SessionServerOptions::new(
@@ -168,10 +174,29 @@ impl TestServer {
             display,
             Duration::from_millis(20),
         );
-        let bound = BoundSessionServer::bind(options, Arc::clone(&backend) as Arc<_>).unwrap();
+        let mut bound = BoundSessionServer::bind(options, Arc::clone(&backend) as Arc<_>).unwrap();
         let addr = bound.address();
         let fingerprint = bound.fingerprint().to_owned();
-        let token = bound.token().to_owned();
+        let token = if let Some(authority) = authority {
+            let token = authority
+                .issue(
+                    "test-host",
+                    &fingerprint,
+                    pencil_display::authorization::unix_time(),
+                )
+                .unwrap();
+            bound.use_center(
+                pencil_display::authorization::DirectVerifier::new(
+                    &authority.public_key(),
+                    "test-host",
+                    &fingerprint,
+                )
+                .unwrap(),
+            );
+            token
+        } else {
+            bound.token().to_owned()
+        };
         let handle = bound.handle();
         let task = tokio::spawn(async move { bound.serve().await });
         // Ensure accept loop is listening before clients connect.
@@ -289,6 +314,58 @@ fn assert_valid_jpeg(bytes: &[u8]) {
         &[0xFF, 0xD9],
         "missing JPEG EOI marker"
     );
+}
+
+#[tokio::test]
+async fn center_ticket_streams_directly_and_cannot_be_replayed() {
+    let authority = pencil_display::authorization::Authority::generate().unwrap();
+    let server = TestServer::start_with_authority(Some(&authority)).await;
+    assert!(
+        server
+            .connect_ws(Some("00000000000000000000000000000000"))
+            .await
+            .is_err()
+    );
+    let (mut client, _) = server.connect_ws(Some(&server.token)).await.unwrap();
+    assert_valid_jpeg(&next_jpeg_frame(&mut client).await);
+    client
+        .send(WsMessage::Text(
+            r#"{"phase":"down","x":0.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#.into(),
+        ))
+        .await
+        .unwrap();
+    server.wait_for_pen_events(1).await;
+    drop(client);
+    let events = server.wait_for_pen_events(2).await;
+    assert_eq!(events.last().unwrap().phase, PenPhase::Up);
+    // Cleanup completes before a fresh client can reserve the only slot.
+    let response = timeout(TEST_TIMEOUT, async {
+        loop {
+            match server.connect_ws(Some(&server.token)).await {
+                Err(WsError::Http(response)) if response.status() == StatusCode::CONFLICT => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => break result,
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(response, WsError::Http(response) if response.status()==StatusCode::UNAUTHORIZED)
+    );
+    let ticket = authority
+        .issue(
+            "test-host",
+            &server.fingerprint,
+            pencil_display::authorization::unix_time(),
+        )
+        .unwrap();
+    let (mut client, _) = server.connect_ws(Some(&ticket)).await.unwrap();
+    assert_valid_jpeg(&next_jpeg_frame(&mut client).await);
+    drop(client);
+    server.shutdown().await;
 }
 
 #[tokio::test]

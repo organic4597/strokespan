@@ -3,3 +3,8 @@
 /ipad/PencilDisplay.xcodeproj/xcuserdata/
 *.ipa
 .DS_Store
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.key
+.env

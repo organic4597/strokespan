@@ -13,14 +13,17 @@ struct PencilDisplayApp: App {
 private struct DisplayScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var connection = DisplayConnection()
+    @StateObject private var center = LoginCenter()
+    @StateObject private var usb = USBConnection()
     @State private var mode: InputMode = .pen
     @State private var heldFrame: UIImage?
     @State private var linkText = ""
     @State private var showLinkEntry = false
+    @State private var didAutoConnect = false
 
     /// Keeps the last picture on screen while the connection recovers, so a
     /// dropped socket never throws the user back to a setup form mid-drawing.
-    private var displayedFrame: UIImage? { connection.frame ?? heldFrame }
+    private var displayedFrame: UIImage? { usb.frame ?? connection.frame ?? heldFrame }
     private var isConnecting: Bool { connection.status == .connecting }
 
     var body: some View {
@@ -34,13 +37,17 @@ private struct DisplayScreen: View {
         .onChange(of: connection.frame) { frame in
             if let frame { heldFrame = frame }
         }
+        .onChange(of: usb.frame) { frame in
+            if let frame { heldFrame = frame }
+        }
         .onChange(of: connection.status) { status in
-            UIApplication.shared.isIdleTimerDisabled = status == .streaming
+            UIApplication.shared.isIdleTimerDisabled = status == .streaming || usb.active
         }
         .onChange(of: scenePhase) { phase in
             guard phase == .background else { return }
             heldFrame = nil
             connection.disconnect()
+            usb.stop()
         }
     }
 
@@ -65,6 +72,7 @@ private struct DisplayScreen: View {
                 Button {
                     heldFrame = nil
                     connection.disconnect()
+                    usb.stop()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
@@ -76,11 +84,13 @@ private struct DisplayScreen: View {
             .frame(height: 52)
             .background(.bar)
 
-            PencilSurface(frame: frame, mode: mode, send: connection.send)
+            PencilSurface(frame: frame, mode: mode, send: { sample in
+                if usb.active { usb.send(sample) } else { connection.send(sample) }
+            })
         }
         .background(.black)
         .overlay(alignment: .top) {
-            if connection.status != .streaming {
+            if connection.status != .streaming && !usb.active {
                 recoveryBanner.padding(.top, 64)
             }
         }
@@ -134,6 +144,26 @@ private struct DisplayScreen: View {
 
                 statusRow
 
+                DisclosureGroup("Account login · direct local connection") {
+                    centerEntry.padding(.top, 14)
+                }
+                DisclosureGroup("USB cable · experimental") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Connect a data cable, trust this computer, then run pencil-display --usb on the desktop. This mode uses a local pairing code, not account login.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Text(usb.status).font(.footnote)
+                        if !usb.code.isEmpty {
+                            Text(usb.code).font(.callout.monospaced()).textSelection(.enabled)
+                            Button("Stop USB listener") { usb.stop() }.frame(minHeight: 44)
+                        } else {
+                            Button("Listen over USB") {
+                                connection.disconnect()
+                                usb.start()
+                            }.frame(minHeight: 44)
+                        }
+                    }.padding(.top, 14)
+                }
+
                 if connection.hasSavedLink {
                     Button("Reconnect") { connectSaved() }
                         .buttonStyle(.borderedProminent)
@@ -160,7 +190,8 @@ private struct DisplayScreen: View {
         .scrollDismissesKeyboard(.interactively)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = false
-            if connection.hasSavedLink, connection.status == .idle {
+            if !didAutoConnect, connection.hasSavedLink, connection.status == .idle {
+                didAutoConnect = true
                 connectSaved()
             }
         }
@@ -224,15 +255,73 @@ private struct DisplayScreen: View {
         }
     }
 
+    private var centerEntry: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if center.signedIn {
+                if center.hosts.isEmpty {
+                    Text("No registered desktops. Start the host with --center and enter its code.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(center.hosts) { host in
+                    Button("Connect to \(host.name)") {
+                        Task {
+                            if let grant = await center.connectHost(host.id) {
+                                connectGrant(grant)
+                            }
+                        }
+                    }
+                    .frame(minHeight: 44)
+                    .disabled(center.busy)
+                }
+                TextField("6-digit code from the desktop", text: $center.code)
+                    .keyboardType(.numberPad).textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Desktop pairing code")
+                Button("Pair and connect directly") {
+                    Task { if let grant = await center.redeem() { connectGrant(grant) } }
+                }.disabled(center.busy || center.code.count != 6).frame(minHeight: 44)
+                Button("Sign out") { Task { await center.logout() } }.frame(minHeight: 44)
+            } else {
+                TextField("https://your-login-center", text: $center.address)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .textFieldStyle(.roundedBorder).accessibilityLabel("Login center address")
+                TextField("Account email", text: $center.email)
+                    .keyboardType(.emailAddress).textInputAutocapitalization(.never)
+                    .autocorrectionDisabled().textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Account email")
+                SecureField("Password", text: $center.password)
+                    .textFieldStyle(.roundedBorder).accessibilityLabel("Account password")
+                Button("Sign in") { Task { await center.login() } }
+                    .frame(minHeight: 44).disabled(center.busy || center.email.isEmpty || center.password.isEmpty)
+            }
+            if center.busy { ProgressView("Contacting login center…") }
+            if let error = center.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.footnote).fixedSize(horizontal: false, vertical: true)
+            }
+            Text("The server approves the connection. Screen and pen data travel directly over the local network. Wired IP connections use the same path.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func connectGrant(_ grant: AuthorizedSession) {
+        heldFrame = nil
+        usb.stop()
+        connection.connectAuthorized(grant) {
+            try await center.grant(grant.host_id).link
+        }
+    }
+
     private func connect() {
         let text = linkText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         heldFrame = nil
+        usb.stop()
         connection.connect(text)
     }
 
     private func connectSaved() {
         heldFrame = nil
+        usb.stop()
         connection.connectSaved()
     }
 }

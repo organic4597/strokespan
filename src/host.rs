@@ -35,6 +35,18 @@ struct Options {
     /// windows.
     #[arg(long)]
     capture_layered: bool,
+    /// HTTPS login center. Used only to authorize a direct local connection.
+    #[arg(long, requires = "email")]
+    center: Option<String>,
+    #[arg(long, requires = "center")]
+    email: Option<String>,
+    #[arg(long, default_value = "Desktop")]
+    name: String,
+    /// Direct cable connection through Apple's local USB service; no LAN listener.
+    #[arg(long, conflicts_with_all=["center","email"])]
+    usb: bool,
+    #[arg(long, requires = "usb")]
+    usb_device: Option<String>,
 }
 
 struct DesktopBackend {
@@ -112,7 +124,16 @@ pub async fn run() -> Result<()> {
         quality: options.quality,
         layered: options.capture_layered,
     });
-    let server = BoundSessionServer::bind(
+    if options.usb {
+        return crate::usb_host::run(
+            backend,
+            monitor.rect,
+            Duration::from_secs(1) / u32::from(options.fps),
+            options.usb_device.as_deref(),
+        )
+        .await;
+    }
+    let mut server = BoundSessionServer::bind(
         SessionServerOptions::new(
             options.listen,
             monitor.rect,
@@ -120,7 +141,60 @@ pub async fn run() -> Result<()> {
         ),
         backend,
     )?;
-    println!("Copy this pairing link to the iPad app:");
-    println!("{}", server.pairing_link());
+    if let Some(center) = options.center {
+        let url = reqwest::Url::parse(&center)?;
+        ensure!(
+            url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.path() == "/",
+            "center must be an HTTPS origin"
+        );
+        let password = rpassword::prompt_password("StrokeSpan account password: ")?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        let origin = center.trim_end_matches('/');
+        let login: serde_json::Value = client
+            .post(format!("{origin}/v1/auth/login"))
+            .json(&serde_json::json!({"email":options.email,"password":password}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let token = login["token"]
+            .as_str()
+            .context("center omitted login token")?;
+        let register: serde_json::Value = client.post(format!("{origin}/v1/devices")).bearer_auth(token)
+            .json(&serde_json::json!({"name":options.name,"endpoint":format!("wss://{}/session",server.address()),"fingerprint":server.fingerprint()}))
+            .send().await?.error_for_status()?.json().await?;
+        let verifier = pencil_display::authorization::DirectVerifier::new(
+            register["public_key"]
+                .as_str()
+                .context("center omitted public key")?,
+            register["host_id"]
+                .as_str()
+                .context("center omitted host id")?,
+            server.fingerprint(),
+        )?;
+        server.use_center(verifier);
+        println!(
+            "Sign into the same account on iPad. Pairing code: {} (5 minutes)",
+            register["code"].as_str().context("center omitted code")?
+        );
+        // The desktop does not need a renewable login token while streaming.
+        let _ = client
+            .post(format!("{origin}/v1/auth/logout"))
+            .bearer_auth(token)
+            .send()
+            .await;
+    } else {
+        println!("Copy this pairing link to the iPad app:");
+        println!("{}", server.pairing_link());
+    }
     server.serve().await
 }

@@ -1,0 +1,471 @@
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use anyhow::{Context, Result, ensure};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path as UrlPath, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use pencil_display::authorization::{Authority, unix_time};
+use ring::{
+    digest::{SHA256, digest},
+    rand::{SecureRandom, SystemRandom},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+pub struct Center {
+    db: Mutex<Connection>,
+    authority: Authority,
+    limits: Mutex<HashMap<String, (u64, u32)>>,
+    dummy_hash: String,
+}
+
+#[derive(Debug)]
+struct Failure(StatusCode);
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            "Request rejected. Check your credentials, code and device registration.",
+        )
+            .into_response()
+    }
+}
+type Api<T> = std::result::Result<Json<T>, Failure>;
+
+#[derive(Deserialize, Serialize)]
+pub struct Credentials {
+    pub email: String,
+    pub password: String,
+}
+#[derive(Deserialize, Serialize)]
+pub struct Registration {
+    pub name: String,
+    pub endpoint: String,
+    pub fingerprint: String,
+}
+#[derive(Deserialize, Serialize)]
+pub struct HostRegistration {
+    pub host_id: String,
+    pub public_key: String,
+    pub code: String,
+}
+#[derive(Deserialize, Serialize)]
+pub struct Login {
+    pub token: String,
+}
+#[derive(Deserialize, Serialize)]
+pub struct PairRequest {
+    pub code: String,
+}
+#[derive(Deserialize, Serialize)]
+pub struct DirectSession {
+    pub host_id: String,
+    pub endpoint: String,
+    pub fingerprint: String,
+    pub token: String,
+}
+#[derive(Deserialize, Serialize)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+}
+
+impl Center {
+    pub fn open(path: &Path, key: &[u8]) -> Result<Arc<Self>> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA foreign_keys=ON;
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, hash TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS logins(hash TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS hosts(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, endpoint TEXT NOT NULL, fingerprint TEXT NOT NULL, code_hash TEXT UNIQUE, code_expires INTEGER NOT NULL);")?;
+        Ok(Arc::new(Self {
+            db: Mutex::new(db),
+            authority: Authority::from_pkcs8(key)?,
+            limits: Mutex::default(),
+            dummy_hash: password_hash(&random_token())?,
+        }))
+    }
+
+    pub fn add_user(&self, email: &str, password: &str) -> Result<()> {
+        let email = email.trim().to_ascii_lowercase();
+        ensure!(email.contains('@') && email.len() <= 254, "invalid email");
+        ensure!(
+            (12..=1024).contains(&password.len()),
+            "password must have 12..1024 UTF-8 bytes"
+        );
+        let hash = password_hash(password)?;
+        self.db.lock().unwrap().execute(
+            "INSERT INTO users VALUES(?1,?2,?3)",
+            params![random_token(), email, hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn router(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/healthz", get(|| async { "ok" }))
+            .route("/v1/auth/login", post(login))
+            .route("/v1/auth/logout", post(logout))
+            .route("/v1/devices", get(devices).post(register))
+            .route("/v1/devices/{id}", delete(revoke))
+            .route("/v1/pairing/redeem", post(pair))
+            .route("/v1/sessions/{id}", post(session))
+            .layer(DefaultBodyLimit::max(8192))
+            .with_state(Arc::clone(self))
+    }
+
+    fn limit(&self, key: String, max: u32) -> std::result::Result<(), Failure> {
+        let minute = unix_time() / 60;
+        let mut limits = self
+            .limits
+            .lock()
+            .map_err(|_| Failure(StatusCode::INTERNAL_SERVER_ERROR))?;
+        limits.retain(|_, (window, _)| *window == minute);
+        if limits.len() >= 4096 && !limits.contains_key(&key) {
+            return Err(Failure(StatusCode::TOO_MANY_REQUESTS));
+        }
+        let (_, count) = limits.entry(key).or_insert((minute, 0));
+        if *count >= max {
+            return Err(Failure(StatusCode::TOO_MANY_REQUESTS));
+        }
+        *count += 1;
+        Ok(())
+    }
+
+    fn owner(&self, headers: &HeaderMap) -> std::result::Result<String, Failure> {
+        let token = bearer(headers).ok_or(Failure(StatusCode::UNAUTHORIZED))?;
+        self.db
+            .lock()
+            .map_err(|_| Failure(StatusCode::INTERNAL_SERVER_ERROR))?
+            .query_row(
+                "SELECT owner FROM logins WHERE hash=?1 AND expires>?2",
+                params![hash(token), unix_time()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .ok_or(Failure(StatusCode::UNAUTHORIZED))
+    }
+
+    fn grant(
+        &self,
+        db: &Connection,
+        owner: &str,
+        host: &str,
+    ) -> std::result::Result<DirectSession, Failure> {
+        let (endpoint, fingerprint): (String, String) = db
+            .query_row(
+                "SELECT endpoint,fingerprint FROM hosts WHERE id=?1 AND owner=?2",
+                params![host, owner],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?
+            .ok_or(Failure(StatusCode::NOT_FOUND))?;
+        let token = self
+            .authority
+            .issue(host, &fingerprint, unix_time())
+            .map_err(internal)?;
+        Ok(DirectSession {
+            host_id: host.into(),
+            endpoint,
+            fingerprint,
+            token,
+        })
+    }
+}
+
+async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>) -> Api<Login> {
+    center.limit("all-logins".into(), 30)?;
+    let email = body.email.trim().to_ascii_lowercase();
+    if email.len() > 254 || body.password.len() > 1024 {
+        return Err(Failure(StatusCode::BAD_REQUEST));
+    }
+    center.limit(format!("login:{email}"), 5)?;
+    tokio::task::spawn_blocking(move || {
+        let row: Option<(String, String)> = center
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT id,hash FROM users WHERE email=?1", [&email], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(internal)?;
+        let encoded = row
+            .as_ref()
+            .map(|(_, hash)| hash)
+            .unwrap_or(&center.dummy_hash);
+        let valid = PasswordHash::new(encoded).ok().is_some_and(|hash| {
+            Argon2::default()
+                .verify_password(body.password.as_bytes(), &hash)
+                .is_ok()
+        });
+        let Some((owner, _)) = row.filter(|_| valid) else {
+            return Err(Failure(StatusCode::UNAUTHORIZED));
+        };
+        let token = random_token();
+        let db = center.db.lock().unwrap();
+        db.execute("DELETE FROM logins WHERE expires<=?1", [unix_time()])
+            .map_err(internal)?;
+        db.execute(
+            "INSERT INTO logins VALUES(?1,?2,?3)",
+            params![hash(&token), owner, unix_time() + 43200],
+        )
+        .map_err(internal)?;
+        Ok(Json(Login { token }))
+    })
+    .await
+    .map_err(internal)?
+}
+
+async fn logout(State(center): State<Arc<Center>>, headers: HeaderMap) -> Api<bool> {
+    center.owner(&headers)?;
+    center
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM logins WHERE hash=?1",
+            [hash(bearer(&headers).unwrap())],
+        )
+        .map_err(internal)?;
+    Ok(Json(true))
+}
+
+async fn register(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    Json(body): Json<Registration>,
+) -> Api<HostRegistration> {
+    let owner = center.owner(&headers)?;
+    center.limit(format!("register:{owner}"), 5)?;
+    if body.name.trim().is_empty()
+        || body.name.len() > 100
+        || !valid_endpoint(&body.endpoint)
+        || body.fingerprint.len() != 64
+        || !body
+            .fingerprint
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(Failure(StatusCode::BAD_REQUEST));
+    }
+    let host_id = random_token();
+    let mut db = center.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    // A host process registers its fresh TLS identity on each launch. Replacing
+    // a same-named host deliberately invalidates old tickets and device IDs.
+    tx.execute(
+        "DELETE FROM hosts WHERE owner=?1 AND name=?2",
+        params![owner, body.name],
+    )
+    .map_err(internal)?;
+    let code = (0..16)
+        .find_map(|_| {
+            let code = random_code();
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM hosts WHERE code_hash=?1)",
+                    [hash(&code)],
+                    |r| r.get(0),
+                )
+                .ok()?;
+            (!exists).then_some(code)
+        })
+        .ok_or(Failure(StatusCode::SERVICE_UNAVAILABLE))?;
+    tx.execute(
+        "INSERT INTO hosts VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            host_id,
+            owner,
+            body.name,
+            body.endpoint,
+            body.fingerprint,
+            hash(&code),
+            unix_time() + 300
+        ],
+    )
+    .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(HostRegistration {
+        host_id,
+        public_key: center.authority.public_key(),
+        code,
+    }))
+}
+
+async fn pair(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    Json(body): Json<PairRequest>,
+) -> Api<DirectSession> {
+    let owner = center.owner(&headers)?;
+    center.limit(format!("pair:{owner}"), 5)?;
+    if body.code.len() != 6 || !body.code.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(Failure(StatusCode::BAD_REQUEST));
+    }
+    let mut db = center.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    let id: String = tx
+        .query_row(
+            "SELECT id FROM hosts WHERE owner=?1 AND code_hash=?2 AND code_expires>?3",
+            params![owner, hash(&body.code), unix_time()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or(Failure(StatusCode::BAD_REQUEST))?;
+    let grant = center.grant(&tx, &owner, &id)?;
+    tx.execute(
+        "UPDATE hosts SET code_hash=NULL,code_expires=0 WHERE id=?1",
+        [&id],
+    )
+    .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(grant))
+}
+
+async fn session(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Api<DirectSession> {
+    let owner = center.owner(&headers)?;
+    center.limit(format!("session:{owner}"), 30)?;
+    Ok(Json(center.grant(
+        &center.db.lock().unwrap(),
+        &owner,
+        &id,
+    )?))
+}
+
+async fn devices(State(center): State<Arc<Center>>, headers: HeaderMap) -> Api<Vec<Device>> {
+    let owner = center.owner(&headers)?;
+    let db = center.db.lock().unwrap();
+    let mut query = db
+        .prepare("SELECT id,name FROM hosts WHERE owner=?1 ORDER BY name")
+        .map_err(internal)?;
+    let list = query
+        .query_map([owner], |r| {
+            Ok(Device {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })
+        .map_err(internal)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(internal)?;
+    Ok(Json(list))
+}
+
+async fn revoke(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Api<bool> {
+    let owner = center.owner(&headers)?;
+    let changed = center
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM hosts WHERE id=?1 AND owner=?2",
+            params![id, owner],
+        )
+        .map_err(internal)?;
+    if changed == 0 {
+        return Err(Failure(StatusCode::NOT_FOUND));
+    }
+    Ok(Json(true))
+}
+
+fn internal<E>(_error: E) -> Failure {
+    Failure(StatusCode::INTERNAL_SERVER_ERROR)
+}
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("Authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+fn hash(value: &str) -> String {
+    digest(&SHA256, value.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn random_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+fn random_code() -> String {
+    loop {
+        let mut bytes = [0; 4];
+        SystemRandom::new().fill(&mut bytes).expect("OS randomness");
+        let number = u32::from_le_bytes(bytes);
+        if number < u32::MAX - (u32::MAX % 1_000_000) {
+            return format!("{:06}", number % 1_000_000);
+        }
+    }
+}
+fn password_hash(password: &str) -> Result<String> {
+    let salt = SaltString::encode_b64(uuid::Uuid::new_v4().as_bytes())
+        .map_err(|_| anyhow::anyhow!("generate salt"))?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|_| anyhow::anyhow!("hash password"))
+}
+pub fn valid_endpoint(value: &str) -> bool {
+    value
+        .strip_prefix("wss://")
+        .and_then(|s| s.strip_suffix("/session"))
+        .and_then(|s| s.parse::<std::net::SocketAddrV4>().ok())
+        .is_some_and(|s| {
+            s.port() != 0
+                && (s.ip().is_private() || s.ip().is_link_local() || *s.ip() == Ipv4Addr::LOCALHOST)
+        })
+}
+
+pub fn load_key(path: &Path) -> Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            Authority::from_pkcs8(&bytes)?;
+            Ok(bytes)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            use std::io::Write;
+            let bytes = Authority::generate_pkcs8()?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
+                .open(path)
+                .context("create center signing key")?
+                .write_all(&bytes)?;
+            Ok(bytes)
+        }
+        Err(error) => Err(error.into()),
+    }
+}

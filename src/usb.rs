@@ -1,0 +1,166 @@
+//! Apple usbmuxd protocol. Only the local Apple device service is contacted.
+//! The device must already be paired using the OS "Trust this computer" flow.
+use anyhow::{Context, Result, ensure};
+use plist::{Dictionary, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const DEVICE_PORT: u16 = 45903;
+const MAX_REPLY: usize = 1024 * 1024;
+
+pub trait UsbStream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> UsbStream for T {}
+
+pub async fn connect(serial: Option<&str>) -> Result<Box<dyn UsbStream>> {
+    let mut list = daemon().await?;
+    let request = message("ListDevices");
+    let reply = exchange(&mut list, request).await?;
+    let devices = reply
+        .get("DeviceList")
+        .and_then(Value::as_array)
+        .context("Apple device service returned no device list")?;
+    let mut candidates = Vec::new();
+    for entry in devices {
+        let Some(properties) = entry
+            .as_dictionary()
+            .and_then(|d| d.get("Properties"))
+            .and_then(Value::as_dictionary)
+        else {
+            continue;
+        };
+        if properties.get("ConnectionType").and_then(Value::as_string) != Some("USB") {
+            continue;
+        }
+        let Some(id) = entry
+            .as_dictionary()
+            .and_then(|d| d.get("DeviceID"))
+            .and_then(Value::as_unsigned_integer)
+        else {
+            continue;
+        };
+        let name = properties
+            .get("SerialNumber")
+            .and_then(Value::as_string)
+            .unwrap_or("");
+        if serial.is_none_or(|selected| selected == name) {
+            candidates.push(id);
+        }
+    }
+    ensure!(
+        candidates.len() == 1,
+        "connect exactly one trusted USB iPad, or use --usb-device <serial>. Found {} matching USB devices",
+        candidates.len()
+    );
+    let mut stream = daemon().await?;
+    let mut request = message("Connect");
+    request.insert("DeviceID".into(), Value::Integer(candidates[0].into()));
+    request.insert(
+        "PortNumber".into(),
+        Value::Integer(u64::from(DEVICE_PORT.to_be()).into()),
+    );
+    let reply = exchange(&mut stream, request).await?;
+    ensure!(
+        reply.get("Number").and_then(Value::as_unsigned_integer) == Some(0),
+        "Apple device service could not open port {DEVICE_PORT}; open USB mode on the iPad and trust this computer"
+    );
+    Ok(stream)
+}
+
+async fn daemon() -> Result<Box<dyn UsbStream>> {
+    #[cfg(windows)]
+    {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", 27015))
+            .await
+            .context("start Apple Mobile Device Service (install Apple Devices/iTunes drivers)")?;
+        stream.set_nodelay(true)?;
+        Ok(Box::new(stream))
+    }
+    #[cfg(unix)]
+    {
+        Ok(Box::new(
+            tokio::net::UnixStream::connect("/var/run/usbmuxd")
+                .await
+                .context("connect to Apple's local usbmuxd service")?,
+        ))
+    }
+}
+
+fn message(kind: &str) -> Dictionary {
+    let mut d = Dictionary::new();
+    for (key, value) in [
+        ("MessageType", kind),
+        ("ClientVersionString", "StrokeSpan"),
+        ("ProgName", "StrokeSpan"),
+    ] {
+        d.insert(key.into(), Value::String(value.into()));
+    }
+    d
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+    stream: &mut S,
+    request: Dictionary,
+) -> Result<Dictionary> {
+    let mut payload = Vec::new();
+    Value::Dictionary(request).to_writer_xml(&mut payload)?;
+    let mut header = Vec::with_capacity(16);
+    for value in [(payload.len() + 16) as u32, 1, 8, 1] {
+        header.extend_from_slice(&value.to_le_bytes());
+    }
+    stream.write_all(&header).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+    let size = stream.read_u32_le().await? as usize;
+    let version = stream.read_u32_le().await?;
+    let kind = stream.read_u32_le().await?;
+    let tag = stream.read_u32_le().await?;
+    ensure!(
+        (16..=MAX_REPLY).contains(&size) && version == 1 && kind == 8 && tag == 1,
+        "invalid usbmuxd response header"
+    );
+    let mut bytes = vec![0; size - 16];
+    stream.read_exact(&mut bytes).await?;
+    Value::from_reader(std::io::Cursor::new(bytes))?
+        .into_dictionary()
+        .context("usbmuxd response is not a dictionary")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn framing_accepts_valid_reply_and_rejects_unbounded_length() {
+        for valid in [true, false] {
+            let (mut client, mut server) = tokio::io::duplex(8192);
+            let task = tokio::spawn(async move {
+                let size = server.read_u32_le().await.unwrap() as usize;
+                let mut rest = vec![0; size - 4];
+                server.read_exact(&mut rest).await.unwrap();
+                assert_eq!(u32::from_le_bytes(rest[..4].try_into().unwrap()), 1);
+                let mut d = Dictionary::new();
+                d.insert("Number".into(), Value::Integer(0.into()));
+                let mut body = vec![];
+                Value::Dictionary(d).to_writer_xml(&mut body).unwrap();
+                for value in [
+                    if valid {
+                        (body.len() + 16) as u32
+                    } else {
+                        u32::MAX
+                    },
+                    1,
+                    8,
+                    1,
+                ] {
+                    server.write_u32_le(value).await.unwrap();
+                }
+                if valid {
+                    server.write_all(&body).await.unwrap();
+                }
+            });
+            assert_eq!(
+                exchange(&mut client, message("Connect")).await.is_ok(),
+                valid
+            );
+            task.await.unwrap();
+        }
+    }
+}

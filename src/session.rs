@@ -22,6 +22,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use crate::authorization::{DirectVerifier, unix_time};
 use crate::protocol::{DisplayRect, PenSample, PixelPen, Stroke};
 
 pub const SESSION_PATH: &str = "/session";
@@ -74,6 +75,7 @@ struct SessionConfig {
     client_timeout: Duration,
     write_timeout: Duration,
     backend: Arc<dyn SessionBackend>,
+    authorization: Arc<std::sync::RwLock<Option<DirectVerifier>>>,
 }
 
 pub struct BoundSessionServer {
@@ -83,6 +85,7 @@ pub struct BoundSessionServer {
     handle: Handle<SocketAddr>,
     server: axum_server::Server<SocketAddr, RustlsAcceptor<NoDelayAcceptor>>,
     router: Router,
+    authorization: Arc<std::sync::RwLock<Option<DirectVerifier>>>,
 }
 
 impl BoundSessionServer {
@@ -100,6 +103,7 @@ impl BoundSessionServer {
         let (tls, fingerprint) = session_certificate(&ip.to_string())?;
         let address = listener.local_addr()?;
         let token = Uuid::new_v4().simple().to_string();
+        let authorization = Arc::new(std::sync::RwLock::new(None));
         let config = SessionConfig {
             token: Arc::from(token.as_str()),
             slot: Arc::new(Semaphore::new(1)),
@@ -108,6 +112,7 @@ impl BoundSessionServer {
             client_timeout: options.client_timeout,
             write_timeout: options.write_timeout,
             backend,
+            authorization: Arc::clone(&authorization),
         };
         let router = Router::new()
             .route(SESSION_PATH, get(upgrade))
@@ -124,6 +129,7 @@ impl BoundSessionServer {
             handle,
             server,
             router,
+            authorization,
         })
     }
 
@@ -148,6 +154,10 @@ impl BoundSessionServer {
 
     pub fn handle(&self) -> Handle<SocketAddr> {
         self.handle.clone()
+    }
+
+    pub fn use_center(&mut self, verifier: DirectVerifier) {
+        *self.authorization.write().unwrap() = Some(verifier);
     }
 
     pub async fn serve(self) -> Result<()> {
@@ -183,9 +193,9 @@ async fn upgrade(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if !token.is_some_and(|value| bool::from(value.as_bytes().ct_eq(config.token.as_bytes()))) {
+    let Some(token) = token else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
     let socket = match socket {
         Ok(socket) => socket,
         Err(rejection) => return rejection.into_response(),
@@ -193,13 +203,44 @@ async fn upgrade(
     let Ok(permit) = config.slot.clone().try_acquire_owned() else {
         return StatusCode::CONFLICT.into_response();
     };
+    let deadline = {
+        let authorization = config.authorization.read().unwrap();
+        if let Some(verifier) = authorization.as_ref() {
+            let Some(deadline) = verifier.consume(token, unix_time()) else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            Some(deadline)
+        } else {
+            if !bool::from(token.as_bytes().ct_eq(config.token.as_bytes())) {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            None
+        }
+    };
     socket
         .max_frame_size(INPUT_LIMIT)
         .max_message_size(INPUT_LIMIT)
-        .on_upgrade(move |socket| stream(socket, config, permit))
+        .on_upgrade(move |socket| async move {
+            if let Some(deadline) = deadline {
+                // Do not cancel stream cleanup: ending the reader is handled by the
+                // same path as a timeout, so the pen worker still releases contact.
+                let mut config = config;
+                config.client_timeout = config
+                    .client_timeout
+                    .min(Duration::from_secs(deadline.saturating_sub(unix_time())));
+                stream_until(socket, config, permit, Some(deadline)).await;
+            } else {
+                stream_until(socket, config, permit, None).await;
+            }
+        })
 }
 
-async fn stream(socket: WebSocket, config: SessionConfig, _permit: OwnedSemaphorePermit) {
+async fn stream_until(
+    socket: WebSocket,
+    config: SessionConfig,
+    _permit: OwnedSemaphorePermit,
+    deadline: Option<u64>,
+) {
     let (frame_tx, mut frames) = watch::channel(None);
     let (input, input_rx) = mpsc::channel(64);
     let display = config.display;
@@ -212,6 +253,11 @@ async fn stream(socket: WebSocket, config: SessionConfig, _permit: OwnedSemaphor
     let (mut writer, mut reader) = socket.split();
 
     let pen_finished = tokio::select! {
+        _ = async {
+            if let Some(deadline) = deadline {
+                tokio::time::sleep(Duration::from_secs(deadline.saturating_sub(unix_time()))).await;
+            } else { std::future::pending::<()>().await; }
+        } => false,
         result = &mut pen => {
             log_worker("Pen", result);
             true
@@ -287,7 +333,7 @@ fn capture_frames(config: SessionConfig, frames: watch::Sender<Option<Bytes>>) -
     Ok(())
 }
 
-fn inject_samples(
+pub fn inject_samples(
     backend: Arc<dyn SessionBackend>,
     display: DisplayRect,
     mut events: mpsc::Receiver<PenSample>,

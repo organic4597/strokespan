@@ -62,11 +62,11 @@ New-Item -ItemType Directory -Force -Path $Output | Out-Null
     --name PencilDisplay `
     --bundle-id dev.pencildisplay.ios `
     --developer 'Pencil Display' `
-    --version 1.0 --build-number 1 `
+    --version 0.1.1 --build-number 2 `
     --min-ios 16.0 `
     --device ipad `
     --framework SwiftUI --framework UIKit --framework Foundation --framework Combine `
-    --framework Security --framework CryptoKit --framework AVFoundation `
+    --framework Security --framework CryptoKit --framework AVFoundation --framework Network `
     --output $Output
 if ($LASTEXITCODE -ne 0) { throw "ipabuilder-cli failed (exit $LASTEXITCODE)" }
 

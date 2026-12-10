@@ -78,11 +78,16 @@ final class DisplayConnection: ObservableObject {
     private var retryTask: Task<Void, Never>?
     private var pending: [PenSample] = []
     private var link: String?
+    private var renew: (() async throws -> String)?
 
-    var savedLink: String? { defaults.string(forKey: Self.pairingKey) }
+    var savedLink: String? { SecretStore.read(Self.pairingKey) }
     var hasSavedLink: Bool { savedLink != nil }
 
     init() {
+        if let legacy = defaults.string(forKey: Self.pairingKey) {
+            SecretStore.write(Self.pairingKey, legacy)
+            defaults.removeObject(forKey: Self.pairingKey)
+        }
         if let saved = savedLink, let pairing = PairingLink(saved) {
             remoteAddress = pairing.host
         }
@@ -94,8 +99,17 @@ final class DisplayConnection: ObservableObject {
     }
 
     func connect(_ text: String) {
+        retryTask?.cancel()
+        renew = nil
         attempt = 0
         start(text)
+    }
+
+    func connectAuthorized(_ grant: AuthorizedSession, renew: @escaping () async throws -> String) {
+        retryTask?.cancel()
+        self.renew = renew
+        attempt = 0
+        start(grant.link)
     }
 
     /// Drops the connection but keeps the saved pairing.
@@ -110,7 +124,7 @@ final class DisplayConnection: ObservableObject {
     func forget() {
         retryTask?.cancel()
         retryTask = nil
-        defaults.removeObject(forKey: Self.pairingKey)
+        SecretStore.write(Self.pairingKey, nil)
         remoteAddress = nil
         attempt = 0
         status = .idle
@@ -185,7 +199,7 @@ final class DisplayConnection: ObservableObject {
                     if self.status != .streaming {
                         self.status = .streaming
                         self.attempt = 0
-                        self.defaults.set(text, forKey: Self.pairingKey)
+                        if self.renew == nil { SecretStore.write(Self.pairingKey, text) }
                     }
                 }
             } catch {
@@ -245,7 +259,12 @@ final class DisplayConnection: ObservableObject {
         retryTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, let self else { return }
-            self.start(link)
+            if let renew = self.renew {
+                do { self.start(try await renew()) }
+                catch { self.status = .failed("Sign in again to renew the connection.") }
+            } else {
+                self.start(link)
+            }
         }
     }
 }
@@ -265,10 +284,13 @@ private struct PairingLink {
               let fragment = link.fragment
         else { return nil }
 
-        let parts = fragment.split(separator: ".", omittingEmptySubsequences: false)
+        let parts = fragment.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
         let hexDigits = Set("0123456789abcdef")
-        guard parts.count == 2, parts[0].count == 64, parts[1].count == 32,
-              parts.allSatisfy({ $0.allSatisfy { hexDigits.contains($0) } })
+        guard parts.count == 2, parts[0].count == 64,
+              parts[0].allSatisfy({ hexDigits.contains($0) }),
+              (parts[1].count == 32 && parts[1].allSatisfy({ hexDigits.contains($0) }))
+                || (parts[1].hasPrefix("s1.") && parts[1].count <= 2048
+                    && parts[1].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }))
         else { return nil }
 
         link.fragment = nil

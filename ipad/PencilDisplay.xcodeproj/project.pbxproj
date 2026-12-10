@@ -8,6 +8,8 @@
         100000000000000000000002 = {isa = PBXBuildFile; fileRef = 200000000000000000000002; };
         100000000000000000000003 = {isa = PBXBuildFile; fileRef = 200000000000000000000003; };
         100000000000000000000004 = {isa = PBXBuildFile; fileRef = 200000000000000000000006; };
+        100000000000000000000005 = {isa = PBXBuildFile; fileRef = 200000000000000000000007; };
+        100000000000000000000006 = {isa = PBXBuildFile; fileRef = 200000000000000000000008; };
 
         200000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PencilDisplayApp.swift; sourceTree = "<group>"; };
         200000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DisplayConnection.swift; sourceTree = "<group>"; };
@@ -15,6 +17,8 @@
         200000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
         200000000000000000000005 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PencilDisplay.app; sourceTree = BUILT_PRODUCTS_DIR; };
         200000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+        200000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginCenter.swift; sourceTree = "<group>"; };
+        200000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = USBConnection.swift; sourceTree = "<group>"; };
 
         300000000000000000000001 = {
             isa = PBXGroup;
@@ -23,7 +27,7 @@
         };
         300000000000000000000002 = {
             isa = PBXGroup;
-            children = (200000000000000000000001, 200000000000000000000002, 200000000000000000000003, 200000000000000000000004, 200000000000000000000006);
+            children = (200000000000000000000001, 200000000000000000000002, 200000000000000000000003, 200000000000000000000004, 200000000000000000000006, 200000000000000000000007, 200000000000000000000008);
             path = PencilDisplay;
             sourceTree = "<group>";
         };
@@ -37,7 +41,7 @@
         400000000000000000000001 = {
             isa = PBXSourcesBuildPhase;
             buildActionMask = 2147483647;
-            files = (100000000000000000000001, 100000000000000000000002, 100000000000000000000003);
+            files = (100000000000000000000001, 100000000000000000000002, 100000000000000000000003, 100000000000000000000005, 100000000000000000000006);
             runOnlyForDeploymentPostprocessing = 0;
         };
         400000000000000000000002 = {
