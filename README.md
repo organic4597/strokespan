@@ -1,5 +1,7 @@
 # StrokeSpan
 
+<img src="assets/strokespan.svg" alt="아이보리 바탕에 화면 경계를 건너는 먹색 붓 획" width="104" height="104">
+
 **iPad에서 데스크톱 화면을 보며 Apple Pencil로 그리세요.**
 
 StrokeSpan은 같은 네트워크에서 기존 모니터를 iPad로 복제하고, 펜 입력을 데스크톱 앱으로 보냅니다. Windows 호스트와 iPad 연결은 실기기에서 확인했으며, macOS 호스트는 개발 중입니다.
@@ -126,8 +128,15 @@ macOS 백엔드는 Windows 개발 PC에서 컴파일할 수 없으므로(macOS�
 1. Windows 트레이 아이콘 + 설정 창 + 화면 오버레이 (모니터·FPS·품질·연결 상태).
 2. 인증서·토큰을 파일로 보존해 재실행 후에도 iPad가 자동 재연결.
 3. 페어링 링크 QR 코드 표시.
-4. macOS 실기기 검증과 트레이 UI.
+4. Mac에서 화면 캡처·펜 입력을 실기기로 검증하고 메뉴 막대 UI와 앱 패키징 개발.
 5. 계정 로그인·기기 코드로 외부 네트워크에서 릴레이 연결. 같은 네트워크에서는 LAN 직접 연결 유지.
 6. 유선 USB 모드와 확장(가상) 디스플레이.
 
 자세한 제품 정의는 [docs/PRODUCT.md](docs/PRODUCT.md)를 참고하세요.
+
+### 앱 아이콘
+
+[SVG 원본](assets/strokespan.svg)은 종이를 닮은 아이보리 바탕과 한 획으로 구성했습니다. 획이 화면 테두리의 열린 부분을 가로지르는 형태는 기기 사이로 펜 입력을 보내는 동작을 나타냅니다. iPad는 화면 전체를 채우고, Mac 아이콘은 Dock에서 모양이 읽히도록 투명 여백을 둡니다.
+
+- iPad: Windows IPA 빌드와 Xcode용 AppIcon에 적용했습니다.
+- Mac: [StrokeSpan.icns](assets/StrokeSpan.icns)를 준비했습니다. Mac에서 앱을 패키징할 때 `Contents/Resources`에 넣고 `Info.plist`의 `CFBundleIconFile`을 `StrokeSpan.icns`로 설정합니다.

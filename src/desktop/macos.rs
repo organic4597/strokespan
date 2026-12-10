@@ -53,7 +53,6 @@ type CGImageRef = *mut c_void;
 type CGEventRef = *mut c_void;
 type CGContextRef = *mut c_void;
 type CGColorSpaceRef = *mut c_void;
-type CFDataRef = *mut c_void;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {

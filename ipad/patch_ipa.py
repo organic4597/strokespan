@@ -28,6 +28,11 @@ ALL_ORIENTATIONS = [
 
 ADDITIONS = {
     "CFBundleDisplayName": "StrokeSpan",
+    "CFBundleIcons~ipad": {
+        "CFBundlePrimaryIcon": {
+            "CFBundleIconFiles": ["AppIcon76x76", "AppIcon83.5x83.5"],
+        },
+    },
     "NSLocalNetworkUsageDescription": LOCAL_NETWORK_REASON,
     "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
     "UIApplicationSceneManifest": {"UIApplicationSupportsMultipleScenes": False},
@@ -48,12 +53,14 @@ def main() -> int:
 
     patched = 0
     output = []
+    app_path = ""
     for info, data in entries:
         parts = pathlib.PurePosixPath(info.filename).parts
         if len(parts) == 3 and parts[0] == "Payload" and parts[2] == "Info.plist":
             plist = plistlib.loads(data)
             plist.update(ADDITIONS)
             data = plistlib.dumps(plist, fmt=plistlib.FMT_XML)
+            app_path = "/".join(parts[:2])
             patched += 1
         output.append((info, data))
 
@@ -65,13 +72,16 @@ def main() -> int:
     with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as target:
         for info, data in output:
             target.writestr(info.filename, data)
+        icon_directory = pathlib.Path(__file__).with_name("icons")
+        for name in ("AppIcon76x76@2x.png", "AppIcon83.5x83.5@2x.png"):
+            target.write(icon_directory / name, f"{app_path}/{name}")
     temporary.replace(ipa)
 
     with zipfile.ZipFile(ipa) as check:
         names = check.namelist()
         app_info = next(name for name in names if name.endswith(".app/Info.plist"))
         plist = plistlib.loads(check.read(app_info))
-        binary = next(name for name in names if name.count("/") == 2 and not name.endswith(".plist"))
+        binary = f"{app_path}/{plist['CFBundleExecutable']}"
         size = check.getinfo(binary).file_size
 
     print(f"patched {app_info}")

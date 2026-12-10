@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>StrokeSpan</title>
+  <desc>An ink stroke passes through the open edge of a screen on ivory paper.</desc>
+  <path fill="#f5edda" d="M0 0h1024v1024H0z"/>
+  <path fill="none" stroke="#3f372c" stroke-linecap="round" stroke-width="48"
+        d="M749 541v103a64 64 0 0 1-64 64H273a64 64 0 0 1-64-64V373a64 64 0 0 1 64-64h412a64 64 0 0 1 64 64v25"/>
+  <path fill="#211e19"
+        d="M137 584c58-26 127-29 195-9 79 24 142 22 201-19 49-34 91-85 154-106
+           63-22 128-17 201 13-65-9-115 3-163 31-58 33-95 97-158 126-79 37-149 25-249-15
+           -57-24-116-30-181-21z"/>
+</svg>
