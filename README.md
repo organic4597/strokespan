@@ -148,8 +148,8 @@ powershell -ExecutionPolicy Bypass -File .\build-ipa.ps1 -Builder "C:\tools\Wind
 
 ```text
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked -- --test-threads=1
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace -- --test-threads=1
 ```
 
 [CI](.github/workflows/ci.yml)는 Windows와 macOS에서 이 검사를 실행합니다. [릴리스 워크플로](.github/workflows/release.yml)는 `v*` 태그에서 Windows x64, macOS arm64/x64 CLI 바이너리를 패키징합니다. IPA는 위의 별도 빌드 절차를 사용합니다.
