@@ -9,6 +9,229 @@ use std::sync::Arc;
 use strokespan_center::Center;
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn pending_host_renews_approval_without_login_or_new_registration() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let host_id = host["host_id"].as_str().unwrap();
+    let path = format!("/v1/devices/{host_id}/approval");
+    let (status, approval) = call(
+        &fixture.center,
+        "POST",
+        &path,
+        Some(host["host_token"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(approval["approved"], false);
+    assert_eq!(approval["expires_in"], 300);
+    assert_eq!(approval["code"].as_str().unwrap().len(), 6);
+    assert_ne!(approval["code"], host["code"]);
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        "/v1/pairing/redeem",
+        Some(&token),
+        json!({"code":host["code"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        "/v1/pairing/redeem",
+        Some(&token),
+        json!({"code":approval["code"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, devices) = call(
+        &fixture.center,
+        "GET",
+        "/v1/devices",
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(devices.as_array().unwrap().len(), 1);
+    assert_eq!(devices[0]["id"], host_id);
+    let (_, approval) = call(
+        &fixture.center,
+        "POST",
+        &path,
+        Some(host["host_token"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    assert_eq!(approval, json!({"approved":true,"code":"","expires_in":0}));
+}
+
+#[tokio::test]
+async fn approval_authenticates_before_charging_the_hosts_quota() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let (_, other) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Other PC", None, None),
+    )
+    .await;
+    let path = format!("/v1/devices/{}/approval", host["host_id"].as_str().unwrap());
+    for _ in 0..6 {
+        assert_eq!(
+            call(
+                &fixture.center,
+                "POST",
+                &path,
+                Some(other["host_token"].as_str().unwrap()),
+                json!({})
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for _ in 0..5 {
+        assert_eq!(
+            call(
+                &fixture.center,
+                "POST",
+                &path,
+                Some(host["host_token"].as_str().unwrap()),
+                json!({})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        call(
+            &fixture.center,
+            "POST",
+            &path,
+            Some(host["host_token"].as_str().unwrap()),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_exposes_approval_and_device_list_marks_modern_identity() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let path = format!(
+        "/v1/devices/{}/heartbeat",
+        host["host_id"].as_str().unwrap()
+    );
+    let (_, seen) = call(
+        &fixture.center,
+        "POST",
+        &path,
+        Some(host["host_token"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    assert_eq!(seen["approved"], false);
+    assert_eq!(
+        call(
+            &fixture.center,
+            "POST",
+            "/v1/pairing/redeem",
+            Some(&token),
+            json!({"code":host["code"]})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, seen) = call(
+        &fixture.center,
+        "POST",
+        &path,
+        Some(host["host_token"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    assert_eq!(seen["approved"], true);
+    let (_, devices) = call(
+        &fixture.center,
+        "GET",
+        "/v1/devices",
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(devices[0]["legacy"], false);
+
+    // Insert a legacy host row without host_state and verify GET /v1/devices marks legacy=true, online=false.
+    let db = rusqlite::Connection::open(fixture.dir.join("center.sqlite")).unwrap();
+    let owner_id: String = db
+        .query_row("SELECT id FROM users WHERE email=?1", ["operator01"], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    db.execute(
+        "INSERT INTO hosts(id,owner,name,endpoint,fingerprint,code_hash,code_expires) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        rusqlite::params![
+            "legacy-host-1",
+            owner_id,
+            "Legacy PC",
+            "wss://192.168.1.9:45902/session",
+            "b".repeat(64),
+            "h2",
+            0i64
+        ],
+    ).unwrap();
+    drop(db);
+    let (_, devices) = call(
+        &fixture.center,
+        "GET",
+        "/v1/devices",
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    let legacy_dev = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "legacy-host-1")
+        .expect("legacy device listed");
+    assert_eq!(legacy_dev["legacy"], true);
+    assert_eq!(legacy_dev["online"], false);
+}
+
 struct AdminFixture {
     center: Arc<Center>,
     dir: TestDirectory,

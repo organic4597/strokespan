@@ -108,6 +108,8 @@ pub struct Device {
     pub online: bool,
     #[serde(default)]
     pub last_seen: u64,
+    #[serde(default)]
+    pub legacy: bool,
 }
 #[derive(Deserialize)]
 pub struct Heartbeat {
@@ -119,6 +121,15 @@ pub struct Heartbeat {
 #[derive(Serialize)]
 pub struct Seen {
     pub last_seen: u64,
+    #[serde(default)]
+    pub approved: bool,
+}
+
+#[derive(Serialize)]
+pub struct Approval {
+    pub approved: bool,
+    pub code: String,
+    pub expires_in: u64,
 }
 
 impl Center {
@@ -260,6 +271,7 @@ impl Center {
             .route("/v1/devices", get(devices).post(register))
             .route("/v1/devices/{id}", delete(revoke))
             .route("/v1/devices/{id}/heartbeat", post(heartbeat))
+            .route("/v1/devices/{id}/approval", post(approval))
             .route("/v1/pairing/redeem", post(pair))
             .route("/v1/sessions/{id}", post(session))
             .layer(DefaultBodyLimit::max(8192))
@@ -744,13 +756,58 @@ fn unique_name(
     }
 }
 
+fn host_approved(
+    db: &Connection,
+    headers: &HeaderMap,
+    id: &str,
+) -> std::result::Result<bool, Failure> {
+    let token = bearer(headers).ok_or(Failure(StatusCode::UNAUTHORIZED))?;
+    db.query_row(
+        "SELECT approved FROM host_state WHERE host_id=?1 AND host_token_hash=?2",
+        params![id, hash(token)],
+        |row| row.get::<_, bool>(0),
+    )
+    .optional()
+    .map_err(internal)?
+    .ok_or(Failure(StatusCode::UNAUTHORIZED))
+}
+
+async fn approval(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Api<Approval> {
+    let mut db = center.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    let approved = host_approved(&tx, &headers, &id)?;
+    center.limit(format!("approval:{id}"), 5)?;
+    let code = if approved {
+        String::new()
+    } else {
+        fresh_code(&tx)?
+    };
+    if !approved {
+        tx.execute(
+            "UPDATE hosts SET code_hash=?2,code_expires=?3 WHERE id=?1",
+            params![id, hash(&code), unix_time() + 300],
+        )
+        .map_err(internal)?;
+    }
+    tx.commit().map_err(internal)?;
+    Ok(Json(Approval {
+        approved,
+        code,
+        expires_in: if approved { 0 } else { 300 },
+    }))
+}
+
 async fn heartbeat(
     State(center): State<Arc<Center>>,
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<Heartbeat>,
 ) -> Api<Seen> {
-    let token = bearer(&headers).ok_or(Failure(StatusCode::UNAUTHORIZED))?;
+    let _ = bearer(&headers).ok_or(Failure(StatusCode::UNAUTHORIZED))?;
     if let Some(fingerprint) = &body.fingerprint
         && (fingerprint.len() != 64
             || !fingerprint
@@ -767,20 +824,7 @@ async fn heartbeat(
     let now = unix_time();
     let mut db = center.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
-    let stored: Option<Option<String>> = tx
-        .query_row(
-            "SELECT host_token_hash FROM host_state WHERE host_id=?1",
-            [&id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(internal)?;
-    let Some(stored) = stored else {
-        return Err(Failure(StatusCode::UNAUTHORIZED));
-    };
-    if stored.as_deref() != Some(hash(token).as_str()) {
-        return Err(Failure(StatusCode::UNAUTHORIZED));
-    }
+    let approved = host_approved(&tx, &headers, &id)?;
     center.limit(format!("heartbeat:{id}"), 12)?;
     if let Some(endpoints) = &endpoints {
         tx.execute(
@@ -807,7 +851,10 @@ async fn heartbeat(
     )
     .map_err(internal)?;
     tx.commit().map_err(internal)?;
-    Ok(Json(Seen { last_seen: now }))
+    Ok(Json(Seen {
+        last_seen: now,
+        approved,
+    }))
 }
 
 async fn pair(
@@ -870,7 +917,7 @@ async fn devices(State(center): State<Arc<Center>>, headers: HeaderMap) -> Api<V
 fn device_list(db: &Connection, owner: &str) -> rusqlite::Result<Vec<Device>> {
     let now = unix_time();
     let mut query = db.prepare(
-        "SELECT hosts.id,hosts.name,COALESCE(host_state.last_seen,0)
+        "SELECT hosts.id,hosts.name,COALESCE(host_state.last_seen,0),host_state.host_id IS NULL
          FROM hosts LEFT JOIN host_state ON host_state.host_id=hosts.id
          WHERE hosts.owner=?1 AND (host_state.host_id IS NULL OR host_state.approved=1)
          ORDER BY hosts.name",
@@ -878,11 +925,13 @@ fn device_list(db: &Connection, owner: &str) -> rusqlite::Result<Vec<Device>> {
     query
         .query_map([owner], |row| {
             let last_seen: u64 = row.get(2)?;
+            let legacy: bool = row.get(3)?;
             Ok(Device {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                online: last_seen + 90 > now,
+                online: !legacy && last_seen + 90 > now,
                 last_seen,
+                legacy,
             })
         })?
         .collect()

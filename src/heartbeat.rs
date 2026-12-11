@@ -12,12 +12,18 @@ pub struct Reporter {
     pub fingerprint: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Beat {
-    Ok,
+    Ok { approved: Option<bool> },
     Unauthorized,
     Unsupported,
     Retry,
+}
+
+#[derive(serde::Deserialize)]
+struct BeatResponse {
+    #[serde(default)]
+    approved: Option<bool>,
 }
 
 /// Backoff after a failed beat. 401/403 never reaches this.
@@ -54,7 +60,14 @@ pub async fn beat(client: &reqwest::Client, reporter: &Reporter) -> Beat {
         .send()
         .await
     {
-        Ok(response) if response.status().is_success() => Beat::Ok,
+        Ok(response) if response.status().is_success() => {
+            let approved = response
+                .json::<BeatResponse>()
+                .await
+                .ok()
+                .and_then(|body| body.approved);
+            Beat::Ok { approved }
+        }
         Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => Beat::Unsupported,
         Ok(response)
             if response.status() == reqwest::StatusCode::UNAUTHORIZED
@@ -71,7 +84,7 @@ pub async fn run(client: &reqwest::Client, reporter: Reporter) -> anyhow::Result
     let mut attempt = 0;
     loop {
         match beat(client, &reporter).await {
-            Beat::Ok => {
+            Beat::Ok { .. } => {
                 attempt = 0;
                 tokio::time::sleep(INTERVAL + jitter()).await;
             }
@@ -149,7 +162,7 @@ mod tests {
         let (origin, seen) = stub(StatusCode::OK).await;
         assert_eq!(
             beat(&reqwest::Client::new(), &reporter(origin)).await,
-            Beat::Ok
+            Beat::Ok { approved: None }
         );
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].0.as_deref(), Some("Bearer token-1"));
@@ -197,5 +210,26 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn beat_parses_approval_status_when_present() {
+        let app = Router::new().route(
+            "/v1/devices/host-1/heartbeat",
+            post(|| async { Json(json!({ "last_seen": 123, "approved": true })) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(
+            beat(
+                &reqwest::Client::new(),
+                &reporter(format!("http://{address}"))
+            )
+            .await,
+            Beat::Ok {
+                approved: Some(true)
+            }
+        );
     }
 }
