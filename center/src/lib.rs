@@ -88,6 +88,17 @@ pub struct Device {
     pub id: String,
     pub name: String,
 }
+#[derive(Deserialize)]
+pub struct Heartbeat {
+    #[serde(default)]
+    pub endpoints: Option<Vec<String>>,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+}
+#[derive(Serialize)]
+pub struct Seen {
+    pub last_seen: u64,
+}
 
 impl Center {
     pub fn open(path: &Path, key: &[u8]) -> Result<Arc<Self>> {
@@ -196,6 +207,7 @@ impl Center {
             .route("/v1/auth/logout", post(logout))
             .route("/v1/devices", get(devices).post(register))
             .route("/v1/devices/{id}", delete(revoke))
+            .route("/v1/devices/{id}/heartbeat", post(heartbeat))
             .route("/v1/pairing/redeem", post(pair))
             .route("/v1/sessions/{id}", post(session))
             .layer(DefaultBodyLimit::max(8192))
@@ -458,7 +470,14 @@ fn registration_endpoints(body: &Registration) -> std::result::Result<Vec<String
     if endpoints.is_empty() {
         endpoints.push(body.endpoint.clone());
     }
-    if endpoints.len() > 8 || !endpoints.iter().all(|value| valid_endpoint(value)) {
+    normalize_endpoints(endpoints)
+}
+
+fn normalize_endpoints(endpoints: Vec<String>) -> std::result::Result<Vec<String>, Failure> {
+    if endpoints.is_empty()
+        || endpoints.len() > 8
+        || !endpoints.iter().all(|value| valid_endpoint(value))
+    {
         return Err(Failure(StatusCode::BAD_REQUEST));
     }
     let mut unique = Vec::with_capacity(endpoints.len());
@@ -497,6 +516,72 @@ fn unique_name(
         }
         number += 1;
     }
+}
+
+async fn heartbeat(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<Heartbeat>,
+) -> Api<Seen> {
+    center.limit(format!("heartbeat:{id}"), 12)?;
+    let token = bearer(&headers).ok_or(Failure(StatusCode::UNAUTHORIZED))?;
+    if let Some(fingerprint) = &body.fingerprint
+        && (fingerprint.len() != 64
+            || !fingerprint
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
+    {
+        return Err(Failure(StatusCode::BAD_REQUEST));
+    }
+    let endpoints = body
+        .endpoints
+        .clone()
+        .map(normalize_endpoints)
+        .transpose()?;
+    let now = unix_time();
+    let mut db = center.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    let stored: Option<Option<String>> = tx
+        .query_row(
+            "SELECT host_token_hash FROM host_state WHERE host_id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some(stored) = stored else {
+        return Err(Failure(StatusCode::UNAUTHORIZED));
+    };
+    if stored.as_deref() != Some(hash(token).as_str()) {
+        return Err(Failure(StatusCode::UNAUTHORIZED));
+    }
+    if let Some(endpoints) = &endpoints {
+        tx.execute(
+            "UPDATE host_state SET endpoints=?2 WHERE host_id=?1",
+            params![id, endpoints_json(endpoints)],
+        )
+        .map_err(internal)?;
+        tx.execute(
+            "UPDATE hosts SET endpoint=?2 WHERE id=?1",
+            params![id, endpoints[0]],
+        )
+        .map_err(internal)?;
+    }
+    if let Some(fingerprint) = &body.fingerprint {
+        tx.execute(
+            "UPDATE hosts SET fingerprint=?2 WHERE id=?1",
+            params![id, fingerprint],
+        )
+        .map_err(internal)?;
+    }
+    tx.execute(
+        "UPDATE host_state SET last_seen=?2 WHERE host_id=?1",
+        params![id, now],
+    )
+    .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(Seen { last_seen: now }))
 }
 
 async fn pair(

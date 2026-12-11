@@ -914,3 +914,143 @@ async fn register_rejects_bad_endpoints() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn heartbeat_updates_endpoints_and_fingerprint() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let host_id = host["host_id"].as_str().unwrap();
+    let host_token = host["host_token"].as_str().unwrap();
+    call(
+        &fixture.center,
+        "POST",
+        "/v1/pairing/redeem",
+        Some(&token),
+        json!({"code": host["code"]}),
+    )
+    .await;
+
+    let fingerprint = "b".repeat(64);
+    let (status, seen) = call(
+        &fixture.center,
+        "POST",
+        &format!("/v1/devices/{host_id}/heartbeat"),
+        Some(host_token),
+        json!({
+            "endpoints": ["wss://192.168.1.6:45902/session", "wss://192.168.1.7:45902/session"],
+            "fingerprint": fingerprint,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(seen["last_seen"].as_u64().unwrap() > 0);
+
+    let (_, grant) = call(
+        &fixture.center,
+        "POST",
+        &format!("/v1/sessions/{host_id}"),
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(grant["endpoint"], "wss://192.168.1.6:45902/session");
+    assert_eq!(grant["fingerprint"], fingerprint);
+}
+
+#[tokio::test]
+async fn heartbeat_with_wrong_token_is_unauthorized() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        &format!(
+            "/v1/devices/{}/heartbeat",
+            host["host_id"].as_str().unwrap()
+        ),
+        Some("wrong-token"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn heartbeat_allowed_before_approval() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        &format!(
+            "/v1/devices/{}/heartbeat",
+            host["host_id"].as_str().unwrap()
+        ),
+        Some(host["host_token"].as_str().unwrap()),
+        json!({"endpoints": ["wss://192.168.1.6:45902/session"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn heartbeat_rate_limited() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let path = format!(
+        "/v1/devices/{}/heartbeat",
+        host["host_id"].as_str().unwrap()
+    );
+    for _ in 0..12 {
+        let (status, _) = call(
+            &fixture.center,
+            "POST",
+            &path,
+            Some(host["host_token"].as_str().unwrap()),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        &path,
+        Some(host["host_token"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
