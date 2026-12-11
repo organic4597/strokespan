@@ -7,10 +7,11 @@
 
 목표를 작업 ID, 현재 증빙, T0~T6 테스트 단계, 버전별 출시 조건으로 나눈 문서는 [로드맵별 구현·검증 계획](superpowers/plans/2026-12-11-roadmap-execution.md)에 둡니다.
 
-- 현재 기준선: `v0.1.1` 배포. Windows/iPad 실기기 확인은 인계 기록 기준이며 Mac/USB는 검증 대기입니다.
-- 다음 작업: **Phase 1 / v0.2.0**, `P1-00` 인증·이행 계약 확정부터 시작합니다.
+- 현재 배포: `v0.1.2` 관리 CLI 핫픽스가 101에 적용됐습니다. Windows/iPad 실기기 기준선은 v0.1.1 인계 기록이며 Mac/USB는 검증 대기입니다.
+- 진행 중: **Phase 1 / v0.2.0**. P1-00 설계를 승인했고 영속 신원·heartbeat·refresh·iPad 카드 코드를 반영했습니다. 설계 대조·회귀 보강·새 IPA 검증이 남았습니다.
 - 2026-12-11 우선순위 변경: **Windows 호스트 + 인증센터 + 새 IPA**를 먼저 완성합니다. Mac은 Windows의 기능·플로우·구조를 확정한 뒤 포팅하고 실제 Mac에서 검증하며, Mac 미완료를 Windows 출시 차단 조건으로 두지 않습니다. 기존 Mac 코드·CI는 보존합니다.
-- 개발 브랜치에서 계정 관리 CLI `set-password`, `remove-user`, `list-users`, `list-devices` 구현과 Linux 회귀 테스트를 완료했습니다. 정식 릴리스·운영 반영은 아직 하지 않았습니다.
+- 관리 CLI `set-password`, `remove-user`, `list-users`, `list-devices`는 v0.1.2에 포함됐습니다. v0.2.0 Rust CI는 `f1f507f`에서 Linux/Windows/macOS 모두 통과했습니다([실행 48760032165](https://github.com/organic4597/strokespan/actions/runs/48760032165)). Swift 빌드·실기기 검증 증빙은 아닙니다.
+- v0.2.0은 미게시이며 101은 변경하지 않았습니다. [실기기 체크리스트](superpowers/plans/2026-12-11-v0.2-device-checklist.md)와 새 IPA 검증 전에는 출시하지 않습니다.
 - 진행은 **설계 / 구현 / 자동 테스트 / 실기기 / 배포**를 따로 기록합니다. CI 통과를 전체 지원 완료로 세지 않습니다.
 - IPA 이월 패키징과 새 Swift 소스 빌드는 구분합니다. iPad 코드 변경 버전은 새 IPA 빌드·설치가 출시 조건입니다.
 - 아래의 “완료”는 v0.1.x 기준 기능 상태입니다. 후속 버전 목표 또는 이번 작업의 신규 재검증 결과가 아닙니다.
