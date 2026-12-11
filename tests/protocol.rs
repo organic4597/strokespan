@@ -1,4 +1,4 @@
-use pencil_display::protocol::{DisplayRect, PenPhase, PenSample, Stroke};
+use pencil_display::protocol::{ClickButton, DisplayRect, PenPhase, PenSample, Stroke};
 
 fn sample(phase: PenPhase) -> PenSample {
     PenSample {
@@ -53,4 +53,27 @@ fn rejects_unknown_message_fields_and_phases() {
     let unexpected_phase = r#"{"phase":"scroll","x":0,"y":1,"pressure":1,"tilt_x":0,"tilt_y":0}"#;
     assert!(serde_json::from_str::<PenSample>(unexpected_input).is_err());
     assert!(serde_json::from_str::<PenSample>(unexpected_phase).is_err());
+}
+
+#[test]
+fn mouse_drag_tracks_lifecycle_and_releases_on_disconnect() {
+    let display = DisplayRect::new(0, 0, 1920, 1080).unwrap();
+    let mut stroke = Stroke::default();
+    let down: PenSample = serde_json::from_str(
+        r#"{"phase":"down","x":0.2,"y":0.3,"pressure":0.0,"tilt_x":0.0,"tilt_y":0.0,"click":"drag"}"#,
+    )
+    .unwrap();
+    let mv: PenSample = serde_json::from_str(
+        r#"{"phase":"move","x":0.5,"y":0.3,"pressure":0.0,"tilt_x":0.0,"tilt_y":0.0,"click":"drag"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        stroke.accept(down, display).unwrap().click,
+        Some(ClickButton::Drag)
+    );
+    assert_eq!(stroke.accept(mv, display).unwrap().phase, PenPhase::Move);
+    let released = stroke.release_all();
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].phase, PenPhase::Up);
+    assert_eq!(released[0].click, Some(ClickButton::Drag));
 }

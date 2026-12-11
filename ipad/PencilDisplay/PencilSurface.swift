@@ -27,16 +27,30 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
     var mode: InputMode = .pen {
         didSet {
             guard mode != oldValue else { return }
+            releasePencil()
+            releaseFingerDrag()
+            hidePointerNow()
             updateFingerRecognizers()
         }
     }
 
     private var activePencil: UITouch?
     private var lastPoint: PenSample?
+    private var lastFingerDragPoint: PenSample?
     private var pointerPosition: CGPoint?
+    private var pointerHideWorkItem: DispatchWorkItem?
 
     private let pointer = UIView()
     private let pointerDiameter: CGFloat = 18
+
+    private lazy var dragGesture: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleFingerDrag(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        pan.cancelsTouchesInView = false
+        return pan
+    }()
 
     private lazy var singleTap: UITapGestureRecognizer = {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
@@ -132,11 +146,9 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
         guard !region.isEmpty else { return }
 
         if phase == .up {
-            pointer.isHidden = true
+            hidePointerNow()
         } else {
-            pointer.isHidden = false
-            pointer.center = location
-            pointerPosition = location
+            showPointer(at: location, autoHide: false)
         }
 
         let altitude = Double(touch.altitudeAngle)
@@ -144,13 +156,15 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
         let horizontal = cos(altitude)
         let vertical = sin(altitude)
         let pressure = touch.maximumPossibleForce > 0 ? touch.force / touch.maximumPossibleForce : 0
+        let isMouseMode = mode == .tap
         let point = PenSample(
             phase: phase,
             x: unit((location.x - region.minX) / region.width),
             y: unit((location.y - region.minY) / region.height),
-            pressure: phase == .up ? 0 : unit(pressure),
-            tilt_x: clampTilt(atan2(Double(direction.dx) * horizontal, vertical) * 180 / .pi),
-            tilt_y: clampTilt(atan2(Double(direction.dy) * horizontal, vertical) * 180 / .pi)
+            pressure: (phase == .up || isMouseMode) ? 0 : unit(pressure),
+            tilt_x: isMouseMode ? 0 : clampTilt(atan2(Double(direction.dx) * horizontal, vertical) * 180 / .pi),
+            tilt_y: isMouseMode ? 0 : clampTilt(atan2(Double(direction.dy) * horizontal, vertical) * 180 / .pi),
+            click: isMouseMode ? .drag : nil
         )
         lastPoint = point
         send?(point)
@@ -169,8 +183,30 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
 
     // MARK: - Tap input
 
+    private func showPointer(at location: CGPoint, autoHide: Bool) {
+        pointerHideWorkItem?.cancel()
+        pointerHideWorkItem = nil
+        pointer.isHidden = false
+        pointer.center = location
+        pointerPosition = location
+        if autoHide {
+            let item = DispatchWorkItem { [weak self] in
+                self?.pointer.isHidden = true
+            }
+            pointerHideWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+        }
+    }
+
+    private func hidePointerNow() {
+        pointerHideWorkItem?.cancel()
+        pointerHideWorkItem = nil
+        pointer.isHidden = true
+    }
+
     private func updateFingerRecognizers() {
-        for recognizer in [singleTap, doubleTap] {
+        let recognizers: [UIGestureRecognizer] = [singleTap, doubleTap, dragGesture]
+        for recognizer in recognizers {
             if mode == .tap {
                 addGestureRecognizer(recognizer)
             } else {
@@ -187,16 +223,65 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
         click(.right, at: gesture.location(in: self))
     }
 
+    @objc private func handleFingerDrag(_ gesture: UIPanGestureRecognizer) {
+        guard activePencil == nil else { return }
+        let location = gesture.location(in: self)
+        let region = imageRegion
+        guard !region.isEmpty else { return }
+
+        let phase: PenSample.Phase
+        switch gesture.state {
+        case .began:
+            guard region.contains(location) else { return }
+            phase = .down
+            showPointer(at: location, autoHide: false)
+        case .changed:
+            guard lastFingerDragPoint != nil else { return }
+            phase = .move
+            showPointer(at: location, autoHide: false)
+        case .ended, .cancelled, .failed:
+            guard lastFingerDragPoint != nil else {
+                hidePointerNow()
+                return
+            }
+            phase = .up
+            hidePointerNow()
+        default:
+            return
+        }
+
+        let point = PenSample(
+            phase: phase,
+            x: unit((location.x - region.minX) / region.width),
+            y: unit((location.y - region.minY) / region.height),
+            pressure: 0,
+            tilt_x: 0,
+            tilt_y: 0,
+            click: .drag
+        )
+        if phase == .up {
+            lastFingerDragPoint = nil
+        } else {
+            lastFingerDragPoint = point
+        }
+        send?(point)
+    }
+
+    private func releaseFingerDrag() {
+        if var point = lastFingerDragPoint {
+            point.phase = .up
+            point.click = .drag
+            send?(point)
+        }
+        lastFingerDragPoint = nil
+    }
+
     private func click(_ button: PenSample.Click, at location: CGPoint) {
         let region = imageRegion
         guard !region.isEmpty, region.contains(location) else { return }
-        // A pen stroke owns the pointer while it is down; a click must not
-        // fight it for position.
         guard activePencil == nil else { return }
 
-        pointer.isHidden = false
-        pointer.center = location
-        pointerPosition = location
+        showPointer(at: location, autoHide: true)
 
         send?(
             PenSample(

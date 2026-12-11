@@ -44,6 +44,7 @@ pub enum PenPhase {
 pub enum ClickButton {
     Left,
     Right,
+    Drag,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -101,29 +102,72 @@ impl PenSample {
 }
 
 #[derive(Default)]
-pub struct Stroke(Option<PixelPen>);
+pub struct Stroke {
+    pen: Option<PixelPen>,
+    drag: Option<PixelPen>,
+}
 
 impl Stroke {
     pub fn accept(&mut self, sample: PenSample, display: DisplayRect) -> Option<PixelPen> {
         let pen = sample.to_pixels(display)?;
-        // Clicks are one-shot commands and must not disturb stroke tracking.
-        if pen.click.is_some() {
-            return Some(pen);
+        match pen.click {
+            Some(ClickButton::Left | ClickButton::Right) => {
+                // One-shot clicks must not disturb stroke tracking.
+                return Some(pen);
+            }
+            Some(ClickButton::Drag) => {
+                match (self.drag.is_some(), pen.phase) {
+                    (false, PenPhase::Down) | (true, PenPhase::Move) => self.drag = Some(pen),
+                    (true, PenPhase::Up) => self.drag = None,
+                    _ => return None,
+                }
+                return Some(pen);
+            }
+            None => {}
         }
-        match (self.0.is_some(), pen.phase) {
-            (false, PenPhase::Down) | (true, PenPhase::Move) => self.0 = Some(pen),
-            (true, PenPhase::Up) => self.0 = None,
+        match (self.pen.is_some(), pen.phase) {
+            (false, PenPhase::Down) | (true, PenPhase::Move) => self.pen = Some(pen),
+            (true, PenPhase::Up) => self.pen = None,
             _ => return None,
         }
         Some(pen)
     }
 
     pub fn release(&mut self) -> Option<PixelPen> {
+        if let Some(active) = self.pen.take() {
+            return Some(PixelPen {
+                phase: PenPhase::Up,
+                pressure: 0,
+                click: None,
+                ..active
+            });
+        }
+        self.release_drag()
+    }
+
+    pub fn release_drag(&mut self) -> Option<PixelPen> {
+        let active = self.drag.take()?;
         Some(PixelPen {
             phase: PenPhase::Up,
             pressure: 0,
-            click: None,
-            ..self.0.take()?
+            click: Some(ClickButton::Drag),
+            ..active
         })
+    }
+
+    pub fn release_all(&mut self) -> Vec<PixelPen> {
+        let mut out = Vec::new();
+        if let Some(active) = self.pen.take() {
+            out.push(PixelPen {
+                phase: PenPhase::Up,
+                pressure: 0,
+                click: None,
+                ..active
+            });
+        }
+        if let Some(active) = self.release_drag() {
+            out.push(active);
+        }
+        out
     }
 }

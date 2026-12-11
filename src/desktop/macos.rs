@@ -289,13 +289,26 @@ impl PenDevice {
     pub fn inject(&self, pen: PixelPen) -> Result<()> {
         let point = (pen.x, pen.y);
         if let Some(button) = pen.click {
-            let (down, up, index) = match button {
-                ClickButton::Left => (LEFT_DOWN, LEFT_UP, LEFT_BUTTON),
-                ClickButton::Right => (RIGHT_DOWN, RIGHT_UP, RIGHT_BUTTON),
-            };
-            post(MOUSE_MOVED, LEFT_BUTTON, point, None)?;
-            post(down, index, point, None)?;
-            return post(up, index, point, None);
+            match button {
+                ClickButton::Left => {
+                    post(MOUSE_MOVED, LEFT_BUTTON, point, None)?;
+                    post(LEFT_DOWN, LEFT_BUTTON, point, None)?;
+                    return post(LEFT_UP, LEFT_BUTTON, point, None);
+                }
+                ClickButton::Right => {
+                    post(MOUSE_MOVED, LEFT_BUTTON, point, None)?;
+                    post(RIGHT_DOWN, RIGHT_BUTTON, point, None)?;
+                    return post(RIGHT_UP, RIGHT_BUTTON, point, None);
+                }
+                ClickButton::Drag => match pen.phase {
+                    PenPhase::Down => {
+                        post(MOUSE_MOVED, LEFT_BUTTON, point, None)?;
+                        return post(LEFT_DOWN, LEFT_BUTTON, point, None);
+                    }
+                    PenPhase::Move => return post(LEFT_DRAGGED, LEFT_BUTTON, point, None),
+                    PenPhase::Up => return post(LEFT_UP, LEFT_BUTTON, point, None),
+                },
+            }
         }
 
         let pressure = f64::from(pen.pressure) / 1024.0;

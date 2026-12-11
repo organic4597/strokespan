@@ -407,7 +407,7 @@ async fn stream_until(
                         if sample.to_pixels(display).is_none() {
                             break;
                         }
-                        if sample.click.is_none() && sample.phase == crate::protocol::PenPhase::Move {
+                        if matches!(sample.click, None | Some(crate::protocol::ClickButton::Drag)) && sample.phase == crate::protocol::PenPhase::Move {
                             match input.try_send(sample) {
                                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
                                 Err(mpsc::error::TrySendError::Closed(_)) => break,
@@ -487,7 +487,7 @@ pub fn inject_samples(
             }
         }
     }
-    if let Some(pen) = stroke.release() {
+    for pen in stroke.release_all() {
         let release = device.inject(pen);
         result = result.and(release);
     }

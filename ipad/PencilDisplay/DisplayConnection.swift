@@ -6,7 +6,7 @@ import UIKit
 
 struct PenSample: Encodable {
     enum Phase: String, Encodable { case down, move, up }
-    enum Click: String, Encodable { case left, right }
+    enum Click: String, Encodable { case left, right, drag }
 
     var phase: Phase
     let x: Double
@@ -32,7 +32,7 @@ enum InputMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .pen: "Pen"
-        case .tap: "Tap"
+        case .tap: "Mouse"
         }
     }
 
@@ -46,7 +46,7 @@ enum InputMode: String, CaseIterable, Identifiable {
     var summary: String {
         switch self {
         case .pen: "Pen draws. Fingers are ignored."
-        case .tap: "Tap the screen to click. The pen still draws."
+        case .tap: "Mouse mode: drag to select text, tap to click, 2-finger tap to right-click."
         }
     }
 }
@@ -133,8 +133,8 @@ final class DisplayConnection: ObservableObject {
 
     func send(_ sample: PenSample) {
         guard status == .streaming, let socket else { return }
-        if sample.click == nil, sample.phase == .move {
-            if pending.last?.phase == .move {
+        if (sample.click == nil || sample.click == .drag), sample.phase == .move {
+            if pending.last?.phase == .move && pending.last?.click == sample.click {
                 pending[pending.count - 1] = sample
             } else if pending.count < 128 {
                 pending.append(sample)

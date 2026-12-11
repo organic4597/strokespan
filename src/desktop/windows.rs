@@ -251,7 +251,7 @@ impl PenDevice {
 
     pub fn inject(&self, pen: PixelPen) -> Result<()> {
         if let Some(button) = pen.click {
-            return click(pen.x, pen.y, button);
+            return click(pen.x, pen.y, button, pen.phase);
         }
         let contact = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON;
         let (flags, button) = match pen.phase {
@@ -314,7 +314,7 @@ impl Drop for PenDevice {
 /// Absolute mouse coordinates are normalized to 0..=65535 across the whole
 /// virtual desktop, so monitors with negative origins need
 /// `MOUSEEVENTF_VIRTUALDESK` and the virtual-screen metrics.
-fn click(x: i32, y: i32, button: ClickButton) -> Result<()> {
+fn click(x: i32, y: i32, button: ClickButton, phase: PenPhase) -> Result<()> {
     let (origin_x, origin_y) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -341,11 +341,22 @@ fn click(x: i32, y: i32, button: ClickButton) -> Result<()> {
     let absolute_y = (relative_y * 65535 / i64::from(height - 1)) as i32;
 
     let position = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    let (down, up) = match button {
-        ClickButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        ClickButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    let sequence: &[u32] = match (button, phase) {
+        (ClickButton::Left, _) => &[
+            position,
+            position | MOUSEEVENTF_LEFTDOWN,
+            position | MOUSEEVENTF_LEFTUP,
+        ],
+        (ClickButton::Right, _) => &[
+            position,
+            position | MOUSEEVENTF_RIGHTDOWN,
+            position | MOUSEEVENTF_RIGHTUP,
+        ],
+        (ClickButton::Drag, PenPhase::Down) => &[position, position | MOUSEEVENTF_LEFTDOWN],
+        (ClickButton::Drag, PenPhase::Move) => &[position],
+        (ClickButton::Drag, PenPhase::Up) => &[position, position | MOUSEEVENTF_LEFTUP],
     };
-    for flags in [position, position | down, position | up] {
+    for &flags in sequence {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
