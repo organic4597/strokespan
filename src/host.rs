@@ -183,63 +183,67 @@ pub async fn run() -> Result<()> {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
-        let identity = if existing.is_some() && !options.reregister {
-            existing.unwrap()
-        } else {
-            let password = rpassword::prompt_password("StrokeSpan account password: ")?;
-            let endpoint = format!("wss://{}/session", server.address());
-            let outcome = pencil_display::registration::register(
-                &client,
-                &pencil_display::registration::Request {
-                    origin: &origin,
-                    email: options.email.as_deref().context("--email is required")?,
-                    password: &password,
-                    name: &options.name,
-                    endpoint: &endpoint,
-                    fingerprint: server.fingerprint(),
-                },
-                existing.as_ref().map(|identity| identity.host_id.as_str()),
-            )
-            .await?;
-            let Some(host_token) = outcome.host_token else {
-                // A v0.1.x center has no persistent identity; fall back to
-                // per-launch registration like the old host did.
-                let verifier = pencil_display::authorization::DirectVerifier::new(
-                    &outcome.public_key,
-                    &outcome.host_id,
-                    server.fingerprint(),
-                )?;
-                server.use_center(verifier);
-                println!(
-                    "Sign into the same account on iPad. Pairing code: {} (5 minutes)",
-                    outcome.code
-                );
-                return server.serve().await;
-            };
-            let identity = pencil_display::identity::Identity {
-                host_id: outcome.host_id,
-                host_token,
-                origin: origin.clone(),
-                center_key: outcome.public_key,
-                fingerprint: server.fingerprint().to_string(),
-                cert_der: server.cert_der().to_vec(),
-                key_der: server.key_der().to_vec(),
-                cert_ip: listen_ip.clone(),
-            };
-            identity.save(&identity_dir)?;
-            if !outcome.code.is_empty() {
-                println!(
-                    "Sign into the same account on iPad. Pairing code: {} (5 minutes)",
-                    outcome.code
-                );
+        let identity = match existing {
+            Some(identity) if !options.reregister => identity,
+            existing => {
+                let password = rpassword::prompt_password("StrokeSpan account password: ")?;
+                let endpoint = format!("wss://{}/session", server.address());
+                let outcome = pencil_display::registration::register(
+                    &client,
+                    &pencil_display::registration::Request {
+                        origin: &origin,
+                        email: options.email.as_deref().context("--email is required")?,
+                        password: &password,
+                        name: &options.name,
+                        endpoint: &endpoint,
+                        fingerprint: server.fingerprint(),
+                    },
+                    existing.as_ref().map(|identity| identity.host_id.as_str()),
+                )
+                .await?;
+                let Some(host_token) = outcome.host_token else {
+                    // A v0.1.x center has no persistent identity; fall back to
+                    // per-launch registration like the old host did.
+                    let verifier = pencil_display::authorization::DirectVerifier::new(
+                        &outcome.public_key,
+                        &outcome.host_id,
+                        server.fingerprint(),
+                    )?;
+                    server.use_center(verifier);
+                    println!(
+                        "Sign into the same account on iPad. Pairing code: {} (5 minutes)",
+                        outcome.code
+                    );
+                    return server.serve().await;
+                };
+                let identity = pencil_display::identity::Identity {
+                    host_id: outcome.host_id,
+                    host_token,
+                    origin: origin.clone(),
+                    center_key: outcome.public_key,
+                    fingerprint: server.fingerprint().to_string(),
+                    cert_der: server.cert_der().to_vec(),
+                    key_der: server.key_der().to_vec(),
+                    cert_ip: listen_ip.clone(),
+                };
+                identity.save(&identity_dir)?;
+                if !outcome.code.is_empty() {
+                    println!(
+                        "Sign into the same account on iPad. Pairing code: {} (5 minutes)",
+                        outcome.code
+                    );
+                }
+                identity
             }
-            identity
         };
+        let store =
+            pencil_display::authorization::TicketStore::open(&identity_dir.join("used_tickets"))?;
         let verifier = pencil_display::authorization::DirectVerifier::new(
             &identity.center_key,
             &identity.host_id,
             server.fingerprint(),
-        )?;
+        )?
+        .with_store(store);
         server.use_center(verifier);
         println!("This PC is registered; tap its card on the iPad. Re-approval is not needed.");
         let reporter = pencil_display::heartbeat::Reporter {

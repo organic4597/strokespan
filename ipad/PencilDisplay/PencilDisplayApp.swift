@@ -44,6 +44,10 @@ private struct DisplayScreen: View {
             UIApplication.shared.isIdleTimerDisabled = status == .streaming || usb.active
         }
         .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                Task { await center.restore() }
+                return
+            }
             guard phase == .background else { return }
             heldFrame = nil
             connection.disconnect()
@@ -188,8 +192,10 @@ private struct DisplayScreen: View {
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
+        .refreshable { await center.refreshHosts() }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = false
+            Task { await center.restore() }
             if !didAutoConnect, connection.hasSavedLink, connection.status == .idle {
                 didAutoConnect = true
                 connectSaved()
@@ -259,19 +265,24 @@ private struct DisplayScreen: View {
         VStack(alignment: .leading, spacing: 14) {
             if center.signedIn {
                 if center.hosts.isEmpty {
-                    Text("No registered desktops. Start the host with --center and enter its code.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                ForEach(center.hosts) { host in
-                    Button("Connect to \(host.name)") {
-                        Task {
-                            if let grant = await center.connectHost(host.id) {
-                                connectGrant(grant)
-                            }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("No registered PCs yet")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Start StrokeSpan on the PC with --center, then enter the 6-digit code below.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                } else {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 220), spacing: 12)],
+                        spacing: 12
+                    ) {
+                        ForEach(center.hosts) { host in
+                            hostCard(host)
                         }
                     }
-                    .frame(minHeight: 44)
-                    .disabled(center.busy)
                 }
                 TextField("6-digit code from the desktop", text: $center.code)
                     .keyboardType(.numberPad).textFieldStyle(.roundedBorder)
@@ -298,9 +309,82 @@ private struct DisplayScreen: View {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.footnote).fixedSize(horizontal: false, vertical: true)
             }
-            Text("The server approves the connection. Screen and pen data travel directly over the local network. Wired IP connections use the same path.")
+            Text("The server approves the connection. Screen and pen data travel directly over the local network.")
                 .font(.footnote).foregroundStyle(.secondary)
+            if !center.signedIn {
+                Text("You stay signed in for 30 days without use; after that, sign in again.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
+    }
+
+    private func hostCard(_ host: RegisteredHost) -> some View {
+        Button {
+            Task {
+                if let grant = await center.connectHost(host.id) {
+                    connectGrant(grant)
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(host.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    hostBadge(host)
+                }
+                Text(lastSeenText(host))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if center.busy {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+        .disabled(center.busy)
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(host.name), \(hostStatusText(host))")
+        .accessibilityHint("Connects to this PC")
+    }
+
+    private func hostBadge(_ host: RegisteredHost) -> some View {
+        let status = hostStatusText(host)
+        let text = status == "No recent response" ? "No response" : status
+        let color: Color = switch status {
+        case "Online": .green
+        case "No recent response": .orange
+        default: .secondary
+        }
+        return Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(color.opacity(0.16), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private func hostStatusText(_ host: RegisteredHost) -> String {
+        guard let lastSeen = host.last_seen, lastSeen > 0 else { return "Offline" }
+        let age = Date().timeIntervalSince1970 - TimeInterval(lastSeen)
+        if host.online == true { return "Online" }
+        if age < 86400 { return "No recent response" }
+        return "Offline"
+    }
+
+    private func lastSeenText(_ host: RegisteredHost) -> String {
+        guard let lastSeen = host.last_seen, lastSeen > 0 else {
+            return "Not seen yet"
+        }
+        let date = Date(timeIntervalSince1970: TimeInterval(lastSeen))
+        let relative = RelativeDateTimeFormatter()
+        relative.unitsStyle = .short
+        return "Last seen \(relative.localizedString(for: date, relativeTo: Date()))"
     }
 
     private func connectGrant(_ grant: AuthorizedSession) {
