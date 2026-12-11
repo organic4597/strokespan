@@ -1,7 +1,9 @@
 pub mod authorization;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod desktop;
+pub mod heartbeat;
 pub mod identity;
 pub mod protocol;
+pub mod registration;
 pub mod session;
 pub mod usb;

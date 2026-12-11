@@ -42,6 +42,12 @@ struct Options {
     email: Option<String>,
     #[arg(long, default_value = "Desktop")]
     name: String,
+    /// Where the encrypted host identity is stored.
+    #[arg(long)]
+    identity_dir: Option<std::path::PathBuf>,
+    /// Sign in again and re-register this PC (same device ID when known).
+    #[arg(long, requires = "center", conflicts_with = "usb")]
+    reregister: bool,
     /// Direct cable connection through Apple's local USB service; no LAN listener.
     #[arg(long, conflicts_with_all=["center","email"])]
     usb: bool,
@@ -133,13 +139,24 @@ pub async fn run() -> Result<()> {
         )
         .await;
     }
-    let mut server = BoundSessionServer::bind(
+    let identity_dir = match &options.identity_dir {
+        Some(dir) => dir.clone(),
+        None => pencil_display::identity::default_dir()?,
+    };
+    let saved = pencil_display::identity::Identity::load(&identity_dir)?;
+    let listen_ip = options.listen.ip().to_string();
+    let tls = match &saved {
+        Some(identity) => pencil_display::session::resume_identity_tls(identity, &listen_ip)?,
+        None => pencil_display::session::create_identity_tls(&listen_ip)?,
+    };
+    let mut server = BoundSessionServer::bind_with_tls(
         SessionServerOptions::new(
             options.listen,
             monitor.rect,
             Duration::from_secs(1) / u32::from(options.fps),
         ),
         backend,
+        tls,
     )?;
     if let Some(center) = options.center {
         let url = reqwest::Url::parse(&center)?;
@@ -152,46 +169,89 @@ pub async fn run() -> Result<()> {
                 && url.path() == "/",
             "center must be an HTTPS origin"
         );
-        let password = rpassword::prompt_password("StrokeSpan account password: ")?;
+        let origin = center.trim_end_matches('/').to_string();
+        let existing = match saved {
+            Some(identity) if identity.origin == origin => Some(identity),
+            Some(identity) => anyhow::bail!(
+                "identity in {} belongs to {}; use another --identity-dir or remove it deliberately",
+                identity_dir.display(),
+                identity.origin
+            ),
+            None => None,
+        };
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
-        let origin = center.trim_end_matches('/');
-        let login: serde_json::Value = client
-            .post(format!("{origin}/v1/auth/login"))
-            .json(&serde_json::json!({"email":options.email,"password":password}))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let identity = if existing.is_some() && !options.reregister {
+            existing.unwrap()
+        } else {
+            let password = rpassword::prompt_password("StrokeSpan account password: ")?;
+            let endpoint = format!("wss://{}/session", server.address());
+            let outcome = pencil_display::registration::register(
+                &client,
+                &pencil_display::registration::Request {
+                    origin: &origin,
+                    email: options.email.as_deref().context("--email is required")?,
+                    password: &password,
+                    name: &options.name,
+                    endpoint: &endpoint,
+                    fingerprint: server.fingerprint(),
+                },
+                existing.as_ref().map(|identity| identity.host_id.as_str()),
+            )
             .await?;
-        let token = login["token"]
-            .as_str()
-            .context("center omitted login token")?;
-        let register: serde_json::Value = client.post(format!("{origin}/v1/devices")).bearer_auth(token)
-            .json(&serde_json::json!({"name":options.name,"endpoint":format!("wss://{}/session",server.address()),"fingerprint":server.fingerprint()}))
-            .send().await?.error_for_status()?.json().await?;
+            let Some(host_token) = outcome.host_token else {
+                // A v0.1.x center has no persistent identity; fall back to
+                // per-launch registration like the old host did.
+                let verifier = pencil_display::authorization::DirectVerifier::new(
+                    &outcome.public_key,
+                    &outcome.host_id,
+                    server.fingerprint(),
+                )?;
+                server.use_center(verifier);
+                println!(
+                    "Sign into the same account on iPad. Pairing code: {} (5 minutes)",
+                    outcome.code
+                );
+                return server.serve().await;
+            };
+            let identity = pencil_display::identity::Identity {
+                host_id: outcome.host_id,
+                host_token,
+                origin: origin.clone(),
+                center_key: outcome.public_key,
+                fingerprint: server.fingerprint().to_string(),
+                cert_der: server.cert_der().to_vec(),
+                key_der: server.key_der().to_vec(),
+                cert_ip: listen_ip.clone(),
+            };
+            identity.save(&identity_dir)?;
+            if !outcome.code.is_empty() {
+                println!(
+                    "Sign into the same account on iPad. Pairing code: {} (5 minutes)",
+                    outcome.code
+                );
+            }
+            identity
+        };
         let verifier = pencil_display::authorization::DirectVerifier::new(
-            register["public_key"]
-                .as_str()
-                .context("center omitted public key")?,
-            register["host_id"]
-                .as_str()
-                .context("center omitted host id")?,
+            &identity.center_key,
+            &identity.host_id,
             server.fingerprint(),
         )?;
         server.use_center(verifier);
-        println!(
-            "Sign into the same account on iPad. Pairing code: {} (5 minutes)",
-            register["code"].as_str().context("center omitted code")?
-        );
-        // The desktop does not need a renewable login token while streaming.
-        let _ = client
-            .post(format!("{origin}/v1/auth/logout"))
-            .bearer_auth(token)
-            .send()
-            .await;
+        println!("This PC is registered; tap its card on the iPad. Re-approval is not needed.");
+        tokio::spawn(pencil_display::heartbeat::run(
+            client,
+            &pencil_display::heartbeat::Reporter {
+                origin,
+                host_id: identity.host_id,
+                token: identity.host_token,
+                endpoints: vec![format!("wss://{}/session", server.address())],
+                fingerprint: Some(server.fingerprint().to_string()),
+            },
+        ));
     } else {
         println!("Copy this pairing link to the iPad app:");
         println!("{}", server.pairing_link());

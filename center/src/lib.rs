@@ -396,11 +396,6 @@ async fn register(
             Some(_) => {}
         }
         let name = unique_name(&tx, &owner, &body.name, Some(host_id)).map_err(internal)?;
-        tx.execute(
-            "UPDATE hosts SET name=?2,endpoint=?3,fingerprint=?4,code_hash=NULL,code_expires=0 WHERE id=?1",
-            params![host_id, name, endpoint, body.fingerprint],
-        )
-        .map_err(internal)?;
         // A row without host_state predates this feature and was already usable.
         let approved: bool = tx
             .query_row(
@@ -411,6 +406,16 @@ async fn register(
             .optional()
             .map_err(internal)?
             .is_none_or(|value| value != 0);
+        if !approved {
+            code = fresh_code(&tx)?;
+        }
+        let code_hash = (!code.is_empty()).then(|| hash(&code));
+        let code_expires = if code.is_empty() { 0 } else { now + 300 };
+        tx.execute(
+            "UPDATE hosts SET name=?2,endpoint=?3,fingerprint=?4,code_hash=?5,code_expires=?6 WHERE id=?1",
+            params![host_id, name, endpoint, body.fingerprint, code_hash, code_expires],
+        )
+        .map_err(internal)?;
         tx.execute(
             "INSERT INTO host_state(host_id,approved,host_token_hash,endpoints,last_seen)
              VALUES(?1,?2,?3,?4,?5)
@@ -439,19 +444,7 @@ async fn register(
 
     let host_id = random_token();
     let name = unique_name(&tx, &owner, &body.name, None).map_err(internal)?;
-    code = (0..16)
-        .find_map(|_| {
-            let code = random_code();
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM hosts WHERE code_hash=?1)",
-                    [hash(&code)],
-                    |r| r.get(0),
-                )
-                .ok()?;
-            (!exists).then_some(code)
-        })
-        .ok_or(Failure(StatusCode::SERVICE_UNAVAILABLE))?;
+    code = fresh_code(&tx)?;
     tx.execute(
         "INSERT INTO hosts VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
@@ -479,6 +472,22 @@ async fn register(
         host_token: token,
         approved: false,
     }))
+}
+
+fn fresh_code(tx: &rusqlite::Transaction) -> std::result::Result<String, Failure> {
+    (0..16)
+        .find_map(|_| {
+            let code = random_code();
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM hosts WHERE code_hash=?1)",
+                    [hash(&code)],
+                    |r| r.get(0),
+                )
+                .ok()?;
+            (!exists).then_some(code)
+        })
+        .ok_or(Failure(StatusCode::SERVICE_UNAVAILABLE))
 }
 
 fn registration_endpoints(body: &Registration) -> std::result::Result<Vec<String>, Failure> {
