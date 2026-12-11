@@ -738,3 +738,179 @@ async fn release_page_lists_all_platform_downloads() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+async fn login_token(center: &Arc<Center>, email: &str, password: &str) -> String {
+    let (status, login) = call(
+        center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":email,"password":password}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    login["token"].as_str().unwrap().to_string()
+}
+
+fn registration(name: &str, host_id: Option<&str>, endpoints: Option<Vec<String>>) -> Value {
+    let mut body = json!({
+        "name": name,
+        "endpoint": "wss://192.168.1.5:45902/session",
+        "fingerprint": "a".repeat(64),
+    });
+    if let Some(host_id) = host_id {
+        body["host_id"] = json!(host_id);
+    }
+    if let Some(endpoints) = endpoints {
+        body["endpoints"] = json!(endpoints);
+    }
+    body
+}
+
+#[tokio::test]
+async fn register_issues_token_and_pending_state() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (status, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(host["host_token"].as_str().unwrap().len(), 64);
+    assert_eq!(host["approved"], false);
+    assert_eq!(host["code"].as_str().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn reauthenticate_same_host_rotates_token_keeps_approval() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, first) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        "/v1/pairing/redeem",
+        Some(&token),
+        json!({"code": first["code"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, second) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration(
+            "Work PC",
+            first["host_id"].as_str(),
+            Some(vec!["wss://192.168.1.6:45902/session".into()]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["host_id"], first["host_id"]);
+    assert_ne!(second["host_token"], first["host_token"]);
+    assert_eq!(second["approved"], true);
+    assert_eq!(second["code"], "");
+
+    let (_, devices) = call(
+        &fixture.center,
+        "GET",
+        "/v1/devices",
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(devices.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reauthenticate_other_owner_is_forbidden() {
+    let fixture = AdminFixture::new();
+    let owner = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&owner),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let intruder = login_token(&fixture.center, "other02", "other-password").await;
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&intruder),
+        registration("Work PC", host["host_id"].as_str(), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn same_name_gets_numbered_not_deleted() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let (_, devices) = call(
+        &fixture.center,
+        "GET",
+        "/v1/devices",
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    let names: Vec<&str> = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|device| device["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Work PC", "Work PC (2)"]);
+}
+
+#[tokio::test]
+async fn register_rejects_bad_endpoints() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let endpoints = (1..=9)
+        .map(|n| format!("wss://192.168.1.{n}:45902/session"))
+        .collect::<Vec<_>>();
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, Some(endpoints)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

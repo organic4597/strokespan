@@ -55,12 +55,18 @@ pub struct Registration {
     pub name: String,
     pub endpoint: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub endpoints: Option<Vec<String>>,
 }
 #[derive(Deserialize, Serialize)]
 pub struct HostRegistration {
     pub host_id: String,
     pub public_key: String,
     pub code: String,
+    pub host_token: String,
+    pub approved: bool,
 }
 #[derive(Deserialize, Serialize)]
 pub struct Login {
@@ -99,7 +105,14 @@ impl Center {
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, hash TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS logins(hash TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS hosts(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, endpoint TEXT NOT NULL, fingerprint TEXT NOT NULL, code_hash TEXT UNIQUE, code_expires INTEGER NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS hosts(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, endpoint TEXT NOT NULL, fingerprint TEXT NOT NULL, code_hash TEXT UNIQUE, code_expires INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS host_state(
+                host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+                approved INTEGER NOT NULL DEFAULT 0,
+                host_token_hash TEXT,
+                endpoints TEXT NOT NULL DEFAULT '[]',
+                last_seen INTEGER NOT NULL DEFAULT 0
+            );")?;
         Ok(Arc::new(Self {
             db: Mutex::new(db),
             authority: Authority::from_pkcs8(key)?,
@@ -332,17 +345,73 @@ async fn register(
     {
         return Err(Failure(StatusCode::BAD_REQUEST));
     }
-    let host_id = random_token();
+    let endpoints = registration_endpoints(&body)?;
+    let endpoint = endpoints[0].clone();
     let mut db = center.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
-    // A host process registers its fresh TLS identity on each launch. Replacing
-    // a same-named host deliberately invalidates old tickets and device IDs.
-    tx.execute(
-        "DELETE FROM hosts WHERE owner=?1 AND name=?2",
-        params![owner, body.name],
-    )
-    .map_err(internal)?;
-    let code = (0..16)
+    let now = unix_time();
+    let token = random_token();
+    let mut code = String::new();
+
+    if let Some(host_id) = body.host_id.as_deref() {
+        let existing: Option<String> = tx
+            .query_row("SELECT owner FROM hosts WHERE id=?1", [host_id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(internal)?;
+        match existing.as_deref() {
+            None => return Err(Failure(StatusCode::NOT_FOUND)),
+            Some(owner_of_host) if owner_of_host != owner => {
+                return Err(Failure(StatusCode::FORBIDDEN));
+            }
+            Some(_) => {}
+        }
+        let name = unique_name(&tx, &owner, &body.name, Some(host_id)).map_err(internal)?;
+        tx.execute(
+            "UPDATE hosts SET name=?2,endpoint=?3,fingerprint=?4,code_hash=NULL,code_expires=0 WHERE id=?1",
+            params![host_id, name, endpoint, body.fingerprint],
+        )
+        .map_err(internal)?;
+        // A row without host_state predates this feature and was already usable.
+        let approved: bool = tx
+            .query_row(
+                "SELECT approved FROM host_state WHERE host_id=?1",
+                [host_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .is_none_or(|value| value != 0);
+        tx.execute(
+            "INSERT INTO host_state(host_id,approved,host_token_hash,endpoints,last_seen)
+             VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(host_id) DO UPDATE SET
+               host_token_hash=excluded.host_token_hash,
+               endpoints=excluded.endpoints,
+               last_seen=excluded.last_seen",
+            params![
+                host_id,
+                approved as i64,
+                hash(&token),
+                endpoints_json(&endpoints),
+                now
+            ],
+        )
+        .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        return Ok(Json(HostRegistration {
+            host_id: host_id.to_string(),
+            public_key: center.authority.public_key(),
+            code,
+            host_token: token,
+            approved,
+        }));
+    }
+
+    let host_id = random_token();
+    let name = unique_name(&tx, &owner, &body.name, None).map_err(internal)?;
+    code = (0..16)
         .find_map(|_| {
             let code = random_code();
             let exists: bool = tx
@@ -360,12 +429,18 @@ async fn register(
         params![
             host_id,
             owner,
-            body.name,
-            body.endpoint,
+            name,
+            endpoint,
             body.fingerprint,
             hash(&code),
-            unix_time() + 300
+            now + 300
         ],
+    )
+    .map_err(internal)?;
+    tx.execute(
+        "INSERT INTO host_state(host_id,approved,host_token_hash,endpoints,last_seen)
+         VALUES(?1,0,?2,?3,?4)",
+        params![host_id, hash(&token), endpoints_json(&endpoints), now],
     )
     .map_err(internal)?;
     tx.commit().map_err(internal)?;
@@ -373,7 +448,55 @@ async fn register(
         host_id,
         public_key: center.authority.public_key(),
         code,
+        host_token: token,
+        approved: false,
     }))
+}
+
+fn registration_endpoints(body: &Registration) -> std::result::Result<Vec<String>, Failure> {
+    let mut endpoints = body.endpoints.clone().unwrap_or_default();
+    if endpoints.is_empty() {
+        endpoints.push(body.endpoint.clone());
+    }
+    if endpoints.len() > 8 || !endpoints.iter().all(|value| valid_endpoint(value)) {
+        return Err(Failure(StatusCode::BAD_REQUEST));
+    }
+    let mut unique = Vec::with_capacity(endpoints.len());
+    for endpoint in endpoints {
+        if !unique.contains(&endpoint) {
+            unique.push(endpoint);
+        }
+    }
+    Ok(unique)
+}
+
+fn endpoints_json(endpoints: &[String]) -> String {
+    serde_json::to_string(endpoints).expect("serialize endpoints")
+}
+
+/// Keeps same-named PCs separate instead of replacing the older registration.
+fn unique_name(
+    tx: &rusqlite::Transaction,
+    owner: &str,
+    desired: &str,
+    exclude: Option<&str>,
+) -> rusqlite::Result<String> {
+    let mut statement =
+        tx.prepare("SELECT name FROM hosts WHERE owner=?1 AND (?2 IS NULL OR id<>?2)")?;
+    let taken: Vec<String> = statement
+        .query_map(params![owner, exclude], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !taken.iter().any(|name| name == desired) {
+        return Ok(desired.to_string());
+    }
+    let mut number = 2;
+    loop {
+        let candidate = format!("{desired} ({number})");
+        if !taken.iter().any(|name| name == &candidate) {
+            return Ok(candidate);
+        }
+        number += 1;
+    }
 }
 
 async fn pair(
@@ -400,6 +523,12 @@ async fn pair(
     let grant = center.grant(&tx, &owner, &id)?;
     tx.execute(
         "UPDATE hosts SET code_hash=NULL,code_expires=0 WHERE id=?1",
+        [&id],
+    )
+    .map_err(internal)?;
+    tx.execute(
+        "INSERT INTO host_state(host_id,approved) VALUES(?1,1)
+         ON CONFLICT(host_id) DO UPDATE SET approved=1",
         [&id],
     )
     .map_err(internal)?;
