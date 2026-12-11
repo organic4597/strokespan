@@ -18,7 +18,9 @@ private struct DisplayScreen: View {
     @State private var mode: InputMode = .pen
     @State private var heldFrame: UIImage?
     @State private var linkText = ""
-    @State private var showLinkEntry = false
+    @State private var showManualLAN = false
+    @State private var showUSB = false
+    @State private var hostPendingDelete: RegisteredHost?
     @State private var didAutoConnect = false
 
     /// Keeps the last picture on screen while the connection recovers, so a
@@ -49,6 +51,7 @@ private struct DisplayScreen: View {
                 return
             }
             guard phase == .background else { return }
+            center.stopAutoRefresh()
             heldFrame = nil
             connection.disconnect()
             usb.stop()
@@ -133,12 +136,12 @@ private struct DisplayScreen: View {
         }
     }
 
-    // MARK: - Setup
+    // MARK: - Home / Account Setup
 
     private var setup: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 26) {
-                VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text("StrokeSpan")
                         .font(.largeTitle.bold())
                     Text("Draw in Windows apps with your Apple Pencil.")
@@ -148,13 +151,35 @@ private struct DisplayScreen: View {
 
                 statusRow
 
-                DisclosureGroup("Account login · direct local connection") {
-                    centerEntry.padding(.top, 14)
+                // Primary flow: Account login & managed PC list
+                centerEntry
+
+                Divider()
+
+                // Secondary flows preserved without cluttering the primary home
+                DisclosureGroup("Manual LAN pairing link", isExpanded: $showManualLAN) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if connection.hasSavedLink {
+                            Button("Reconnect last manual link") { connectSaved() }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
+                                .frame(minHeight: 44)
+                                .disabled(isConnecting)
+                            Button("Forget saved pairing", role: .destructive) {
+                                connection.forget()
+                            }
+                            .frame(minHeight: 44)
+                        }
+                        linkEntry
+                    }
+                    .padding(.top, 12)
                 }
-                DisclosureGroup("USB cable · experimental") {
+
+                DisclosureGroup("USB cable · experimental", isExpanded: $showUSB) {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Connect a data cable, trust this computer, then run pencil-display --usb on the desktop. This mode uses a local pairing code, not account login.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                         Text(usb.status).font(.footnote)
                         if !usb.code.isEmpty {
                             Text(usb.code).font(.callout.monospaced()).textSelection(.enabled)
@@ -165,40 +190,40 @@ private struct DisplayScreen: View {
                                 usb.start()
                             }.frame(minHeight: 44)
                         }
-                    }.padding(.top, 14)
-                }
-
-                if connection.hasSavedLink {
-                    Button("Reconnect") { connectSaved() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .frame(minHeight: 44)
-                        .disabled(isConnecting)
-
-                    DisclosureGroup("Use a different PC", isExpanded: $showLinkEntry) {
-                        linkEntry.padding(.top, 14)
                     }
-
-                    Button("Forget saved pairing", role: .destructive) {
-                        connection.forget()
-                    }
-                    .frame(minHeight: 44)
-                } else {
-                    linkEntry
+                    .padding(.top, 12)
                 }
             }
-            .frame(maxWidth: 520, alignment: .leading)
-            .padding(28)
+            .frame(maxWidth: 600, alignment: .leading)
+            .padding(24)
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
-        .refreshable { await center.refreshHosts() }
+        .refreshable { await center.refresh() }
+        .alert(
+            "Remove PC from account?",
+            isPresented: Binding(
+                get: { hostPendingDelete != nil },
+                set: { if !$0 { hostPendingDelete = nil } }
+            ),
+            presenting: hostPendingDelete
+        ) { host in
+            Button("Remove", role: .destructive) {
+                let id = host.id
+                hostPendingDelete = nil
+                Task { await center.deleteHost(id) }
+            }
+            Button("Cancel", role: .cancel) {
+                hostPendingDelete = nil
+            }
+        } message: { host in
+            Text("Remove \"\(host.name)\" from your account? If this PC is still in use, you will need to register and approve it again.")
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = false
             Task { await center.restore() }
-            if !didAutoConnect, connection.hasSavedLink, connection.status == .idle {
+            if !didAutoConnect, !center.signedIn, connection.hasSavedLink, connection.status == .idle {
                 didAutoConnect = true
-                connectSaved()
             }
         }
     }
@@ -206,10 +231,20 @@ private struct DisplayScreen: View {
     @ViewBuilder private var statusRow: some View {
         switch connection.status {
         case .failed(let message):
-            Label(message, systemImage: "exclamationmark.triangle.fill")
-                .font(.subheadline)
-                .foregroundStyle(.red)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if connection.hasSavedLink {
+                    Button("Retry") { connectSaved() }
+                        .buttonStyle(.bordered)
+                        .frame(minHeight: 44)
+                }
+            }
+            .padding(12)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
         case .connecting:
             HStack(spacing: 10) {
                 ProgressView()
@@ -219,9 +254,15 @@ private struct DisplayScreen: View {
             }
         case .idle:
             if connection.hasSavedLink, let address = connection.remoteAddress {
-                Text("Last connection: \(address)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Last direct connection: \(address)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reconnect") { connectSaved() }
+                        .font(.footnote.weight(.semibold))
+                        .frame(minHeight: 36)
+                }
             }
         case .streaming:
             EmptyView()
@@ -262,21 +303,70 @@ private struct DisplayScreen: View {
     }
 
     private var centerEntry: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             if center.signedIn {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(center.signedInAccount.isEmpty ? "Signed in" : center.signedInAccount)
+                            .font(.headline)
+                        if !center.signedInOrigin.isEmpty {
+                            Text(center.signedInOrigin)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    Button {
+                        Task { await center.refresh() }
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: 44)
+                    .disabled(center.busy)
+
+                    Button("Sign out") {
+                        Task { await center.logout() }
+                    }
+                    .frame(minHeight: 44)
+                    .disabled(center.busy)
+                }
+
+                if center.refreshFailed {
+                    HStack(spacing: 10) {
+                        Label(
+                            center.error ?? "Could not refresh device status.",
+                            systemImage: "wifi.exclamationmark"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Retry") {
+                            Task { await center.refresh() }
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .frame(minHeight: 36)
+                    }
+                    .padding(12)
+                    .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                }
+
                 if center.hosts.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("No registered PCs yet")
+                        Text("No approved PCs yet")
                             .font(.subheadline.weight(.semibold))
-                        Text("Start StrokeSpan on the PC with --center, then enter the 6-digit code below.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                        Text("Open StrokeSpan Host on your Windows PC, sign in, and enter the 6-digit approval code below.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 } else {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 220), spacing: 12)],
+                        columns: [GridItem(.adaptive(minimum: 240), spacing: 12)],
                         spacing: 12
                     ) {
                         ForEach(center.hosts) { host in
@@ -284,84 +374,143 @@ private struct DisplayScreen: View {
                         }
                     }
                 }
-                TextField("6-digit code from the desktop", text: $center.code)
-                    .keyboardType(.numberPad).textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Desktop pairing code")
-                Button("Pair and connect directly") {
-                    Task { if let grant = await center.redeem() { connectGrant(grant) } }
-                }.disabled(center.busy || center.code.count != 6).frame(minHeight: 44)
-                Button("Sign out") { Task { await center.logout() } }.frame(minHeight: 44)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Approve a new PC")
+                        .font(.subheadline.weight(.semibold))
+                    HStack(spacing: 10) {
+                        TextField("6-digit code from Windows", text: $center.code)
+                            .keyboardType(.numberPad)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minHeight: 44)
+                            .accessibilityLabel("Desktop approval code")
+                        Button("Approve & Connect") {
+                            Task {
+                                if let grant = await center.redeem() {
+                                    connectGrant(grant)
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .frame(minHeight: 44)
+                        .disabled(
+                            center.busy
+                                || center.code.trimmingCharacters(in: .whitespacesAndNewlines).count != 6
+                        )
+                    }
+                }
+                .padding(16)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
             } else {
-                TextField("https://your-login-center", text: $center.address)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .textFieldStyle(.roundedBorder).accessibilityLabel("Login center address")
-                TextField("Account email", text: $center.email)
-                    .keyboardType(.emailAddress).textInputAutocapitalization(.never)
-                    .autocorrectionDisabled().textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Account email")
-                SecureField("Password", text: $center.password)
-                    .textFieldStyle(.roundedBorder).accessibilityLabel("Account password")
-                Button("Sign in") { Task { await center.login() } }
-                    .frame(minHeight: 44).disabled(center.busy || center.email.isEmpty || center.password.isEmpty)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Sign in to your PC")
+                        .font(.headline)
+                    TextField("https://strokespan.pyochang.online", text: $center.address)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("Login center address")
+                    TextField("Account", text: $center.email)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("Account")
+                    SecureField("Password", text: $center.password)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("Account password")
+                        .onSubmit {
+                            Task { await center.login() }
+                        }
+                    Button("Sign in") {
+                        Task { await center.login() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .frame(minHeight: 44)
+                    .disabled(center.busy || center.email.isEmpty || center.password.isEmpty)
+                    Text("You stay signed in for 30 days without use; after that, sign in again.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(16)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
             }
-            if center.busy { ProgressView("Contacting login center…") }
-            if let error = center.error {
+
+            if center.busy {
+                ProgressView("Contacting login center…")
+            }
+            if let error = center.error, !center.refreshFailed {
                 Label(error, systemImage: "exclamationmark.triangle")
-                    .font(.footnote).fixedSize(horizontal: false, vertical: true)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text("The server approves the connection. Screen and pen data travel directly over the local network.")
-                .font(.footnote).foregroundStyle(.secondary)
-            if !center.signedIn {
-                Text("You stay signed in for 30 days without use; after that, sign in again.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
+            Text("The center only approves connections. Screen and Apple Pencil data travel directly over your local network.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 
     private func hostCard(_ host: RegisteredHost) -> some View {
-        Button {
-            Task {
-                if let grant = await center.connectHost(host.id) {
-                    connectGrant(grant)
+        HStack(alignment: .top, spacing: 8) {
+            Button {
+                Task {
+                    if let grant = await center.connectHost(host.id) {
+                        connectGrant(grant)
+                    }
                 }
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(host.name)
+                            .font(.headline)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        hostBadge(host)
+                    }
+                    Text(lastSeenText(host))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(host.name)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    hostBadge(host)
-                }
-                Text(lastSeenText(host))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if center.busy {
-                    ProgressView().controlSize(.small)
-                }
+            .buttonStyle(.plain)
+            .disabled(center.busy || isConnecting)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(host.name), \(hostStatusText(host))")
+            .accessibilityHint("Connects to this PC")
+
+            Button(role: .destructive) {
+                hostPendingDelete = host
+            } label: {
+                Image(systemName: "trash")
+                    .font(.body)
+                    .frame(width: 44, height: 44)
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .disabled(center.busy)
+            .accessibilityLabel("Remove \(host.name)")
         }
-        .buttonStyle(.plain)
-        .disabled(center.busy)
-        .frame(minHeight: 44)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(host.name), \(hostStatusText(host))")
-        .accessibilityHint("Connects to this PC")
+        .padding(14)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private func hostBadge(_ host: RegisteredHost) -> some View {
         let status = hostStatusText(host)
-        let text = status == "No recent response" ? "No response" : status
         let color: Color = switch status {
         case "Online": .green
-        case "No recent response": .orange
+        case "No response", "Refresh failed": .orange
+        case "No status (legacy)": .indigo
         default: .secondary
         }
-        return Text(text)
+        return Text(status)
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
@@ -370,16 +519,25 @@ private struct DisplayScreen: View {
     }
 
     private func hostStatusText(_ host: RegisteredHost) -> String {
+        if host.legacy == true {
+            return "No status (legacy)"
+        }
+        if center.refreshFailed {
+            return "Refresh failed"
+        }
         guard let lastSeen = host.last_seen, lastSeen > 0 else { return "Offline" }
         let age = Date().timeIntervalSince1970 - TimeInterval(lastSeen)
         if host.online == true { return "Online" }
-        if age < 86400 { return "No recent response" }
+        if age < 86400 { return "No response" }
         return "Offline"
     }
 
     private func lastSeenText(_ host: RegisteredHost) -> String {
+        if host.legacy == true {
+            return "Legacy registration — adopt on Windows or remove if unused."
+        }
         guard let lastSeen = host.last_seen, lastSeen > 0 else {
-            return "Not seen yet"
+            return "Waiting for first heartbeat"
         }
         let date = Date(timeIntervalSince1970: TimeInterval(lastSeen))
         let relative = RelativeDateTimeFormatter()
