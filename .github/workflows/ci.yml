@@ -29,6 +29,11 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace -- --test-threads=1
+      - name: iPad session checks (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          swiftc -parse-as-library ipad/PencilDisplay/CenterSession.swift ipad/tests/CenterSessionChecks.swift -o "$RUNNER_TEMP/center-session-checks"
+          "$RUNNER_TEMP/center-session-checks"
 
   ipad:
     name: iPad IPA (manual test build)
