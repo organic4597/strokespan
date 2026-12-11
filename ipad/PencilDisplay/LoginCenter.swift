@@ -1,5 +1,36 @@
 import Combine
 import Foundation
+import Security
+
+enum SecretStore {
+    static func read(_ key: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "StrokeSpan",
+            kSecAttrAccount as String: key,
+            kSecReturnData as String: true
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func write(_ key: String, _ value: String?) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "StrokeSpan",
+            kSecAttrAccount as String: key
+        ]
+        SecItemDelete(query as CFDictionary)
+        if let value {
+            var item = query
+            item[kSecValueData as String] = Data(value.utf8)
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            SecItemAdd(item as CFDictionary, nil)
+        }
+    }
+}
 
 @MainActor
 final class LoginCenter: ObservableObject {

@@ -541,19 +541,23 @@ impl StrokeSpanApp {
             self.snapshot = host.snapshot();
         }
 
-        if let Some(tray) = &self.tray {
+        if let Some((id_show, id_toggle, id_quit)) = self
+            .tray
+            .as_ref()
+            .map(|t| (t.id_show.clone(), t.id_toggle.clone(), t.id_quit.clone()))
+        {
             while let Ok(event) = MenuEvent::receiver().try_recv() {
-                if event.id == tray.id_show {
+                if event.id == id_show {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                } else if event.id == tray.id_toggle {
+                } else if event.id == id_toggle {
                     if self.running.is_some() {
                         self.stop_host();
                     } else {
                         self.start_saved_host();
                     }
-                } else if event.id == tray.id_quit {
-                    self.shutdown_and_quit(&ctx);
+                } else if event.id == id_quit {
+                    self.shutdown_and_quit(ctx);
                 }
             }
             while let Ok(event) = TrayIconEvent::receiver().try_recv() {
@@ -600,7 +604,7 @@ impl eframe::App for StrokeSpanApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 // Header
                 ui.horizontal(|ui| {
