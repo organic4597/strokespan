@@ -242,16 +242,16 @@ pub async fn run() -> Result<()> {
         )?;
         server.use_center(verifier);
         println!("This PC is registered; tap its card on the iPad. Re-approval is not needed.");
-        tokio::spawn(pencil_display::heartbeat::run(
-            client,
-            &pencil_display::heartbeat::Reporter {
-                origin,
-                host_id: identity.host_id,
-                token: identity.host_token,
-                endpoints: vec![format!("wss://{}/session", server.address())],
-                fingerprint: Some(server.fingerprint().to_string()),
-            },
-        ));
+        let reporter = pencil_display::heartbeat::Reporter {
+            origin,
+            host_id: identity.host_id,
+            token: identity.host_token,
+            endpoints: vec![format!("wss://{}/session", server.address())],
+            fingerprint: Some(server.fingerprint().to_string()),
+        };
+        tokio::spawn(async move {
+            pencil_display::heartbeat::run(&client, reporter).await;
+        });
     } else {
         println!("Copy this pairing link to the iPad app:");
         println!("{}", server.pairing_link());
