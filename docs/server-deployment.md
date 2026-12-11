@@ -8,7 +8,7 @@
 - 공개 주소: `https://strokespan.pyochang.online`. Cloudflare 원격 관리 Tunnel → nginx `127.0.0.1:45901` → center `127.0.0.1:45900`. 별도 80/443 인바운드 개방·Caddy 설치·Tunnel 재시작을 요구하지 않습니다.
 - 현재 다운로드 화면은 `/`, `/releases`, 상태 확인은 `/healthz`입니다. 인증 API만 있던 초기 버전과 구분합니다.
 - 배포는 검증된 정식 GitHub Release의 출처·CI·해시를 확인하고 재빌드 없이 적용합니다. 운영 소스 직접 수정·서버 직접 빌드는 하지 않습니다.
-- 다운로드 카탈로그는 101의 `strokespan-release-sync.timer`가 10분마다 최신 게시 릴리스를 확인해 `SHA256SUMS.txt` 검증 후 `/var/lib/strokespan/releases`를 교체합니다. 페이지 요약은 GitHub 릴리스 제목을 사용하며, 센터 바이너리는 자동 교체하지 않습니다. 배포 기록은 `docs/deployments/`에 남깁니다.
+- 다운로드 카탈로그는 101의 `strokespan-release-sync.timer`가 10분마다 최신 게시 릴리스를 확인해 `SHA256SUMS.txt` 검증 후 `/home1/strokespan/data/releases`를 교체합니다. 페이지 요약은 GitHub 릴리스 제목을 사용하며, 센터 바이너리는 자동 교체하지 않습니다. 배포 기록은 `docs/deployments/`에 남깁니다.
 - DB·서명 키·계정·세션·설정을 보존합니다. 백업은 `/srv/nas/wd-1tb/service-backups/strokespan-center/latest`의 최신 정상 복구 세트 정책을 따릅니다. 쓰기 전 실제 마운트·여유 공간을 확인합니다.
 - 아래의 운영 DB SQL·복원·키 교체 예시는 현재 상태에 적용을 승인한 명령이 아닙니다. 후속 스키마 도입 전 [구현·검증 계획](superpowers/plans/2026-12-11-roadmap-execution.md)의 T5 이행·복구 검증과 호스트 규약을 우선합니다.
 
@@ -115,9 +115,9 @@
 권장 디렉터리:
 
 ```text
-/usr/local/bin/strokespan-center      # 바이너리
-/etc/strokespan/center.key            # Ed25519 서명 키 (0600)
-/var/lib/strokespan/center.sqlite     # 데이터베이스 (+ -wal, -shm)
+/home1/strokespan/bin/strokespan-center      # 바이너리
+/home1/strokespan/config/center.key            # Ed25519 서명 키 (0600)
+/home1/strokespan/data/center.sqlite     # 데이터베이스 (+ -wal, -shm)
 /var/backups/strokespan/              # 로컬 백업
 ```
 
@@ -160,16 +160,16 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profil
 git clone --depth 1 --branch v0.1.0-preview.2 https://github.com/organic4597/strokespan.git
 cd strokespan
 cargo build --release --locked -p strokespan-center
-sudo install -o root -g root -m 0755 target/release/strokespan-center /usr/local/bin/strokespan-center
+sudo install -o root -g root -m 0755 target/release/strokespan-center /home1/strokespan/bin/strokespan-center
 strokespan-center --help
 ```
 
 서명 키와 데이터베이스는 처음 실행할 때 정해진 경로에 만든다. 키 파일은 `load_key`가 없으면 자동 생성하고 권한 `0600`으로 저장한다.
 
 ```bash
-sudo -u strokespan /usr/local/bin/strokespan-center \
-  --database /var/lib/strokespan/center.sqlite \
-  --key /etc/strokespan/center.key \
+sudo -u strokespan /home1/strokespan/bin/strokespan-center \
+  --database /home1/strokespan/data/center.sqlite \
+  --key /home1/strokespan/config/center.key \
   add-user operator@example.com
 # 비밀번호는 12바이트 이상, 화면에 남지 않게 입력
 ```
@@ -276,8 +276,8 @@ cat /proc/net/dev | grep -E 'eth0|ens'
 
 ```bash
 sudo systemctl stop strokespan-center
-sudo -u strokespan cp /var/backups/strokespan/center-YYYY-MM-DD.sqlite /var/lib/strokespan/center.sqlite
-sudo -u strokespan rm -f /var/lib/strokespan/center.sqlite-wal /var/lib/strokespan/center.sqlite-shm
+sudo -u strokespan cp /var/backups/strokespan/center-YYYY-MM-DD.sqlite /home1/strokespan/data/center.sqlite
+sudo -u strokespan rm -f /home1/strokespan/data/center.sqlite-wal /home1/strokespan/data/center.sqlite-shm
 sudo systemctl start strokespan-center
 curl -fsS http://127.0.0.1:8080/healthz
 ```
@@ -315,7 +315,7 @@ cargo build --release --locked -p strokespan-center
 
 # 교체 (다운타임 수 초)
 sudo systemctl stop strokespan-center
-sudo install -o root -g root -m 0755 target/release/strokespan-center /usr/local/bin/strokespan-center
+sudo install -o root -g root -m 0755 target/release/strokespan-center /home1/strokespan/bin/strokespan-center
 sudo systemctl start strokespan-center
 curl -fsS http://127.0.0.1:8080/healthz
 ```
@@ -349,7 +349,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 ```bash
 # 계정 삭제: 참조 행을 먼저 지운다.
-sudo -u strokespan sqlite3 /var/lib/strokespan/center.sqlite <<'SQL'
+sudo -u strokespan sqlite3 /home1/strokespan/data/center.sqlite <<'SQL'
 BEGIN;
 DELETE FROM logins WHERE owner=(SELECT id FROM users WHERE email='user@example.com');
 DELETE FROM hosts  WHERE owner=(SELECT id FROM users WHERE email='user@example.com');
@@ -368,7 +368,7 @@ DELETE FROM logins;
 
 ```bash
 sudo systemctl stop strokespan-center
-sudo mv /etc/strokespan/center.key /etc/strokespan/center.key.old
+sudo mv /home1/strokespan/config/center.key /home1/strokespan/config/center.key.old
 sudo systemctl start strokespan-center   # 새 키 자동 생성
 ```
 
@@ -404,9 +404,9 @@ Type=simple
 User=strokespan
 Group=strokespan
 UMask=0077
-ExecStart=/usr/local/bin/strokespan-center \
-  --database /var/lib/strokespan/center.sqlite \
-  --key /etc/strokespan/center.key \
+ExecStart=/home1/strokespan/bin/strokespan-center \
+  --database /home1/strokespan/data/center.sqlite \
+  --key /home1/strokespan/config/center.key \
   serve --listen 127.0.0.1:8080
 Restart=on-failure
 RestartSec=2
@@ -520,7 +520,7 @@ server {
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-DB=/var/lib/strokespan/center.sqlite
+DB=/home1/strokespan/data/center.sqlite
 OUT=/var/backups/strokespan
 STAMP=$(date +%F)
 umask 077
@@ -580,16 +580,16 @@ journalctl -u strokespan-center -n 100 --no-pager
 curl -fsS https://center.example.com/healthz
 
 # 데이터 확인
-sudo -u strokespan sqlite3 /var/lib/strokespan/center.sqlite \
+sudo -u strokespan sqlite3 /home1/strokespan/data/center.sqlite \
   'SELECT (SELECT count(*) FROM users) users,
           (SELECT count(*) FROM hosts) hosts,
           (SELECT count(*) FROM logins
              WHERE expires>CAST(strftime("%s","now") AS INTEGER)) active_logins;'
 
 # 계정 추가
-sudo -u strokespan /usr/local/bin/strokespan-center \
-  --database /var/lib/strokespan/center.sqlite \
-  --key /etc/strokespan/center.key \
+sudo -u strokespan /home1/strokespan/bin/strokespan-center \
+  --database /home1/strokespan/data/center.sqlite \
+  --key /home1/strokespan/config/center.key \
   add-user new@example.com
 
 # 백업 즉시 실행

@@ -1,0 +1,40 @@
+name: Wiki Sync
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - "docs/wiki/**"
+      - ".github/workflows/wiki-sync.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-wiki:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync docs/wiki to GitHub Wiki if initialized
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          WIKI_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+          if ! git ls-remote "$WIKI_URL" >/dev/null 2>&1; then
+            echo "GitHub Wiki git repository is not initialized yet (click Create the first page once in GitHub Wiki UI). Skipping sync."
+            exit 0
+          fi
+          git clone "$WIKI_URL" /tmp/wiki
+          rsync -av --delete --exclude=.git/ docs/wiki/ /tmp/wiki/
+          cd /tmp/wiki
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Wiki is already up to date."
+          else
+            git commit -m "docs(wiki): sync wiki pages from ${GITHUB_SHA::7}"
+            git push origin HEAD
+          fi
