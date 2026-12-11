@@ -112,6 +112,14 @@ async fn admin_password_change_revokes_logins_but_keeps_devices() {
     let other_token = other["token"].as_str().unwrap();
     let (_, host) = call(center, "POST", "/v1/devices", Some(token),
         json!({"name":"Work PC","endpoint":"wss://192.168.1.5:45902/session","fingerprint":"a".repeat(64)})).await;
+    call(
+        center,
+        "POST",
+        "/v1/pairing/redeem",
+        Some(token),
+        json!({"code":host["code"]}),
+    )
+    .await;
 
     let output = fixture.run(
         &["set-password", " Operator01 ", "--password-stdin"],
@@ -164,7 +172,10 @@ async fn admin_password_change_revokes_logins_but_keeps_devices() {
         json!({}),
     )
     .await;
-    assert_eq!(devices, json!([{"id":host["host_id"],"name":"Work PC"}]));
+    let devices = devices.as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["name"], "Work PC");
+    assert_eq!(devices[0]["online"], true);
 }
 
 #[tokio::test]
@@ -181,6 +192,14 @@ async fn admin_listings_are_scoped_and_hide_secrets() {
     let token = login["token"].as_str().unwrap();
     let (_, host) = call(&fixture.center, "POST", "/v1/devices", Some(token),
         json!({"name":"Work PC","endpoint":"wss://192.168.1.5:45902/session","fingerprint":"a".repeat(64)})).await;
+    call(
+        &fixture.center,
+        "POST",
+        "/v1/pairing/redeem",
+        Some(token),
+        json!({"code":host["code"]}),
+    )
+    .await;
     let users = fixture.run(&["list-users"], None);
     assert!(
         users.status.success(),
@@ -197,10 +216,10 @@ async fn admin_listings_are_scoped_and_hide_secrets() {
         "{}",
         String::from_utf8_lossy(&devices.stderr)
     );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&devices.stdout).unwrap(),
-        json!([{"id":host["host_id"],"name":"Work PC"}])
-    );
+    let listed = serde_json::from_slice::<Value>(&devices.stdout).unwrap();
+    assert_eq!(listed[0]["id"], host["host_id"]);
+    assert_eq!(listed[0]["name"], "Work PC");
+    assert_eq!(listed[0]["online"], true);
     let empty = fixture.run(&["list-devices", "other02"], None);
     assert!(empty.status.success());
     assert_eq!(
@@ -247,9 +266,21 @@ async fn admin_remove_user_is_scoped_and_allows_clean_recreation() {
     .await;
     let other_token = other["token"].as_str().unwrap();
     for (token, name) in [(token, "Work PC"), (other_token, "Other PC")] {
-        assert_eq!(call(center, "POST", "/v1/devices", Some(token),
-            json!({"name":name,"endpoint":"wss://192.168.1.5:45902/session","fingerprint":"a".repeat(64)})).await.0,
-            StatusCode::OK);
+        let (status, host) = call(center, "POST", "/v1/devices", Some(token),
+            json!({"name":name,"endpoint":"wss://192.168.1.5:45902/session","fingerprint":"a".repeat(64)})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            call(
+                center,
+                "POST",
+                "/v1/pairing/redeem",
+                Some(token),
+                json!({"code":host["code"]})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
     }
     let output = fixture.run(&["remove-user", " Operator01 "], None);
     assert!(
@@ -864,7 +895,7 @@ async fn reauthenticate_other_owner_is_forbidden() {
 async fn same_name_gets_numbered_not_deleted() {
     let fixture = AdminFixture::new();
     let token = login_token(&fixture.center, "operator01", "original-password").await;
-    call(
+    let (_, first) = call(
         &fixture.center,
         "POST",
         "/v1/devices",
@@ -875,9 +906,25 @@ async fn same_name_gets_numbered_not_deleted() {
     call(
         &fixture.center,
         "POST",
+        "/v1/pairing/redeem",
+        Some(&token),
+        json!({"code": first["code"]}),
+    )
+    .await;
+    let (_, second) = call(
+        &fixture.center,
+        "POST",
         "/v1/devices",
         Some(&token),
         registration("Work PC", None, None),
+    )
+    .await;
+    call(
+        &fixture.center,
+        "POST",
+        "/v1/pairing/redeem",
+        Some(&token),
+        json!({"code": second["code"]}),
     )
     .await;
     let (_, devices) = call(
@@ -1053,4 +1100,126 @@ async fn heartbeat_rate_limited() {
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn unapproved_host_cannot_grant() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        &format!("/v1/sessions/{}", host["host_id"].as_str().unwrap()),
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn approved_host_appears_online_after_heartbeat() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    call(
+        &fixture.center,
+        "POST",
+        "/v1/pairing/redeem",
+        Some(&token),
+        json!({"code": host["code"]}),
+    )
+    .await;
+    call(
+        &fixture.center,
+        "POST",
+        &format!(
+            "/v1/devices/{}/heartbeat",
+            host["host_id"].as_str().unwrap()
+        ),
+        Some(host["host_token"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    let (_, devices) = call(
+        &fixture.center,
+        "GET",
+        "/v1/devices",
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(devices[0]["online"], true);
+    assert!(devices[0]["last_seen"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn revoked_host_cannot_grant_or_heartbeat() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let host_id = host["host_id"].as_str().unwrap();
+    call(
+        &fixture.center,
+        "POST",
+        "/v1/pairing/redeem",
+        Some(&token),
+        json!({"code": host["code"]}),
+    )
+    .await;
+    let (status, _) = call(
+        &fixture.center,
+        "DELETE",
+        &format!("/v1/devices/{host_id}"),
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        call(
+            &fixture.center,
+            "POST",
+            &format!("/v1/sessions/{host_id}"),
+            Some(&token),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &fixture.center,
+            "POST",
+            &format!("/v1/devices/{host_id}/heartbeat"),
+            Some(host["host_token"].as_str().unwrap()),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
 }

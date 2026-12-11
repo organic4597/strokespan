@@ -87,6 +87,10 @@ pub struct DirectSession {
 pub struct Device {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub last_seen: u64,
 }
 #[derive(Deserialize)]
 pub struct Heartbeat {
@@ -263,6 +267,18 @@ impl Center {
             .optional()
             .map_err(internal)?
             .ok_or(Failure(StatusCode::NOT_FOUND))?;
+        // Legacy rows have no host_state and were usable before approval existed.
+        let approved: Option<i64> = db
+            .query_row(
+                "SELECT approved FROM host_state WHERE host_id=?1",
+                [host],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if approved == Some(0) {
+            return Err(Failure(StatusCode::NOT_FOUND));
+        }
         let token = self
             .authority
             .issue(host, &fingerprint, unix_time())
@@ -605,7 +621,6 @@ async fn pair(
         .optional()
         .map_err(internal)?
         .ok_or(Failure(StatusCode::BAD_REQUEST))?;
-    let grant = center.grant(&tx, &owner, &id)?;
     tx.execute(
         "UPDATE hosts SET code_hash=NULL,code_expires=0 WHERE id=?1",
         [&id],
@@ -617,6 +632,7 @@ async fn pair(
         [&id],
     )
     .map_err(internal)?;
+    let grant = center.grant(&tx, &owner, &id)?;
     tx.commit().map_err(internal)?;
     Ok(Json(grant))
 }
@@ -642,12 +658,21 @@ async fn devices(State(center): State<Arc<Center>>, headers: HeaderMap) -> Api<V
 }
 
 fn device_list(db: &Connection, owner: &str) -> rusqlite::Result<Vec<Device>> {
-    let mut query = db.prepare("SELECT id,name FROM hosts WHERE owner=?1 ORDER BY name")?;
+    let now = unix_time();
+    let mut query = db.prepare(
+        "SELECT hosts.id,hosts.name,COALESCE(host_state.last_seen,0)
+         FROM hosts LEFT JOIN host_state ON host_state.host_id=hosts.id
+         WHERE hosts.owner=?1 AND (host_state.host_id IS NULL OR host_state.approved=1)
+         ORDER BY hosts.name",
+    )?;
     query
         .query_map([owner], |row| {
+            let last_seen: u64 = row.get(2)?;
             Ok(Device {
                 id: row.get(0)?,
                 name: row.get(1)?,
+                online: last_seen + 90 > now,
+                last_seen,
             })
         })?
         .collect()
@@ -763,5 +788,50 @@ pub fn load_key(path: &Path) -> Result<Vec<u8>> {
             Ok(bytes)
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_host_without_state_can_grant() {
+        let dir = std::env::temp_dir().join(format!(
+            "strokespan-center-unit-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let key = Authority::generate_pkcs8().unwrap();
+        let center = Center::open(&dir.join("center.sqlite"), &key).unwrap();
+        center.add_user("legacy01", "legacy-password").unwrap();
+        let owner: String = center
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT id FROM users", [], |row| row.get(0))
+            .unwrap();
+        center
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO hosts VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    "legacy-host",
+                    owner,
+                    "Old PC",
+                    "wss://192.168.1.5:45902/session",
+                    "a".repeat(64),
+                    None::<String>,
+                    0
+                ],
+            )
+            .unwrap();
+        let grant = center
+            .grant(&center.db.lock().unwrap(), &owner, "legacy-host")
+            .unwrap();
+        assert_eq!(grant.host_id, "legacy-host");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
