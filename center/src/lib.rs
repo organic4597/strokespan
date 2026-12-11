@@ -71,6 +71,23 @@ pub struct HostRegistration {
 #[derive(Deserialize, Serialize)]
 pub struct Login {
     pub token: String,
+    pub refresh_token: String,
+    pub expires_in: u64,
+}
+#[derive(Deserialize)]
+pub struct LogoutRequest {
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+}
+#[derive(Deserialize)]
+pub struct RefreshRequest {
+    pub refresh_token: String,
+}
+#[derive(Serialize)]
+pub struct Refreshed {
+    pub token: String,
+    pub refresh_token: String,
+    pub expires_in: u64,
 }
 #[derive(Deserialize, Serialize)]
 pub struct PairRequest {
@@ -127,6 +144,19 @@ impl Center {
                 host_token_hash TEXT,
                 endpoints TEXT NOT NULL DEFAULT '[]',
                 last_seen INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS refresh(
+                hash TEXT PRIMARY KEY,
+                owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                family TEXT NOT NULL,
+                expires INTEGER NOT NULL,
+                replaced_by TEXT
+            );
+            CREATE INDEX IF NOT EXISTS refresh_family ON refresh(family);
+            CREATE TABLE IF NOT EXISTS refresh_grace(
+                hash TEXT PRIMARY KEY,
+                new_token TEXT NOT NULL,
+                expires INTEGER NOT NULL
             );")?;
         Ok(Arc::new(Self {
             db: Mutex::new(db),
@@ -163,6 +193,10 @@ impl Center {
             "DELETE FROM logins WHERE owner=(SELECT id FROM users WHERE email=?1)",
             [&email],
         )?;
+        tx.execute(
+            "DELETE FROM refresh WHERE owner=(SELECT id FROM users WHERE email=?1)",
+            [&email],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -186,6 +220,7 @@ impl Center {
             .optional()?
             .context("account not found")?;
         tx.execute("DELETE FROM logins WHERE owner=?1", [&owner])?;
+        tx.execute("DELETE FROM refresh WHERE owner=?1", [&owner])?;
         tx.execute("DELETE FROM hosts WHERE owner=?1", [&owner])?;
         tx.execute("DELETE FROM users WHERE id=?1", [&owner])?;
         tx.commit()?;
@@ -209,6 +244,7 @@ impl Center {
             .route("/healthz", get(|| async { "ok" }))
             .route("/v1/auth/login", post(login))
             .route("/v1/auth/logout", post(logout))
+            .route("/v1/auth/refresh", post(refresh))
             .route("/v1/devices", get(devices).post(register))
             .route("/v1/devices/{id}", delete(revoke))
             .route("/v1/devices/{id}/heartbeat", post(heartbeat))
@@ -290,6 +326,84 @@ impl Center {
             token,
         })
     }
+
+    fn refresh_owner(&self, token: &str) -> std::result::Result<Option<String>, Failure> {
+        self.db
+            .lock()
+            .map_err(|_| Failure(StatusCode::INTERNAL_SERVER_ERROR))?
+            .query_row(
+                "SELECT owner FROM refresh WHERE hash=?1",
+                [hash(token)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)
+    }
+
+    /// Rotates a refresh token. The previous token stays usable for 60 seconds
+    /// and returns the same replacement, so a lost response can be retried.
+    fn refresh_at(&self, token: &str, now: u64) -> std::result::Result<Refreshed, Failure> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(internal)?;
+        tx.execute("DELETE FROM refresh WHERE expires<=?1", [now])
+            .map_err(internal)?;
+        tx.execute("DELETE FROM refresh_grace WHERE expires<=?1", [now])
+            .map_err(internal)?;
+        let row: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT owner,family,replaced_by FROM refresh WHERE hash=?1",
+                [hash(token)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((owner, family, replaced_by)) = row else {
+            return Err(Failure(StatusCode::UNAUTHORIZED));
+        };
+        if replaced_by.is_some() {
+            let grace: Option<String> = tx
+                .query_row(
+                    "SELECT new_token FROM refresh_grace WHERE hash=?1",
+                    [hash(token)],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)?;
+            let Some(replacement) = grace else {
+                tx.execute("DELETE FROM refresh WHERE family=?1", [&family])
+                    .map_err(internal)?;
+                tx.commit().map_err(internal)?;
+                return Err(Failure(StatusCode::UNAUTHORIZED));
+            };
+            let access = issue_access(&tx, &owner, now).map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            return Ok(Refreshed {
+                token: access,
+                refresh_token: replacement,
+                expires_in: 43200,
+            });
+        }
+        let replacement = random_token();
+        tx.execute(
+            "UPDATE refresh SET replaced_by=?2 WHERE hash=?1",
+            params![hash(token), hash(&replacement)],
+        )
+        .map_err(internal)?;
+        insert_refresh(&tx, &owner, &replacement, &family, now).map_err(internal)?;
+        tx.execute(
+            "INSERT INTO refresh_grace(hash,new_token,expires) VALUES(?1,?2,?3)
+             ON CONFLICT(hash) DO UPDATE SET new_token=excluded.new_token, expires=excluded.expires",
+            params![hash(token), replacement, now + 60],
+        )
+        .map_err(internal)?;
+        let access = issue_access(&tx, &owner, now).map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        Ok(Refreshed {
+            token: access,
+            refresh_token: replacement,
+            expires_in: 43200,
+        })
+    }
 }
 
 async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>) -> Api<Login> {
@@ -322,37 +436,68 @@ async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>)
             return Err(Failure(StatusCode::UNAUTHORIZED));
         };
         let token = random_token();
-        let db = center.db.lock().unwrap();
-        db.execute("DELETE FROM logins WHERE expires<=?1", [unix_time()])
+        let refresh_token = random_token();
+        let now = unix_time();
+        let mut db = center.db.lock().unwrap();
+        let tx = db.transaction().map_err(internal)?;
+        tx.execute("DELETE FROM logins WHERE expires<=?1", [now])
+            .map_err(internal)?;
+        tx.execute("DELETE FROM refresh WHERE expires<=?1", [now])
             .map_err(internal)?;
         // Password verification runs without the DB lock; reject a reset or deletion during it.
-        let inserted = db
+        let inserted = tx
             .execute(
                 "INSERT INTO logins SELECT ?1,id,?3 FROM users WHERE id=?2 AND hash=?4",
-                params![hash(&token), owner, unix_time() + 43200, encoded],
+                params![hash(&token), &owner, now + 43200, encoded],
             )
             .map_err(internal)?;
         if inserted != 1 {
             return Err(Failure(StatusCode::UNAUTHORIZED));
         }
-        Ok(Json(Login { token }))
+        let family = random_token();
+        insert_refresh(&tx, &owner, &refresh_token, &family, now).map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        Ok(Json(Login {
+            token,
+            refresh_token,
+            expires_in: 43200,
+        }))
     })
     .await
     .map_err(internal)?
 }
 
-async fn logout(State(center): State<Arc<Center>>, headers: HeaderMap) -> Api<bool> {
+async fn logout(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    body: Option<Json<LogoutRequest>>,
+) -> Api<bool> {
     center.owner(&headers)?;
-    center
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "DELETE FROM logins WHERE hash=?1",
-            [hash(bearer(&headers).unwrap())],
+    let access = hash(bearer(&headers).unwrap());
+    let mut db = center.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    if let Some(refresh) = body.as_ref().and_then(|body| body.refresh_token.as_deref()) {
+        tx.execute(
+            "DELETE FROM refresh WHERE family=(SELECT family FROM refresh WHERE hash=?1)",
+            [hash(refresh)],
         )
         .map_err(internal)?;
+    }
+    tx.execute("DELETE FROM logins WHERE hash=?1", [&access])
+        .map_err(internal)?;
+    tx.commit().map_err(internal)?;
     Ok(Json(true))
+}
+
+async fn refresh(
+    State(center): State<Arc<Center>>,
+    Json(body): Json<RefreshRequest>,
+) -> Api<Refreshed> {
+    let owner = center.refresh_owner(&body.refresh_token)?;
+    if let Some(owner) = owner {
+        center.limit(format!("refresh:{owner}"), 10)?;
+    }
+    Ok(Json(center.refresh_at(&body.refresh_token, unix_time())?))
 }
 
 async fn register(
@@ -474,7 +619,30 @@ async fn register(
     }))
 }
 
-fn fresh_code(tx: &rusqlite::Transaction) -> std::result::Result<String, Failure> {
+fn insert_refresh(
+    tx: &Connection,
+    owner: &str,
+    token: &str,
+    family: &str,
+    now: u64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO refresh(hash,owner,family,expires) VALUES(?1,?2,?3,?4)",
+        params![hash(token), owner, family, now + 2_592_000],
+    )?;
+    Ok(())
+}
+
+fn issue_access(tx: &Connection, owner: &str, now: u64) -> rusqlite::Result<String> {
+    let token = random_token();
+    tx.execute(
+        "INSERT INTO logins(hash,owner,expires) VALUES(?1,?2,?3)",
+        params![hash(&token), owner, now + 43200],
+    )?;
+    Ok(token)
+}
+
+fn fresh_code(tx: &Connection) -> std::result::Result<String, Failure> {
     (0..16)
         .find_map(|_| {
             let code = random_code();
@@ -842,5 +1010,170 @@ mod tests {
             .unwrap();
         assert_eq!(grant.host_id, "legacy-host");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use std::sync::Arc;
+
+    use axum::http::HeaderMap;
+
+    use super::*;
+
+    struct Fixture {
+        center: Arc<Center>,
+        dir: std::path::PathBuf,
+        owner: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "strokespan-refresh-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let key = Authority::generate_pkcs8().unwrap();
+            let center = Center::open(&dir.join("center.sqlite"), &key).unwrap();
+            center.add_user("operator01", "original-password").unwrap();
+            let owner = center
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT id FROM users", [], |row| row.get(0))
+                .unwrap();
+            Self { center, dir, owner }
+        }
+
+        fn issue(&self, now: u64) -> String {
+            let token = random_token();
+            let family = random_token();
+            insert_refresh(
+                &self.center.db.lock().unwrap(),
+                &self.owner,
+                &token,
+                &family,
+                now,
+            )
+            .unwrap();
+            token
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn refresh_rotates_and_extends() {
+        let fixture = Fixture::new();
+        let now = 1_000_000;
+        let token = fixture.issue(now);
+        let first = fixture.center.refresh_at(&token, now).unwrap();
+        assert_ne!(first.refresh_token, token);
+        let expires: i64 = fixture
+            .center
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT expires FROM refresh WHERE hash=?1",
+                [hash(&first.refresh_token)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(expires, (now + 2_592_000) as i64);
+        let replaced: Option<String> = fixture
+            .center
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT replaced_by FROM refresh WHERE hash=?1",
+                [hash(&token)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(replaced, Some(hash(&first.refresh_token)));
+    }
+
+    #[test]
+    fn grace_returns_the_same_replacement() {
+        let fixture = Fixture::new();
+        let now = 1_000_000;
+        let token = fixture.issue(now);
+        let first = fixture.center.refresh_at(&token, now).unwrap();
+        let again = fixture.center.refresh_at(&token, now + 30).unwrap();
+        assert_eq!(first.refresh_token, again.refresh_token);
+        assert_ne!(first.token, again.token);
+    }
+
+    #[test]
+    fn reuse_after_grace_revokes_the_family() {
+        let fixture = Fixture::new();
+        let now = 1_000_000;
+        let token = fixture.issue(now);
+        let first = fixture.center.refresh_at(&token, now).unwrap();
+        assert!(fixture.center.refresh_at(&token, now + 61).is_err());
+        assert!(
+            fixture
+                .center
+                .refresh_at(&first.refresh_token, now + 61)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn expired_refresh_is_rejected() {
+        let fixture = Fixture::new();
+        let now = 1_000_000;
+        let token = fixture.issue(now);
+        assert!(fixture.center.refresh_at(&token, now + 2_592_001).is_err());
+    }
+
+    #[test]
+    fn rotation_issues_a_working_access_token() {
+        let fixture = Fixture::new();
+        let now = unix_time();
+        let token = fixture.issue(now);
+        let refreshed = fixture.center.refresh_at(&token, now).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Authorization",
+            format!("Bearer {}", refreshed.token).parse().unwrap(),
+        );
+        assert_eq!(fixture.center.owner(&headers).unwrap(), fixture.owner);
+    }
+
+    #[test]
+    fn password_change_revokes_refresh() {
+        let fixture = Fixture::new();
+        let now = 1_000_000;
+        let token = fixture.issue(now);
+        fixture
+            .center
+            .set_password("operator01", "replacement-password")
+            .unwrap();
+        assert!(fixture.center.refresh_at(&token, now).is_err());
+    }
+
+    #[test]
+    fn account_deletion_removes_refresh() {
+        let fixture = Fixture::new();
+        let now = 1_000_000;
+        let token = fixture.issue(now);
+        fixture.center.remove_user("operator01").unwrap();
+        let count: i64 = fixture
+            .center
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM refresh", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(fixture.center.refresh_at(&token, now).is_err());
     }
 }

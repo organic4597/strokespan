@@ -1223,3 +1223,105 @@ async fn revoked_host_cannot_grant_or_heartbeat() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn login_issues_refresh_that_rotates_and_survives_retry() {
+    let fixture = AdminFixture::new();
+    let (status, login) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"original-password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(login["expires_in"], 43200);
+    let refresh = login["refresh_token"].as_str().unwrap();
+
+    let (status, rotated) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        json!({"refresh_token": refresh}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(rotated["refresh_token"], refresh);
+    assert_ne!(rotated["token"], login["token"]);
+
+    let (status, retried) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        json!({"refresh_token": refresh}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retried["refresh_token"], rotated["refresh_token"]);
+}
+
+#[tokio::test]
+async fn logout_revokes_the_refresh_family() {
+    let fixture = AdminFixture::new();
+    let (_, login) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"original-password"}),
+    )
+    .await;
+    let access = login["token"].as_str().unwrap();
+    let (_, rotated) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        json!({"refresh_token": login["refresh_token"]}),
+    )
+    .await;
+    let refresh = rotated["refresh_token"].as_str().unwrap();
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/logout",
+        Some(access),
+        json!({"refresh_token": refresh}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        json!({"refresh_token": refresh}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn logout_without_body_still_works() {
+    let fixture = AdminFixture::new();
+    let (_, login) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"original-password"}),
+    )
+    .await;
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/logout",
+        Some(login["token"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
