@@ -75,6 +75,7 @@ struct SessionConfig {
     write_timeout: Duration,
     backend: Arc<dyn SessionBackend>,
     authorization: Arc<std::sync::RwLock<Option<DirectVerifier>>>,
+    connected: Arc<watch::Sender<bool>>,
 }
 
 /// TLS material for the session listener, derived from the stored host identity.
@@ -97,6 +98,7 @@ pub struct BoundSessionServer {
     server: axum_server::Server<SocketAddr, RustlsAcceptor<NoDelayAcceptor>>,
     router: Router,
     authorization: Arc<std::sync::RwLock<Option<DirectVerifier>>>,
+    connected: watch::Receiver<bool>,
 }
 
 impl BoundSessionServer {
@@ -130,6 +132,7 @@ impl BoundSessionServer {
         let address = listener.local_addr()?;
         let token = Uuid::new_v4().simple().to_string();
         let authorization = Arc::new(std::sync::RwLock::new(None));
+        let (connected_tx, connected_rx) = watch::channel(false);
         let config = SessionConfig {
             token: Arc::from(token.as_str()),
             slot: Arc::new(Semaphore::new(1)),
@@ -139,6 +142,7 @@ impl BoundSessionServer {
             write_timeout: options.write_timeout,
             backend,
             authorization: Arc::clone(&authorization),
+            connected: Arc::new(connected_tx),
         };
         let router = Router::new()
             .route(SESSION_PATH, get(upgrade))
@@ -158,6 +162,7 @@ impl BoundSessionServer {
             server,
             router,
             authorization,
+            connected: connected_rx,
         })
     }
 
@@ -190,6 +195,10 @@ impl BoundSessionServer {
 
     pub fn handle(&self) -> Handle<SocketAddr> {
         self.handle.clone()
+    }
+
+    pub fn connected_rx(&self) -> watch::Receiver<bool> {
+        self.connected.clone()
     }
 
     pub fn use_center(&mut self, verifier: DirectVerifier) {
@@ -339,12 +348,21 @@ async fn upgrade(
         })
 }
 
+struct ConnectionGuard(Arc<watch::Sender<bool>>);
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(false);
+    }
+}
+
 async fn stream_until(
     socket: WebSocket,
     config: SessionConfig,
     _permit: OwnedSemaphorePermit,
     deadline: Option<u64>,
 ) {
+    let _ = config.connected.send(true);
+    let _connected_guard = ConnectionGuard(Arc::clone(&config.connected));
     let (frame_tx, mut frames) = watch::channel(None);
     let (input, input_rx) = mpsc::channel(64);
     let display = config.display;

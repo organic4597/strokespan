@@ -55,10 +55,10 @@ struct Options {
     usb_device: Option<String>,
 }
 
-struct DesktopBackend {
-    max_edge: u16,
-    quality: u8,
-    layered: bool,
+pub(crate) struct DesktopBackend {
+    pub(crate) max_edge: u16,
+    pub(crate) quality: u8,
+    pub(crate) layered: bool,
 }
 
 impl SessionBackend for DesktopBackend {

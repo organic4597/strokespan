@@ -1,9 +1,22 @@
+#[cfg(windows)]
+mod gui;
 #[cfg(any(windows, target_os = "macos"))]
 mod host;
 #[cfg(any(windows, target_os = "macos"))]
 mod usb_host;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    if std::env::args_os().len() == 1 {
+        return gui::run();
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(host::run())
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     host::run().await

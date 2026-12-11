@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub struct Request<'a> {
@@ -12,11 +13,191 @@ pub struct Request<'a> {
 }
 
 /// A center that predates persistent identity returns no `host_token`.
+#[derive(Debug, Clone)]
 pub struct Outcome {
     pub host_id: String,
     pub public_key: String,
     pub code: String,
     pub host_token: Option<String>,
+    pub approved: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CenterDevice {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub last_seen: u64,
+    #[serde(default)]
+    pub legacy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApprovalCode {
+    pub approved: bool,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub expires_in: u64,
+}
+
+/// Short-lived in-memory login session used during initial GUI setup so the user
+/// can inspect existing devices and explicitly choose whether to adopt one or
+/// register a new PC. The password is never retained.
+#[derive(Debug, Clone)]
+pub struct AccountSession {
+    pub origin: String,
+    pub access_token: String,
+    pub devices: Vec<CenterDevice>,
+}
+
+pub async fn login_and_list_devices(
+    client: &reqwest::Client,
+    origin: &str,
+    email: &str,
+    password: &str,
+) -> Result<AccountSession> {
+    let response = client
+        .post(format!("{origin}/v1/auth/login"))
+        .json(&json!({"email": email, "password": password}))
+        .send()
+        .await
+        .context("reach the login center")?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        bail!("account or password rejected by the login center");
+    }
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        bail!("too many login attempts; please wait a moment and try again");
+    }
+    if !response.status().is_success() {
+        bail!("login failed ({})", response.status());
+    }
+    let login: Value = response.json().await?;
+    let access_token = login["token"]
+        .as_str()
+        .context("center omitted login token")?
+        .to_string();
+
+    let devices_resp = client
+        .get(format!("{origin}/v1/devices"))
+        .bearer_auth(&access_token)
+        .send()
+        .await
+        .context("fetch existing devices from the login center")?;
+    if !devices_resp.status().is_success() {
+        let status = devices_resp.status();
+        let _ = logout(client, origin, &access_token).await;
+        bail!("failed to list existing devices ({status})");
+    }
+    let devices: Vec<CenterDevice> = devices_resp.json().await.unwrap_or_default();
+    Ok(AccountSession {
+        origin: origin.to_string(),
+        access_token,
+        devices,
+    })
+}
+
+pub async fn logout(client: &reqwest::Client, origin: &str, access_token: &str) {
+    let _ = client
+        .post(format!("{origin}/v1/auth/logout"))
+        .bearer_auth(access_token)
+        .send()
+        .await;
+}
+
+pub async fn register_with_token(
+    client: &reqwest::Client,
+    origin: &str,
+    access_token: &str,
+    name: &str,
+    endpoint: &str,
+    fingerprint: &str,
+    existing_host: Option<&str>,
+) -> Result<Outcome> {
+    let mut body = json!({
+        "name": name,
+        "endpoint": endpoint,
+        "fingerprint": fingerprint,
+        "endpoints": [endpoint],
+    });
+    if let Some(host_id) = existing_host {
+        body["host_id"] = json!(host_id);
+    }
+    let mut response = client
+        .post(format!("{origin}/v1/devices"))
+        .bearer_auth(access_token)
+        .json(&body)
+        .send()
+        .await
+        .context("reach the login center for device registration")?;
+    if response.status() == StatusCode::NOT_FOUND && existing_host.is_some() {
+        body.as_object_mut().unwrap().remove("host_id");
+        response = client
+            .post(format!("{origin}/v1/devices"))
+            .bearer_auth(access_token)
+            .json(&body)
+            .send()
+            .await
+            .context("reach the login center for device registration")?;
+    }
+    if response.status() == StatusCode::FORBIDDEN {
+        bail!("selected device belongs to another account");
+    }
+    if !response.status().is_success() {
+        bail!(
+            "the login center rejected device registration ({})",
+            response.status()
+        );
+    }
+    let registered: Value = response.json().await?;
+    Ok(Outcome {
+        host_id: registered["host_id"]
+            .as_str()
+            .context("center omitted host id")?
+            .to_string(),
+        public_key: registered["public_key"]
+            .as_str()
+            .context("center omitted public key")?
+            .to_string(),
+        code: registered["code"].as_str().unwrap_or_default().to_string(),
+        host_token: registered["host_token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(str::to_string),
+        approved: registered["approved"].as_bool(),
+    })
+}
+
+pub async fn request_approval(
+    client: &reqwest::Client,
+    origin: &str,
+    host_id: &str,
+    host_token: &str,
+) -> Result<ApprovalCode> {
+    let response = client
+        .post(format!("{origin}/v1/devices/{host_id}/approval"))
+        .bearer_auth(host_token)
+        .send()
+        .await
+        .context("reach the login center for approval code")?;
+    if response.status() == StatusCode::UNAUTHORIZED || response.status() == StatusCode::FORBIDDEN {
+        bail!("host authorization rejected while renewing approval code");
+    }
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        bail!("approval code refresh rate limited; wait a minute and try again");
+    }
+    if !response.status().is_success() {
+        bail!(
+            "the login center rejected approval code refresh ({})",
+            response.status()
+        );
+    }
+    response
+        .json::<ApprovalCode>()
+        .await
+        .context("decode approval response")
 }
 
 /// Signs in once and registers this PC. `existing_host` is only set for an
@@ -95,6 +276,7 @@ pub async fn register(
             .as_str()
             .filter(|token| !token.is_empty())
             .map(str::to_string),
+        approved: registered["approved"].as_bool(),
     })
 }
 
