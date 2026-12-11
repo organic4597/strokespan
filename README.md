@@ -10,7 +10,7 @@
 [![Release](https://img.shields.io/github/v/release/organic4597/strokespan?include_prereleases&label=latest)](https://github.com/organic4597/strokespan/releases)
 [![Download Center](https://img.shields.io/badge/Download_Center-strokespan.pyochang.online-2563eb)](https://strokespan.pyochang.online/)
 
-[**다운로드 센터**](https://strokespan.pyochang.online/) · [**GitHub Releases**](https://github.com/organic4597/strokespan/releases) · [**GitHub Wiki**](https://github.com/organic4597/strokespan/wiki) · [**개발 로드맵**](docs/ROADMAP.md) · [**상세 설계·계획**](docs/superpowers/plans/2026-12-12-post-beta-roadmap-and-plan.md)
+[**다운로드 센터**](https://strokespan.pyochang.online/) · [**GitHub Releases**](https://github.com/organic4597/strokespan/releases) · [**위키 가이드**](docs/wiki/Home.md) · [**개발 로드맵**](docs/ROADMAP.md) · [**상세 설계·계획**](docs/superpowers/plans/2026-12-12-post-beta-roadmap-and-plan.md)
 
 </div>
 
