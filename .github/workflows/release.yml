@@ -53,7 +53,7 @@ jobs:
           path: ${{ matrix.archive }}
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-beta.')
     needs: build
     runs-on: ubuntu-latest
     permissions:
