@@ -17,6 +17,7 @@ pub struct Identity {
     pub origin: String,
     pub center_key: String,
     pub fingerprint: String,
+    pub cert_ip: String,
     #[serde(with = "b64_bytes")]
     pub cert_der: Vec<u8>,
     #[serde(with = "b64_bytes")]
@@ -224,6 +225,7 @@ mod tests {
             origin: "https://center.example".into(),
             center_key: "key".into(),
             fingerprint: "ab".repeat(32),
+            cert_ip: "127.0.0.1".into(),
             cert_der: vec![1, 2, 3],
             key_der: vec![4, 5, 6],
         }

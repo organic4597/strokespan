@@ -559,3 +559,33 @@ fn rejects_public_listen_address() {
     );
     assert!(BoundSessionServer::bind(options, backend).is_err());
 }
+
+#[test]
+fn identity_certificate_is_stable_for_same_ip() {
+    use pencil_display::identity::Identity;
+    let first = pencil_display::session::create_identity_tls("127.0.0.1").unwrap();
+    let identity = Identity {
+        key_der: first.key_der.clone(),
+        cert_der: first.cert_der.clone(),
+        cert_ip: first.cert_ip.clone(),
+        ..Default::default()
+    };
+    let second = pencil_display::session::resume_identity_tls(&identity, "127.0.0.1").unwrap();
+    assert_eq!(first.fingerprint, second.fingerprint);
+    assert_eq!(first.cert_der, second.cert_der);
+}
+
+#[test]
+fn address_change_reissues_with_same_key() {
+    use pencil_display::identity::Identity;
+    let first = pencil_display::session::create_identity_tls("127.0.0.1").unwrap();
+    let identity = Identity {
+        key_der: first.key_der.clone(),
+        cert_der: first.cert_der.clone(),
+        cert_ip: first.cert_ip.clone(),
+        ..Default::default()
+    };
+    let second = pencil_display::session::resume_identity_tls(&identity, "127.0.0.2").unwrap();
+    assert_ne!(first.fingerprint, second.fingerprint);
+    assert_eq!(first.key_der, second.key_der);
+}

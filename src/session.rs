@@ -16,7 +16,6 @@ use axum_server::Handle;
 use axum_server::accept::NoDelayAcceptor;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use futures_util::{SinkExt, StreamExt};
-use rcgen::CertifiedKey;
 use subtle::ConstantTimeEq;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::timeout;
@@ -78,9 +77,21 @@ struct SessionConfig {
     authorization: Arc<std::sync::RwLock<Option<DirectVerifier>>>,
 }
 
+/// TLS material for the session listener, derived from the stored host identity.
+pub struct SessionTls {
+    pub config: RustlsConfig,
+    pub fingerprint: String,
+    pub cert_der: Vec<u8>,
+    pub key_der: Vec<u8>,
+    /// Address the certificate's SAN was issued for.
+    pub cert_ip: String,
+}
+
 pub struct BoundSessionServer {
     address: SocketAddr,
     fingerprint: String,
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
     token: String,
     handle: Handle<SocketAddr>,
     server: axum_server::Server<SocketAddr, RustlsAcceptor<NoDelayAcceptor>>,
@@ -90,6 +101,15 @@ pub struct BoundSessionServer {
 
 impl BoundSessionServer {
     pub fn bind(options: SessionServerOptions, backend: Arc<dyn SessionBackend>) -> Result<Self> {
+        let tls = create_identity_tls(&options.listen.ip().to_string())?;
+        Self::bind_with_tls(options, backend, tls)
+    }
+
+    pub fn bind_with_tls(
+        options: SessionServerOptions,
+        backend: Arc<dyn SessionBackend>,
+        tls: SessionTls,
+    ) -> Result<Self> {
         let ip = options.listen.ip();
         ensure!(
             ip.is_private() || ip.is_link_local() || ip.is_loopback(),
@@ -100,7 +120,13 @@ impl BoundSessionServer {
         listener
             .set_nonblocking(true)
             .context("configure non-blocking listener")?;
-        let (tls, fingerprint) = session_certificate(&ip.to_string())?;
+        let SessionTls {
+            config: tls,
+            fingerprint,
+            cert_der,
+            key_der,
+            ..
+        } = tls;
         let address = listener.local_addr()?;
         let token = Uuid::new_v4().simple().to_string();
         let authorization = Arc::new(std::sync::RwLock::new(None));
@@ -125,6 +151,8 @@ impl BoundSessionServer {
         Ok(Self {
             address,
             fingerprint,
+            cert_der,
+            key_der,
             token,
             handle,
             server,
@@ -139,6 +167,14 @@ impl BoundSessionServer {
 
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    pub fn cert_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    pub fn key_der(&self) -> &[u8] {
+        &self.key_der
     }
 
     pub fn token(&self) -> &str {
@@ -166,9 +202,38 @@ impl BoundSessionServer {
     }
 }
 
-fn session_certificate(ip: &str) -> Result<(RustlsConfig, String)> {
-    let CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![ip.into()])?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, cert.der());
+/// Creates the first identity for `ip`. A later restart must reuse the key.
+pub fn create_identity_tls(ip: &str) -> Result<SessionTls> {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let key_der = key.serialize_der();
+    let cert_der = certificate_for(ip, &key)?;
+    tls_from_parts(cert_der, key_der, ip)
+}
+
+/// Reuses the stored key. Reissues the certificate only when the address changed,
+/// so a same-address restart keeps the exact same fingerprint.
+pub fn resume_identity_tls(identity: &crate::identity::Identity, ip: &str) -> Result<SessionTls> {
+    let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+        &rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_der.clone()),
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+    )
+    .context("stored identity key is unusable")?;
+    let cert_der = if identity.cert_ip == ip && !identity.cert_der.is_empty() {
+        identity.cert_der.clone()
+    } else {
+        certificate_for(ip, &key)?
+    };
+    tls_from_parts(cert_der, identity.key_der.clone(), ip)
+}
+
+fn certificate_for(ip: &str, key: &rcgen::KeyPair) -> Result<Vec<u8>> {
+    let mut params = rcgen::CertificateParams::new(vec![ip.to_string()])?;
+    params.not_after = rcgen::date_time_ymd(2036, 12, 31);
+    Ok(params.self_signed(key)?.der().to_vec())
+}
+
+fn tls_from_parts(cert_der: Vec<u8>, key_der: Vec<u8>, ip: &str) -> Result<SessionTls> {
+    let digest = ring::digest::digest(&ring::digest::SHA256, &cert_der);
     let fingerprint = digest
         .as_ref()
         .iter()
@@ -177,11 +242,17 @@ fn session_certificate(ip: &str) -> Result<(RustlsConfig, String)> {
     let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            vec![cert_der.clone().into()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_der.clone()).into(),
         )?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok((RustlsConfig::from_config(Arc::new(config)), fingerprint))
+    Ok(SessionTls {
+        config: RustlsConfig::from_config(Arc::new(config)),
+        fingerprint,
+        cert_der,
+        key_der,
+        cert_ip: ip.to_string(),
+    })
 }
 
 async fn upgrade(
