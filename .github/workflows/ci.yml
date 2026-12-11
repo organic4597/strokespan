@@ -29,3 +29,54 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace -- --test-threads=1
+
+  ipad:
+    name: iPad IPA (manual test build)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build iPad app
+        run: |
+          set -euo pipefail
+          xcodebuild -project ipad/PencilDisplay.xcodeproj \
+            -scheme PencilDisplay -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ipad-derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            PRODUCT_BUNDLE_IDENTIFIER=dev.pencildisplay.ios \
+            build
+      - name: Package TrollStore test IPA
+        run: |
+          set -euo pipefail
+          mkdir -p ipa-dist/Payload
+          ditto "$RUNNER_TEMP/ipad-derived/Build/Products/Release-iphoneos/PencilDisplay.app" \
+            ipa-dist/Payload/PencilDisplay.app
+          codesign --force --sign - --timestamp=none ipa-dist/Payload/PencilDisplay.app
+          codesign --verify --strict --verbose=2 ipa-dist/Payload/PencilDisplay.app
+          python3 - <<'PY'
+          import pathlib, plistlib
+          app = pathlib.Path("ipa-dist/Payload/PencilDisplay.app")
+          info = plistlib.loads((app / "Info.plist").read_bytes())
+          assert info["CFBundleIdentifier"] == "dev.pencildisplay.ios"
+          assert info["CFBundleShortVersionString"] == "0.2.0"
+          assert info["CFBundleVersion"] == "3"
+          assert (app / info["CFBundleExecutable"]).stat().st_size > 0
+          PY
+          ditto -c -k --keepParent ipa-dist/Payload ipa-dist/StrokeSpan-iPad.ipa
+          unzip -t ipa-dist/StrokeSpan-iPad.ipa
+          printf 'Source commit: %s\nRunner: %s\nSigning: ad-hoc, for TrollStore device testing\nDevice installation: not yet verified\n' \
+            "$GITHUB_SHA" "$RUNNER_OS" > ipa-dist/BUILD-PROVENANCE.txt
+          xcodebuild -version >> ipa-dist/BUILD-PROVENANCE.txt
+          (cd ipa-dist && shasum -a 256 StrokeSpan-iPad.ipa > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipad-test-ipa
+          path: |
+            ipa-dist/StrokeSpan-iPad.ipa
+            ipa-dist/SHA256SUMS.txt
+            ipa-dist/BUILD-PROVENANCE.txt
+          if-no-files-found: error
