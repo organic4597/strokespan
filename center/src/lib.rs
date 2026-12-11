@@ -117,6 +117,8 @@ pub struct Heartbeat {
     pub endpoints: Option<Vec<String>>,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 #[derive(Serialize)]
 pub struct Seen {
@@ -844,6 +846,13 @@ async fn heartbeat(
             params![id, fingerprint],
         )
         .map_err(internal)?;
+    }
+    if let Some(raw_name) = &body.name {
+        let trimmed = raw_name.trim();
+        if !trimmed.is_empty() && trimmed.chars().count() <= 80 {
+            tx.execute("UPDATE hosts SET name=?2 WHERE id=?1", params![id, trimmed])
+                .map_err(internal)?;
+        }
     }
     tx.execute(
         "UPDATE host_state SET last_seen=?2 WHERE host_id=?1",

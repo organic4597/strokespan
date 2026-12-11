@@ -163,12 +163,14 @@ impl RunningHost {
 
         let client = build_http_client()?;
         let endpoint = format!("wss://{}/session", server.address());
+        let host_name = Some(profile.device_name.trim().to_string()).filter(|s| !s.is_empty());
         let reporter = Reporter {
             origin: origin.clone(),
             host_id: identity.host_id.clone(),
             token: identity.host_token.clone(),
             endpoints: vec![endpoint],
             fingerprint: Some(server.fingerprint().to_string()),
+            name: host_name,
         };
 
         let initial_beat = heartbeat::beat(&client, &reporter).await;
@@ -307,12 +309,14 @@ impl RunningHost {
         .with_store(tickets);
         server.use_center(verifier);
 
+        let host_name = Some(profile.device_name.trim().to_string()).filter(|s| !s.is_empty());
         let reporter = Reporter {
             origin: origin.clone(),
             host_id: identity.host_id.clone(),
             token: identity.host_token.clone(),
             endpoints: vec![endpoint],
             fingerprint: Some(server.fingerprint().to_string()),
+            name: host_name,
         };
 
         let (initial_phase, initial_approved) =

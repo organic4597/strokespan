@@ -805,16 +805,54 @@ impl eframe::App for StrokeSpanApp {
                     self.cancel_device_selection(session);
                 }
 
-                // Controls & Display Settings
+                // Connected Account Banner (shown when already linked to an account)
+                if matches!(self.setup, SetupView::None) {
+                    egui::Frame::group(ui.style())
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    let acct = if self.profile.account.trim().is_empty() {
+                                        "저장된 기기 신원으로 연결됨"
+                                    } else {
+                                        self.profile.account.trim()
+                                    };
+                                    ui.label(egui::RichText::new(format!("연결된 계정: {acct}")).strong());
+                                    ui.label(
+                                        egui::RichText::new(format!("센터: {}", self.profile.center_origin))
+                                            .small()
+                                            .weak(),
+                                    );
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .add_enabled(!self.busy, egui::Button::new("계정 변경 / 다시 로그인"))
+                                        .clicked()
+                                    {
+                                        self.setup = SetupView::Credentials;
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                // Controls & Display Settings (hidden on initial clean login screen until connected)
+                let show_controls = matches!(self.setup, SetupView::None) || self.running.is_some();
+                if show_controls {
                 egui::Frame::group(ui.style())
                     .inner_margin(12.0)
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("화면 및 연결 설정").strong());
+                        ui.label(egui::RichText::new("PC 및 화면 설정").strong());
                         ui.add_space(4.0);
                         egui::Grid::new("settings_grid")
                             .num_columns(2)
                             .spacing([10.0, 6.0])
                             .show(ui, |ui| {
+                                ui.label("PC 이름");
+                                ui.text_edit_singleline(&mut self.profile.device_name);
+                                ui.end_row();
+
                                 ui.label("모니터");
                                 let current_label = self
                                     .monitors
@@ -927,6 +965,7 @@ impl eframe::App for StrokeSpanApp {
                         self.shutdown_and_quit(&ctx);
                     }
                 });
+                } // end if show_controls
             });
         });
     }

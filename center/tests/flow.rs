@@ -10,6 +10,54 @@ use strokespan_center::Center;
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn heartbeat_updates_device_name() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    assert_eq!(
+        call(
+            &fixture.center,
+            "POST",
+            "/v1/pairing/redeem",
+            Some(&token),
+            json!({"code": host["code"]})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let path = format!(
+        "/v1/devices/{}/heartbeat",
+        host["host_id"].as_str().unwrap()
+    );
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        &path,
+        Some(host["host_token"].as_str().unwrap()),
+        json!({"name": "Studio Desktop"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, devices) = call(
+        &fixture.center,
+        "GET",
+        "/v1/devices",
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(devices[0]["name"], "Studio Desktop");
+}
+
+#[tokio::test]
 async fn pending_host_renews_approval_without_login_or_new_registration() {
     let fixture = AdminFixture::new();
     let token = login_token(&fixture.center, "operator01", "original-password").await;

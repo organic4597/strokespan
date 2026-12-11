@@ -10,6 +10,7 @@ pub struct Reporter {
     pub token: String,
     pub endpoints: Vec<String>,
     pub fingerprint: Option<String>,
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,7 @@ pub async fn beat(client: &reqwest::Client, reporter: &Reporter) -> Beat {
     let body = json!({
         "endpoints": reporter.endpoints,
         "fingerprint": reporter.fingerprint,
+        "name": reporter.name,
     });
     match client
         .post(format!(
@@ -154,6 +156,7 @@ mod tests {
             token: "token-1".into(),
             endpoints: vec!["wss://192.168.1.5:45902/session".into()],
             fingerprint: Some("a".repeat(64)),
+            name: None,
         }
     }
 

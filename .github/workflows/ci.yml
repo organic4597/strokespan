@@ -68,7 +68,7 @@ jobs:
           info = plistlib.loads((app / "Info.plist").read_bytes())
           assert info["CFBundleIdentifier"] == "dev.pencildisplay.ios"
           assert info["CFBundleShortVersionString"] == "0.2.0"
-          assert info["CFBundleVersion"] == "4"
+          assert info["CFBundleVersion"] == "5"
           assert (app / info["CFBundleExecutable"]).stat().st_size > 0
           PY
           ditto -c -k --keepParent ipa-dist/Payload ipa-dist/StrokeSpan-iPad.ipa

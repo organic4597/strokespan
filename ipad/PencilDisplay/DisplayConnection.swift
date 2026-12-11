@@ -133,10 +133,15 @@ final class DisplayConnection: ObservableObject {
 
     func send(_ sample: PenSample) {
         guard status == .streaming, let socket else { return }
-        if sample.click == nil, sample.phase == .move, pending.last?.phase == .move {
-            pending[pending.count - 1] = sample
+        if sample.click == nil, sample.phase == .move {
+            if pending.last?.phase == .move {
+                pending[pending.count - 1] = sample
+            } else if pending.count < 128 {
+                pending.append(sample)
+            }
+            // Drop excess intermediate move samples rather than tearing down the session.
         } else {
-            guard pending.count < 64 else {
+            guard pending.count < 256 else {
                 fail("The connection is too slow for pen input.")
                 return
             }
@@ -215,19 +220,28 @@ final class DisplayConnection: ObservableObject {
             }
         }
         heartbeatTask = Task { [weak self] in
+            var missedPings = 0
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    try await Task.sleep(nanoseconds: 8_000_000_000)
                 } catch {
                     return
                 }
                 guard self?.socket === socket else { return }
-                socket.sendPing { [weak self] error in
-                    guard error != nil, let self else { return }
-                    Task { @MainActor in
-                        guard self.socket === socket else { return }
-                        self.fail("The PC stopped responding.")
+                let failed: Bool = await withCheckedContinuation { continuation in
+                    socket.sendPing { error in
+                        continuation.resume(returning: error != nil)
                     }
+                }
+                guard !Task.isCancelled, let self, self.socket === socket else { return }
+                if failed {
+                    missedPings += 1
+                    if missedPings >= 2 {
+                        self.fail("The PC stopped responding.")
+                        return
+                    }
+                } else {
+                    missedPings = 0
                 }
             }
         }

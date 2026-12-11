@@ -26,8 +26,8 @@ use crate::protocol::{DisplayRect, PenSample, PixelPen, Stroke};
 
 pub const SESSION_PATH: &str = "/session";
 const INPUT_LIMIT: usize = 512;
-pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
-pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(25);
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const SLEEP_SLICE: Duration = Duration::from_millis(50);
 
 pub trait FrameSource {
@@ -364,7 +364,7 @@ async fn stream_until(
     let _ = config.connected.send(true);
     let _connected_guard = ConnectionGuard(Arc::clone(&config.connected));
     let (frame_tx, mut frames) = watch::channel(None);
-    let (input, input_rx) = mpsc::channel(64);
+    let (input, input_rx) = mpsc::channel(256);
     let display = config.display;
     let client_timeout = config.client_timeout;
     let write_timeout = config.write_timeout;
@@ -404,12 +404,18 @@ async fn stream_until(
                         let Ok(sample) = serde_json::from_str::<PenSample>(text.as_str()) else {
                             break;
                         };
-                        if sample.to_pixels(display).is_none()
-                            || !matches!(
-                                timeout(Duration::from_millis(100), input.send(sample)).await,
-                                Ok(Ok(()))
-                            )
-                        {
+                        if sample.to_pixels(display).is_none() {
+                            break;
+                        }
+                        if sample.click.is_none() && sample.phase == crate::protocol::PenPhase::Move {
+                            match input.try_send(sample) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        } else if !matches!(
+                            timeout(Duration::from_secs(2), input.send(sample)).await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -463,12 +469,22 @@ pub fn inject_samples(
     let mut device = backend.open_pen()?;
     let mut stroke = Stroke::default();
     let mut result = Ok(());
+    let mut consecutive_errors: u32 = 0;
     while let Some(sample) = events.blocking_recv() {
-        if let Some(pen) = stroke.accept(sample, display)
-            && let Err(error) = device.inject(pen)
-        {
-            result = Err(error);
-            break;
+        if let Some(pen) = stroke.accept(sample, display) {
+            match device.inject(pen) {
+                Ok(()) => {
+                    consecutive_errors = 0;
+                }
+                Err(error) => {
+                    consecutive_errors += 1;
+                    eprintln!("Pen inject transient error ({consecutive_errors}): {error:#}");
+                    if consecutive_errors >= 20 {
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
         }
     }
     if let Some(pen) = stroke.release() {

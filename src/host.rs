@@ -197,6 +197,7 @@ pub async fn run() -> Result<()> {
                         token: identity.host_token.clone(),
                         endpoints: vec![format!("wss://{}/session", server.address())],
                         fingerprint: Some(server.fingerprint().to_string()),
+                        name: None,
                     }
                 )
                 .await,
@@ -276,6 +277,7 @@ pub async fn run() -> Result<()> {
             token: identity.host_token,
             endpoints: vec![format!("wss://{}/session", server.address())],
             fingerprint: Some(server.fingerprint().to_string()),
+            name: None,
         };
         tokio::spawn(async move {
             if let Err(error) = pencil_display::heartbeat::run(&client, reporter).await {
