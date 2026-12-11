@@ -64,9 +64,9 @@ cargo run --locked -p strokespan-center -- serve 0.0.0.0:8080
 
 호스트가 출력한 6자리 코드를 iPad 앱의 **Account login** 항목에서 승인하면, iPad는 로그인 센터에서 받은 연결 티켓으로 데스크톱에 직접 접속합니다. 티켓은 단일 사용이며 연결 창은 약 90초, 세션은 1시간입니다.
 
-### 센터 계정 관리 CLI (개발 브랜치)
+### 센터 계정 관리 CLI (v0.1.2부터)
 
-아래 명령은 개발 브랜치에 추가됐으며 정식 v0.1.1 배포본에는 아직 포함되지 않았습니다. 관리자는 기존 DB·서명 키 경로를 지정합니다. 비밀번호는 명령 인자가 아니라 비표시 프롬프트로 입력하며, 자동 테스트에서는 `--password-stdin`을 사용할 수 있습니다.
+아래 명령은 v0.1.2에 추가됐습니다. 관리자는 기존 DB·서명 키 경로를 지정합니다. 비밀번호는 명령 인자가 아니라 비표시 프롬프트로 입력하며, 자동 테스트에서는 `--password-stdin`을 사용할 수 있습니다.
 
 ```sh
 strokespan-center --database /path/to/center.sqlite --key /path/to/center.key list-users
