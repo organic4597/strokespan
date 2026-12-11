@@ -1,192 +1,161 @@
+<div align="center">
+
+<img src="assets/github-banner.jpg" alt="StrokeSpan — Real-Time Tablet-to-Desktop Stroke Mirroring" width="100%">
+
 # StrokeSpan
 
-**iPad에서 데스크톱 화면을 보며 Apple Pencil로 그리세요.**
+**iPad와 데스크톱을 잇는 초저지연 스트로크 미러링 & AI 시대의 시각적 인터랙션 캔버스**
 
-<img src="assets/connection.svg" alt="데스크톱 모니터와 iPad를 한 획으로 이은 연결 개념도" width="900" height="300">
+[![CI](https://github.com/organic4597/strokespan/actions/workflows/ci.yml/badge.svg)](https://github.com/organic4597/strokespan/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/organic4597/strokespan?include_prereleases&label=latest)](https://github.com/organic4597/strokespan/releases)
+[![Download Center](https://img.shields.io/badge/Download_Center-strokespan.pyochang.online-2563eb)](https://strokespan.pyochang.online/)
 
-StrokeSpan은 같은 네트워크에서 데스크톱 화면을 iPad로 복제합니다. 그림은 데스크톱 앱에서 작업하고, Apple Pencil 입력은 iPad에서 보냅니다.
+[**다운로드 센터**](https://strokespan.pyochang.online/) · [**GitHub Releases**](https://github.com/organic4597/strokespan/releases) · [**GitHub Wiki**](https://github.com/organic4597/strokespan/wiki) · [**개발 로드맵**](docs/ROADMAP.md) · [**상세 설계·계획**](docs/superpowers/plans/2026-12-12-post-beta-roadmap-and-plan.md)
 
-**Windows + iPadOS 16.5에서 화면 표시와 펜 드래그를 확인했습니다.** v0.1.1 인계 기록에는 계정 로그인·PC 등록·코드 교환·LAN 직접 연결 확인이 포함됩니다. macOS 호스트는 CI를 통과했으며, Mac 화면·입력과 양 OS의 USB 직결은 실기기 검증을 남겨 두었습니다. 검증 범위와 다음 작업은 [구현·검증 계획](docs/superpowers/plans/2026-12-11-roadmap-execution.md)에서 구분합니다.
+</div>
 
-[릴리스 다운로드](https://github.com/organic4597/strokespan/releases) · [Windows에서 연결하기](#windows에서-연결하기) · [계정 로그인](#계정-로그인--로그인-센터) · [USB 유선 모드](#usb-유선-모드-실험적) · [iPad 앱 빌드·설치](#ipad-앱-빌드설치) · [개발 로드맵](#다음-작업) · [CI 실행 기록](https://github.com/organic4597/strokespan/actions/workflows/ci.yml)
+---
 
-## 지원 상태
+## 개요 (Overview)
 
-| 영역 | Windows | macOS |
-| --- | --- | --- |
-| 화면 캡처 | GDI `StretchBlt` + JPEG, 검증됨 | `CGDisplayCreateImage` + JPEG, 구현됨·**실기기 미검증** |
-| 펜 주입 | `InjectSyntheticPointerInput` (필압·기울기), 검증됨 | `CGEvent` (필압만, 기울기 없음), 구현됨·미검증 |
-| 좌/우 클릭 | `SendInput` 가상 데스크톱 절대 좌표, 검증됨 | `CGEvent` 버튼 이벤트, 구현됨·미검증 |
-| 다중 모니터 | 3대 캡처 검증됨 (음수 좌표 포함) | 열거·선택 구현, 미검증 |
-| 계정 로그인·기기 코드 | v0.1.1 인계상 실기기 확인 | 동일 코드 공유, 실기기 미검증 |
-| 유선 USB | Apple usbmuxd 터널 구현 (실험적) | usbmuxd 터널 구현, 미검증 |
-| 트레이 UI·QR 페어링 | 예정 | 예정 |
+**StrokeSpan**은 별도의 고가 액정 타블렛이나 유료 클라우드 중계 서비스 없이, **iPad + Apple Pencil**과 **Windows / macOS 컴퓨터**를 로컬 네트워크(Wi-Fi) 및 USB로 1:1 직접 연결하는 초저지연 드로잉·미러링 도구입니다.
 
-macOS는 화면 기록(Screen Recording)과 손쉬운 사용(Accessibility) 권한이 필요합니다. 첫 실행 시 시스템 설정에서 허용해야 하며, 허용 전에는 검은 화면 또는 입력 무시로 나타납니다.
+<table>
+  <tr>
+    <td align="center" width="140">
+      <img src="assets/desktop-icon.png" alt="StrokeSpan Desktop & Tray Icon" width="96" height="96"><br>
+      <sub><b>Desktop & Tray</b></sub>
+    </td>
+    <td>
+      <b>데스크톱 호스트 (<code>pencil-display</code> · Rust)</b><br>
+      명령어 없이 더블클릭으로 실행되는 Windows 네이티브 GUI 및 시스템 트레이 상주 앱입니다(macOS CLI 지원, 메뉴바 GUI 예정). DPAPI 보안 신원으로 최초 1회 승인 후 재부팅·IP 변경에도 코드 재입력 없이 연결됩니다.
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="140">
+      <img src="assets/ipad-icon.png" alt="StrokeSpan iPad Icon" width="96" height="96"><br>
+      <sub><b>iPadOS Client</b></sub>
+    </td>
+    <td>
+      <b>iPad 클라이언트 (<code>StrokeSpan</code> · SwiftUI)</b><br>
+      단일 원자적 Keychain 세션으로 30일간 로그인을 유지하며, 등록된 PC 카드를 한 번 탭해 즉시 연결합니다. Apple Pencil의 240Hz 위치·필압·기울기와 손가락 탭 클릭을 명확히 분리해 전달합니다.
+    </td>
+  </tr>
+</table>
 
-현재 macOS 백엔드는 CLI입니다. iPad 앱과 프로토콜은 두 플랫폼이 동일합니다.
+---
 
-현재 기본 연결 방식은 **LAN 화면 복제**입니다. 같은 네트워크에서 화면과 펜 데이터는 두 기기 사이를 직접 오갑니다. 로그인 센터는 계정 인증과 일회용 연결 티켓 발급만 담당하며 화면·펜 데이터는 중계하지 않습니다. 같은 원칙으로 Apple USB 터널을 쓰는 **유선 모드**와 가상 모니터 화면 확장을 개발 중입니다.
+## 지향점과 장기 비전 (Vision for the AI Era)
 
-## Windows에서 연결하기
+StrokeSpan은 단순한 원격 화면 복제를 넘어 **3단계 진화 목표**를 가지고 설계되었습니다.
 
-[릴리스](https://github.com/organic4597/strokespan/releases)에서 Windows ZIP과 iPad IPA를 받을 수 있습니다. 두 기기는 같은 로컬 네트워크에 연결합니다.
+1. **1단계 — 무설정 1:1 저지연 액정 타블렛 (현재 · `v0.2.x`)**
+   - 데스크톱 드로잉 앱(Photoshop, Krita, Clip Studio 등)의 화면을 iPad로 보며 Apple Pencil 필압과 기울기를 네이티브 포인터 입력으로 직결합니다.
+2. **2단계 — 양방향 실시간 스트로크 미러링 & 휴대용 트레이패드 (`v0.5+`)**
+   - 데스크톱 화면을 iPad로 보는 것뿐 아니라, **iPad에서 실시간으로 필기·스케치하는 획을 컴퓨터 화면에서 즉시 확인**할 수 있는 양방향 스트로크 미러링 및 휴대용 라이브 패드로 확장합니다.
+3. **3단계 — AI와 실시간으로 대화하며 그리는 멀티모달 진입점 (North Star · `v1.0+`)**
+   - 책상 앞에 묶이지 않고 원하는 곳 어디서든 iPad를 들고 다니며 작업 화면을 확인하고,
+   - **AI 에이전트와 실시간으로 대화(음성·텍스트)하면서** 화면 위 원하는 부분만 펜으로 직접 **마킹·수정·강조·영역 정의**하거나 발표 화면 위에 자유롭게 필기하며 *"이 부분을 이렇게 개선해 줘 / 여기를 강조해 줘"*라고 직관적으로 전달하는 **AI 시대 맞춤형 실시간 시각-음성 협업 인터페이스**를 목표로 합니다.
 
-Windows ZIP을 풀고 PowerShell에서 실행합니다. 소스에서 실행하려면 대신 아래 `cargo` 명령을 사용하세요.
+---
 
-```powershell
-.\pencil-display.exe --list-monitors
-.\pencil-display.exe --listen 192.168.1.50:45902 --monitor 1
+## 핵심 아키텍처 (3-Tier Zero-Relay Direct Design)
+
+```mermaid
+flowchart LR
+    subgraph Center["인증센터 (strokespan-center)"]
+        Auth["계정 인증 · 기기 승인(6자리)
+일회용 Ed25519 연결 티켓 발급"]
+    end
+    subgraph Desktop["Windows / macOS 호스트"]
+        Host["화면 캡처 · TLS 핀닝 WSS
+필압·기울기·클릭 주입"]
+    end
+    subgraph Tablet["iPad + Apple Pencil"]
+        iPad["SwiftUI 캔버스 · Keychain 세션
+240Hz Pencil 스트로크 전송"]
+    end
+
+    Host -- "1. Heartbeat (IP·지문·PC이름)" --> Auth
+    iPad -- "2. 로그인 · 원탭 티켓 요청" --> Auth
+    iPad <== "3. 1:1 로컬 직접 스트리밍 (화면 & 펜 데이터 서버 비경유)" ==> Host
 ```
 
-1. Windows에서 `ipconfig`로 LAN IPv4 주소를 확인합니다.
-2. 저장소 루트에서 다음 명령을 실행합니다. `192.168.1.50`과 `1`을 PC 주소와 연결할 모니터 번호로 바꾸세요.
+- **미디어 서버 비경유:** 로그인 센터(`strokespan-center`)는 계정 인증과 일회용 Ed25519 서명 티켓 발급만 수행합니다. 실제 화면 프레임과 Apple Pencil 데이터는 두 기기 사이를 로컬 네트워크(또는 USB 케이블)로 직접 오갑니다.
+- **영속 기기 신원 & 무코드 재접속:** 최초 1회만 6자리 승인 코드를 입력하면 이후 PC 재시작이나 내부 IP 변경 시에도 iPad에서 PC 카드 탭 한 번으로 연결됩니다.
+- **필기 무끊김 백프레셔 설계:** 고빈도 펜 입력 중 일시적 무선 지연이 발생해도 세션을 끊지 않고 중간 `Move` 샘플만 병합하여 끊김 없는 드로잉을 유지합니다.
 
-```powershell
-cargo run --release --locked -- --list-monitors
-cargo run --release --locked -- --listen 192.168.1.50:45902 --monitor 1
+---
+
+## 빠른 시작 (Quick Start)
+
+### 1. 설치 파일 다운로드
+[**공식 다운로드 페이지 (`strokespan.pyochang.online`)**](https://strokespan.pyochang.online/) 또는 [**GitHub Releases**](https://github.com/organic4597/strokespan/releases)에서 플랫폼에 맞는 파일을 받습니다.
+- **iPad:** `StrokeSpan-iPad.ipa` (TrollStore 2.1+ 원클릭 설치 지원, iPadOS 16.0+)
+- **Windows (10/11 x64):** `strokespan-windows-x64.zip` (`pencil-display.exe` 단일 실행 파일)
+- **macOS (Apple Silicon / Intel):** `strokespan-macos-arm64.tar.gz` / `strokespan-macos-x64.tar.gz`
+
+### 2. Windows GUI로 연결하기 (명령어 불필요)
+1. `pencil-display.exe`를 **더블클릭**해 실행합니다.
+2. 첫 실행 화면에서 센터 주소(`https://strokespan.pyochang.online`), 계정, 비밀번호, **PC 이름**을 입력해 로그인합니다.
+3. 화면에 표시된 **6자리 승인 코드**를 iPad 앱의 **Approve a new PC** 칸에 입력하고 **Approve & Connect**를 탭합니다.
+4. 이후부터는 Windows 트레이에 상주하며, iPad에서 **PC 카드 탭 한 번**으로 즉시 연결됩니다. 설정 창에서 언제든 **PC 이름·모니터·FPS(24~60)·해상도·화질**을 실시간 변경할 수 있습니다.
+
+### 3. CLI / 수동 LAN 모드 (macOS 및 고급 사용자)
+계정 로그인 없이 같은 네트워크에서 일회용 `wss://` 페어링 링크로도 연결할 수 있습니다.
+
+```bash
+# 모니터 목록 확인
+./pencil-display --list-monitors
+
+# 수동 로컬 WSS 실행 (출력된 wss:// 링크를 iPad Manual LAN 메뉴에 붙여넣기)
+./pencil-display --listen 192.168.1.50:45902 --monitor 1
+
+# 센터 계정 연동 CLI 실행 (macOS 등)
+./pencil-display --listen 192.168.1.50:45902 --center https://strokespan.pyochang.online --email <계정> --name "MacBook"
 ```
 
-3. 호스트가 출력한 `wss://` 페어링 링크 전체를 iPad 앱에 붙여넣고 **Connect**를 누릅니다. 호스트를 다시 시작하면 새 링크를 사용합니다.
+---
 
-## 계정 로그인 · 로그인 센터
+## 플랫폼 지원 현황 (`v0.2.0-beta.3` 기준)
 
-로그인 센터는 선택 기능입니다. 링크를 직접 붙여넣는 LAN 연결은 계정 없이 그대로 동작합니다. 로그인 센터는 계정 인증, 기기 등록, 6자리 기기 코드 승인, 일회용 연결 티켓 발급만 맡습니다. 티켓은 Ed25519로 서명되고 호스트 id와 TLS 지문에 묶이며, 호스트가 로컬에서 검증합니다. **화면과 펜 데이터는 로그인 센터를 거치지 않습니다.**
+| 기능 영역 | Windows 10/11 (x64) | macOS (arm64 / x64) | iPadOS 16.0+ |
+| --- | --- | --- | --- |
+| **네이티브 GUI / 트레이** | `eframe/egui` + 시스템 트레이 상주 | CLI 지원 (`v0.4.0` 메뉴바 `.app` 예정) | SwiftUI 네이티브 앱 |
+| **화면 캡처·전송** | GDI `StretchBlt` + 변경 감지 JPEG | `CGDisplayCreateImage` + JPEG | TLS SHA-256 지문 핀닝 WSS |
+| **펜 입력 (필압·기울기)** | `InjectSyntheticPointerInput` (`WM_POINTER`) | `CGEvent` 포인터 주입 | 240Hz Apple Pencil 분리 수집 |
+| **마우스 클릭 모드** | `SendInput` 다중 모니터 가상 좌표 | `CGEvent` 좌/우 클릭 | Pen / Tap 모드 즉시 전환 |
+| **영속 신원·세션** | Windows DPAPI (`identity.bin`) | 파일 저장 (`v0.4.0` Keychain 예정) | 단일 원자적 Keychain (`session.v2`) |
+| **USB 유선 연결** | `usbmuxd` CLI 구현 (`v0.3.0` GUI 통합 예정) | `usbmuxd` CLI 구현 | `Listen over USB` 실험 모드 |
 
-```powershell
-# 센터 서버 (Rust + axum + SQLite)
-cargo run --locked -p strokespan-center -- add-user you@example.com
-cargo run --locked -p strokespan-center -- serve 0.0.0.0:8080
+---
 
-# 호스트를 계정에 등록 (한 번만)
-.\pencil-display.exe --listen 192.168.1.50:45902 --center https://center.example.com --email you@example.com --name "작업실 PC"
-```
+## 로드맵 요약 (Roadmap)
 
-호스트가 출력한 6자리 코드를 iPad 앱의 **Account login** 항목에서 승인하면, iPad는 로그인 센터에서 받은 연결 티켓으로 데스크톱에 직접 접속합니다. 티켓은 단일 사용이며 연결 창은 약 90초, 세션은 1시간입니다.
-
-### 센터 계정 관리 CLI (v0.1.2부터)
-
-아래 명령은 v0.1.2에 추가됐습니다. 관리자는 기존 DB·서명 키 경로를 지정합니다. 비밀번호는 명령 인자가 아니라 비표시 프롬프트로 입력하며, 자동 테스트에서는 `--password-stdin`을 사용할 수 있습니다.
-
-```sh
-strokespan-center --database /path/to/center.sqlite --key /path/to/center.key list-users
-strokespan-center --database /path/to/center.sqlite --key /path/to/center.key list-devices operator01
-strokespan-center --database /path/to/center.sqlite --key /path/to/center.key set-password operator01
-strokespan-center --database /path/to/center.sqlite --key /path/to/center.key remove-user operator01
-```
-
-- `list-users`는 정렬된 계정 목록, `list-devices`는 해당 계정의 기기 ID·이름을 JSON으로 출력합니다. 비밀번호·토큰·해시는 출력하지 않습니다.
-- `set-password`는 기존 로그인 세션을 무효화하고 계정·PC 등록은 보존합니다. 비밀번호는 기존과 같은 UTF-8 8~1024바이트입니다.
-- **`remove-user`는 해당 계정과 모든 PC 등록·로그인을 삭제합니다.** 없는 계정은 오류이며 다른 계정은 보존합니다.
-- 이미 열린 직접 연결·발급된 티켓이 즉시 종료되는 기능은 아닙니다. 새 관리 명령은 DB·키 경로가 없으면 파일을 자동 생성하지 않고 실패합니다.
-- 상세 정책·heartbeat 제안은 [인증·관리 CLI 설계](docs/superpowers/specs/2026-12-11-center-admin-and-windows-auth-design.md), 검증 범위는 [테스트 기록](docs/testing/center-admin-20261211.md)에 있습니다.
-
-## USB 유선 모드 (실험적)
-
-데이터 케이블로 iPad를 PC에 연결하고 iPad에서 **이 컴퓨터 신뢰**를 허용한 뒤 실행합니다. Apple의 로컬 usbmuxd 서비스(Windows는 Apple Mobile Device Service)가 필요합니다.
-
-```powershell
-.\pencil-display.exe --usb --monitor 1 --fps 60
-```
-
-1. iPad 앱 설정에서 **USB cable → Listen over USB**를 누릅니다. 32자리 코드가 표시됩니다.
-2. 호스트가 묻는 코드를 입력합니다.
-3. 화면과 펜 데이터는 USB 케이블 안에서만 오갑니다. LAN 포트를 열지 않습니다.
-
-USB 경로는 iPadOS 16.5 실기기에서 아직 검증하지 않았습니다. 여러 대가 연결돼 있으면 `--usb-device <serial>`로 대상을 고릅니다.
-
-## iPad 앱 빌드·설치
-
-Windows에서 Swift, LLVM, Python 3, Windows IPA Builder와 iPhoneOS 16.5 SDK를 준비한 뒤 실행합니다.
-
-```powershell
-Set-Location ipad
-powershell -ExecutionPolicy Bypass -File .\build-ipa.ps1 -Builder "C:\tools\WindowsIPABuilder"
-```
-
-결과물은 `ipad/build/PencilDisplay.ipa`입니다. 기존 Swift 링커가 iOS 링크를 거부하면 첫 실행에 `-FixLinker`를 추가합니다. TrollStore에서 IPA 파일을 열어 설치합니다. **iPadOS 16.5(20F66)에서 이전 빌드를 설치해 확인했습니다.** 현재 빌드의 최소 OS는 16.0입니다.
-
-> TrollStore를 사용하는 검증 기기는 iPadOS 16.5에 유지합니다.
-
-| 입력 모드 | Apple Pencil | 손가락 |
-| --- | --- | --- |
-| **Pen** | 그리기·드래그 | 무시 |
-| **Tap** | 그리기·드래그 | 한 손가락 탭으로 좌클릭, 두 손가락 탭으로 우클릭 |
-
-## 호스트 옵션
-
-| 옵션 | 기본값 | 설명 |
-| --- | --- | --- |
-| `--listen` | `127.0.0.1:45902` | 바인딩 주소. iPad 연결 시 LAN IP 필요 |
-| `--monitor` | `1` | `--list-monitors`가 보여주는 번호 |
-| `--fps` | `24` | 초당 프레임 상한 (최대 60) |
-| `--max-edge` | `1600` | 전송 이미지의 긴 변 픽셀 |
-| `--quality` | `78` | JPEG 품질 (40–95) |
-| `--capture-layered` | 꺼짐 | Windows의 레이어 창을 캡처하는 옵션. 커서 깜빡임을 비교할 때는 끈 상태로 테스트 |
-| `--center` | | 로그인 센터 주소. 계정 등록과 티켓 검증에 사용 |
-| `--email` / `--name` | | `--center`와 함께 쓰는 계정 이메일과 기기 이름 |
-| `--usb` | 꺼짐 | Apple USB 터널로 직접 연결 (실험적, LAN 리스너 없음) |
-| `--usb-device` | | `--usb`에서 대상 iPad 일련번호 지정 |
-| `--list-monitors` | | 모니터 목록을 출력하고 종료 |
-
-## 프로토콜
-
-- 전송: HTTPS/WSS, 자체 서명 인증서 + `rcgen`, 클라이언트는 인증서 SHA-256 지문을 핀닝, `Authorization: Bearer <토큰>`.
-- 호스트 → iPad: 바이너리 JPEG 한 장. 데스크톱 픽셀이 바뀔 때만 전송합니다.
-- iPad → 호스트: JSON 텍스트 한 건(512바이트 이하).
-
-```json
-{"phase":"down","x":0.42,"y":0.31,"pressure":0.63,"tilt_x":-12.5,"tilt_y":7.0}
-{"phase":"down","x":0.42,"y":0.31,"pressure":0.0,"tilt_x":0.0,"tilt_y":0.0,"click":"left"}
-```
-
-`x`/`y`/`pressure`는 0–1, `tilt`는 ±90도, `click`은 손 모드의 한 번짜리 클릭 명령입니다.
-한 번에 한 클라이언트만 연결되며 두 번째 연결은 `409`를 받습니다. 15초 동안 입력이 없으면 세션을 닫고, 5초마다 Ping으로 유지합니다.
-
-## 문제 해결
-
-- **연결하면 PC 커서가 빠르게 깜빡임**: 원인 후보인 `CAPTUREBLT`를 기본 캡처에서 뺐습니다. 새 빌드에서 증상 재현 여부는 실기기 확인이 필요합니다.
-- **iPad가 연결되지 않음**: `--listen`에 LAN IPv4를 넣었는지, Windows 방화벽에서 해당 포트 인바운드가 허용됐는지 확인합니다.
-- **검은 화면**: 모니터 번호가 맞는지 `--list-monitors`로 확인합니다. macOS는 화면 기록 권한도 확인합니다.
-- **펜은 그려지는데 클릭이 안 됨**: 클릭은 손 모드에서만 동작합니다. 관리자 권한 앱에는 UIPI 때문에 입력이 전달되지 않습니다.
-
-## 개발
-
-| 위치 | 역할 |
+| 단계 | 핵심 목표 |
 | --- | --- |
-| [`src/desktop/`](src/desktop/) | Windows·macOS 화면 캡처와 입력 주입 |
-| [`src/host.rs`](src/host.rs), [`src/session.rs`](src/session.rs) | 호스트 CLI와 WSS 스트리밍 |
-| [`src/authorization.rs`](src/authorization.rs) | Ed25519 연결 티켓 발급·검증 |
-| [`src/usb.rs`](src/usb.rs), [`src/usb_host.rs`](src/usb_host.rs) | Apple usbmuxd 클라이언트와 USB 세션 |
-| [`center/`](center/) | 로그인 센터 (axum, SQLite, Argon2id) |
-| [`src/protocol.rs`](src/protocol.rs) | 입력 검증과 데스크톱 좌표 변환 |
-| [`ipad/`](ipad/) | SwiftUI 앱과 IPA 빌드 스크립트 |
-| [`tests/`](tests/) | 프로토콜·세션·Windows 캡처와 입력 테스트 |
+| **Stage A · `v0.2.0`** | Windows 네이티브 GUI·트레이 + 영속 신원 + iPad 세션 유지·기기 관리 정식 출시 |
+| **Stage B · `v0.3.0`** | Windows USB 유선 자동 감지·원클릭 GUI 연결, 부팅 시 무인 트레이 자동 시작, 인앱 업데이트 알림 |
+| **Stage C · `v0.4.0`** | macOS Keychain 영속 신원, 화면/손쉬운 사용 권한 온보딩, macOS 메뉴바 상주 `StrokeSpan.app` |
+| **Stage D · `v0.5.0`** | Dirty-Rect 부분 전송·커서 분리 저지연 엔진, iPad 플로팅 단축키 HUD, 필압 곡선, **iPad→PC 실시간 스트로크 미러링 기반** |
+| **Stage E · `v0.6 ~ v1.0+`** | 가상 확장 세컨드 모니터(IDD), 원격 명시 허용 Relay, **AI 실시간 음성 대화 연동 화면 마킹·강조·발표 오버레이 캔버스** |
 
-```text
+전체 세부 아키텍처와 작업 단위는 [**로드맵(`docs/ROADMAP.md`)**](docs/ROADMAP.md) 및 [**후속 상세 구현 계획서**](docs/superpowers/plans/2026-12-12-post-beta-roadmap-and-plan.md)에서 확인할 수 있습니다.
+
+---
+
+## 저장소 구조 및 개발 검증
+
+| 경로 | 설명 |
+| --- | --- |
+| [`src/`](src/) | 데스크톱 호스트 엔진(`session`, `host_runtime`, `profile`, `identity`, `authorization`, `usb`) 및 Windows GUI(`gui.rs`) |
+| [`src/desktop/`](src/desktop/) | Windows(`GDI`/`WM_POINTER`) 및 macOS(`CoreGraphics`/`CGEvent`) 네이티브 캡처·입력 백엔드 |
+| [`center/`](center/) | 인증센터 서버(`axum`, `SQLite WAL`, `Argon2id`, `Ed25519` 티켓, 웹 다운로드 카탈로그) |
+| [`ipad/`](ipad/) | iPadOS SwiftUI 클라이언트(`CenterSession`, `LoginCenter`, `DisplayConnection`, `PencilSurface`) 및 Swift 세션 검증 하네스 |
+| [`docs/`](docs/) | 제품 정의, 로드맵, 브랜치·릴리스 정책(`main` 정식 / `develop` 개발·베타), 배포 이력 |
+
+```bash
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=1
 ```
-
-[CI](.github/workflows/ci.yml)는 Linux·Windows·macOS에서 이 검사를 실행합니다. [릴리스 워크플로](.github/workflows/release.yml)는 `v*` 태그에서 Linux center, Windows x64, macOS arm64/x64 CLI 바이너리를 패키징합니다. IPA는 별도 빌드 절차를 사용하며 릴리스에서 이전 IPA를 해시 확인 후 이월할 수 있습니다. 새 iPad 코드가 포함된 버전은 새 IPA 빌드·설치를 별도로 검증해야 합니다.
-
-## 다음 작업
-
-1. **v0.2.0:** 영속 호스트 신원·host_token·heartbeat·refresh와 iPad 세션 복구. 최초 1회 승인 후 재등록 없는 재접속부터 완성합니다.
-2. **v0.3.0:** Windows 트레이, 로그인 창·설정·사용자 선택 자동 시작.
-3. **v0.4.0:** 통합 로그인·기기 관리, iPad 카드·HUD, Windows ↔ iPad 유·무선과 새 IPA 실기기 검증.
-4. **v0.5.0+:** 실측에 따른 전송 최적화·펜 기능·연결 개선. 가상 디스플레이와 원격 릴레이는 별도 설계·승인 후 진행합니다.
-
-작업 ID별 상태·테스트 단계·출시 조건·즉시 구현할 항목은 [로드맵별 구현·검증 계획](docs/superpowers/plans/2026-12-11-roadmap-execution.md)에 기록합니다.
-
-현재 우선순위는 **Windows 호스트·인증센터·새 IPA**입니다. Mac은 Windows의 기능·플로우·구조를 확정한 뒤 포팅·실기기 검증하며, 기존 Mac 코드·CI는 유지합니다.
-
-자세한 제품 정의는 [docs/PRODUCT.md](docs/PRODUCT.md), 전체 개발 로드맵은 [docs/ROADMAP.md](docs/ROADMAP.md), 연결·인증 구조는 [docs/connection-plan.md](docs/connection-plan.md), 운영 서버 구축 절차는 [docs/server-deployment.md](docs/server-deployment.md)를 참고하세요.
-
-### 앱 아이콘
-
-[SVG 원본](assets/strokespan.svg)은 아이보리 바탕에 열린 타원과 먹색 획을 담았습니다. 직선과 모서리를 없애 작은 크기에서도 붓 획의 곡선이 먼저 보이게 했습니다. Mac 아이콘은 Dock에서 모양이 읽히도록 투명 여백을 둡니다.
-
-- iPad: Windows IPA 빌드와 Xcode용 AppIcon에 적용했습니다.
-- Mac: [StrokeSpan.icns](assets/StrokeSpan.icns)를 준비했습니다. Mac에서 앱을 패키징할 때 `Contents/Resources`에 넣고 `Info.plist`의 `CFBundleIconFile`을 `StrokeSpan.icns`로 설정합니다.

@@ -88,28 +88,8 @@ fn build_tray() -> Option<TrayBundle> {
     let _ = menu.append(&item_toggle);
     let _ = menu.append(&item_quit);
 
-    // 32x32 indigo rounded icon with a white diagonal stroke
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let in_circle = {
-                let dx = x as f32 - 15.5;
-                let dy = y as f32 - 15.5;
-                dx * dx + dy * dy <= 14.5 * 14.5
-            };
-            if in_circle {
-                let on_stroke = ((x as i32) - (y as i32)).abs() <= 2 && (7..25).contains(&x);
-                if on_stroke {
-                    rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
-                } else {
-                    rgba[idx..idx + 4].copy_from_slice(&[59, 91, 219, 255]);
-                }
-            }
-        }
-    }
-    let icon = Icon::from_rgba(rgba, size as u32, size as u32).ok()?;
+    let rgba = include_bytes!("../assets/tray-icon-64.rgba").to_vec();
+    let icon = Icon::from_rgba(rgba, 64, 64).ok()?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("StrokeSpan Host")
@@ -988,10 +968,16 @@ pub fn run() -> Result<()> {
             .context("create async runtime")?,
     );
 
+    let window_icon = egui::IconData {
+        rgba: include_bytes!("../assets/tray-icon-64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([480.0, 560.0])
-            .with_min_inner_size([420.0, 440.0]),
+            .with_min_inner_size([420.0, 440.0])
+            .with_icon(Arc::new(window_icon)),
         ..Default::default()
     };
 

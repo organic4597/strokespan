@@ -29,6 +29,7 @@
 | **Stage C · `v0.4.0`** | **macOS 네이티브 메뉴바 앱 & Keychain 영속화** | macOS Keychain 신원 암호화, macOS `eframe`+`tray-icon` 메뉴바 GUI, 화면 기록·손쉬운 사용 권한 온보딩, `StrokeSpan.app` 번들 | MacBook(Apple Silicon/Intel) 명령어 없는 `.app` 실행, 무선·USB 연결 및 펜/클릭 주입 실기기 통과 |
 | **Stage D · `v0.5.0`** | **초저지연 전송 엔진 & 크리에이터 드로잉 도구** | Dirty-Rect 타일 전송, 하드웨어 커서 분리, 선택적 H.264/HEVC 스트림, iPad 접이식 퀵 단축키 HUD(`Undo`/`Redo`/수식키), 필압 곡선 보정, Pencil 더블탭/Hover | 기존 전체 JPEG 대비 대역폭·p95 지연 개선 실측, Krita/Photoshop 필압 곡선·단축키 검증 |
 | **Stage E · `v0.6.0 ~ v1.0`** | **가상 확장 모니터 · 원격 릴레이 · 운영 고도화** | Windows IDD 가상 세컨드 모니터, iPad 내 모니터 실시간 전환, UIPI 보조 도우미, 명시 허용형 원격 Relay, 감사 로그·실IP Rate-Limit·태그 자동 IPA 릴리스 | 복제 외 확장 디스플레이 동작, 외부망 명시 허용 원격 세션 보안·만료 검증, 무인 정식 릴리스 완비 |
+| **Stage F · `v1.0+` (North Star)** | **양방향 스트로크 패드 & AI 실시간 시각-음성 협업 캔버스** | iPad 실시간 필기→PC 뷰어/오버레이 미러링, 화면 위 자유 마킹·강조·발표 판서 레이어, 실시간 음성 AI 대화 연동 시각 컨텍스트(펜 마킹 영역+화면 스냅샷+음성 발화) 전달 브리지 | 어디서든 iPad를 들고 다니며 AI와 대화+펜 마킹으로 실시간 수정·지시·발표 시나리오 검증 |
 
 ---
 
