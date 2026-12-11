@@ -1325,3 +1325,81 @@ async fn logout_without_body_still_works() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn state_survives_center_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "strokespan-restart-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let database = dir.join("center.sqlite");
+    let key = pencil_display::authorization::Authority::generate_pkcs8().unwrap();
+    let center = Center::open(&database, &key).unwrap();
+    center.add_user("operator01", "original-password").unwrap();
+    let token = login_token(&center, "operator01", "original-password").await;
+    let (_, login) = call(
+        &center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"original-password"}),
+    )
+    .await;
+    let refresh = login["refresh_token"].as_str().unwrap().to_string();
+    let (_, host) = call(
+        &center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let host_id = host["host_id"].as_str().unwrap().to_string();
+    let host_token = host["host_token"].as_str().unwrap().to_string();
+    call(
+        &center,
+        "POST",
+        "/v1/pairing/redeem",
+        Some(&token),
+        json!({"code": host["code"]}),
+    )
+    .await;
+    drop(center);
+
+    let center = Center::open(&database, &key).unwrap();
+    let (status, _) = call(
+        &center,
+        "POST",
+        &format!("/v1/devices/{host_id}/heartbeat"),
+        Some(&host_token),
+        json!({"endpoints": ["wss://192.168.1.9:45902/session"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, rotated) = call(
+        &center,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        json!({"refresh_token": refresh}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(rotated["refresh_token"], refresh);
+    let (status, grant) = call(
+        &center,
+        "POST",
+        &format!("/v1/sessions/{host_id}"),
+        Some(rotated["token"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(grant["endpoint"], "wss://192.168.1.9:45902/session");
+    let _ = std::fs::remove_dir_all(&dir);
+}
