@@ -73,8 +73,12 @@ pub fn default_dir() -> Result<PathBuf> {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temp = path.with_file_name(format!(".{}.{}.tmp", FILE, uuid::Uuid::new_v4().simple()));
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let base = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(FILE);
+    let temp = path.with_file_name(format!(".{}.{}.tmp", base, uuid::Uuid::new_v4().simple()));
     {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);

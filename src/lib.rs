@@ -3,6 +3,7 @@ pub mod authorization;
 pub mod desktop;
 pub mod heartbeat;
 pub mod identity;
+pub mod profile;
 pub mod protocol;
 pub mod registration;
 pub mod session;
