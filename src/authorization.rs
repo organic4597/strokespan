@@ -72,10 +72,21 @@ pub struct DirectVerifier {
 pub struct TicketStore {
     path: PathBuf,
     entries: Mutex<HashMap<String, u64>>,
+    _lock: fs::File,
 }
 
 impl TicketStore {
     pub fn open(path: &Path) -> Result<Self> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(path.with_extension("lock"))?;
+        lock.try_lock()
+            .context("another host is using this identity directory")?;
         let entries = match fs::read_to_string(path) {
             Ok(text) => parse_entries(&text)
                 .with_context(|| format!("ticket store is corrupt: {}", path.display()))?,
@@ -87,6 +98,7 @@ impl TicketStore {
         Ok(Self {
             path: path.to_path_buf(),
             entries: Mutex::new(entries),
+            _lock: lock,
         })
     }
 

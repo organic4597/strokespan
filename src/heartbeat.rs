@@ -16,6 +16,7 @@ pub struct Reporter {
 pub enum Beat {
     Ok,
     Unauthorized,
+    Unsupported,
     Retry,
 }
 
@@ -54,6 +55,7 @@ pub async fn beat(client: &reqwest::Client, reporter: &Reporter) -> Beat {
         .await
     {
         Ok(response) if response.status().is_success() => Beat::Ok,
+        Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => Beat::Unsupported,
         Ok(response)
             if response.status() == reqwest::StatusCode::UNAUTHORIZED
                 || response.status() == reqwest::StatusCode::FORBIDDEN =>
@@ -65,7 +67,7 @@ pub async fn beat(client: &reqwest::Client, reporter: &Reporter) -> Beat {
 }
 
 /// Reports until the center rejects the token. Never deletes the identity.
-pub async fn run(client: &reqwest::Client, reporter: Reporter) -> Beat {
+pub async fn run(client: &reqwest::Client, reporter: Reporter) -> anyhow::Result<()> {
     let mut attempt = 0;
     loop {
         match beat(client, &reporter).await {
@@ -73,7 +75,12 @@ pub async fn run(client: &reqwest::Client, reporter: Reporter) -> Beat {
                 attempt = 0;
                 tokio::time::sleep(INTERVAL + jitter()).await;
             }
-            Beat::Unauthorized => return Beat::Unauthorized,
+            Beat::Unauthorized => anyhow::bail!(
+                "Host authorization rejected. Sign in again with --center, --email and --reregister; the saved identity was kept."
+            ),
+            Beat::Unsupported => anyhow::bail!(
+                "This center has no heartbeat support. Restart with --center and --email for legacy registration; the saved identity was kept."
+            ),
             Beat::Retry => {
                 attempt += 1;
                 tokio::time::sleep(next_delay(attempt) + jitter()).await;
@@ -158,7 +165,37 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result, Beat::Unauthorized);
+        assert!(result.unwrap_err().to_string().contains("--reregister"));
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_center_stops_instead_of_retrying_heartbeat() {
+        let (origin, seen) = stub(StatusCode::NOT_FOUND).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run(&reqwest::Client::new(), reporter(origin)),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "404 must not enter the transient retry loop"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_distinguishes_legacy_auth_and_transient_errors() {
+        for (status, expected) in [
+            (StatusCode::NOT_FOUND, Beat::Unsupported),
+            (StatusCode::FORBIDDEN, Beat::Unauthorized),
+            (StatusCode::SERVICE_UNAVAILABLE, Beat::Retry),
+        ] {
+            let (origin, _) = stub(status).await;
+            assert_eq!(
+                beat(&reqwest::Client::new(), &reporter(origin)).await,
+                expected
+            );
+        }
     }
 }

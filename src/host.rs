@@ -36,7 +36,7 @@ struct Options {
     #[arg(long)]
     capture_layered: bool,
     /// HTTPS login center. Used only to authorize a direct local connection.
-    #[arg(long, requires = "email")]
+    #[arg(long)]
     center: Option<String>,
     #[arg(long, requires = "center")]
     email: Option<String>,
@@ -139,16 +139,39 @@ pub async fn run() -> Result<()> {
         )
         .await;
     }
+    let origin = options
+        .center
+        .as_ref()
+        .map(|center| -> Result<String> {
+            let url = reqwest::Url::parse(center)?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.path() == "/",
+                "center must be an HTTPS origin"
+            );
+            Ok(center.trim_end_matches('/').to_string())
+        })
+        .transpose()?;
     let identity_dir = match &options.identity_dir {
         Some(dir) => dir.clone(),
+        None if origin.is_none() => std::path::PathBuf::new(),
         None => pencil_display::identity::default_dir()?,
     };
-    let saved = pencil_display::identity::Identity::load(&identity_dir)?;
-    let listen_ip = options.listen.ip().to_string();
-    let tls = match &saved {
-        Some(identity) => pencil_display::session::resume_identity_tls(identity, &listen_ip)?,
-        None => pencil_display::session::create_identity_tls(&listen_ip)?,
+    let tickets = if origin.is_some() {
+        std::fs::create_dir_all(&identity_dir)?;
+        Some(pencil_display::authorization::TicketStore::open(
+            &identity_dir.join("used_tickets"),
+        )?)
+    } else {
+        None
     };
+    let listen_ip = options.listen.ip().to_string();
+    let (saved, tls) =
+        pencil_display::session::prepare_host_tls(origin.as_deref(), &identity_dir, &listen_ip)?;
     let mut server = BoundSessionServer::bind_with_tls(
         SessionServerOptions::new(
             options.listen,
@@ -158,41 +181,44 @@ pub async fn run() -> Result<()> {
         backend,
         tls,
     )?;
-    if let Some(center) = options.center {
-        let url = reqwest::Url::parse(&center)?;
-        ensure!(
-            url.scheme() == "https"
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && url.path() == "/",
-            "center must be an HTTPS origin"
-        );
-        let origin = center.trim_end_matches('/').to_string();
-        let existing = match saved {
-            Some(identity) if identity.origin == origin => Some(identity),
-            Some(identity) => anyhow::bail!(
-                "identity in {} belongs to {}; use another --identity-dir or remove it deliberately",
-                identity_dir.display(),
-                identity.origin
-            ),
-            None => None,
-        };
+    if let Some(origin) = origin {
+        let existing = saved;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
+        let legacy = if let Some(identity) = existing.as_ref() {
+            matches!(
+                pencil_display::heartbeat::beat(
+                    &client,
+                    &pencil_display::heartbeat::Reporter {
+                        origin: origin.clone(),
+                        host_id: identity.host_id.clone(),
+                        token: identity.host_token.clone(),
+                        endpoints: vec![format!("wss://{}/session", server.address())],
+                        fingerprint: Some(server.fingerprint().to_string()),
+                    }
+                )
+                .await,
+                pencil_display::heartbeat::Beat::Unsupported
+            )
+        } else {
+            false
+        };
         let identity = match existing {
-            Some(identity) if !options.reregister => identity,
+            Some(identity) if !options.reregister && !legacy => identity,
             existing => {
+                let email = options
+                    .email
+                    .as_deref()
+                    .context("--email is required for initial or legacy registration")?;
                 let password = rpassword::prompt_password("StrokeSpan account password: ")?;
                 let endpoint = format!("wss://{}/session", server.address());
                 let outcome = pencil_display::registration::register(
                     &client,
                     &pencil_display::registration::Request {
                         origin: &origin,
-                        email: options.email.as_deref().context("--email is required")?,
+                        email,
                         password: &password,
                         name: &options.name,
                         endpoint: &endpoint,
@@ -236,16 +262,14 @@ pub async fn run() -> Result<()> {
                 identity
             }
         };
-        let store =
-            pencil_display::authorization::TicketStore::open(&identity_dir.join("used_tickets"))?;
         let verifier = pencil_display::authorization::DirectVerifier::new(
             &identity.center_key,
             &identity.host_id,
             server.fingerprint(),
         )?
-        .with_store(store);
+        .with_store(tickets.context("center mode requires a ticket store")?);
         server.use_center(verifier);
-        println!("This PC is registered; tap its card on the iPad. Re-approval is not needed.");
+        println!("Registered host loaded. After first approval, tap its card on the iPad.");
         let reporter = pencil_display::heartbeat::Reporter {
             origin,
             host_id: identity.host_id,
@@ -254,7 +278,9 @@ pub async fn run() -> Result<()> {
             fingerprint: Some(server.fingerprint().to_string()),
         };
         tokio::spawn(async move {
-            pencil_display::heartbeat::run(&client, reporter).await;
+            if let Err(error) = pencil_display::heartbeat::run(&client, reporter).await {
+                eprintln!("{error}");
+            }
         });
     } else {
         println!("Copy this pairing link to the iPad app:");

@@ -1,6 +1,26 @@
 use pencil_display::authorization::{Authority, DirectVerifier};
 
 #[test]
+fn ticket_store_is_exclusive_until_the_first_owner_exits() {
+    use pencil_display::authorization::TicketStore;
+    let dir = std::env::temp_dir().join(format!("strokespan-ticket-lock-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("used_tickets");
+    let first = TicketStore::open(&path).unwrap();
+    let second = TicketStore::open(&path);
+    assert!(
+        second.is_err(),
+        "two host processes may not share the replay store"
+    );
+    assert!(first.consume("nonce", 190, 100).unwrap());
+    drop(first);
+    let reopened = TicketStore::open(&path).unwrap();
+    assert!(!reopened.consume("nonce", 190, 100).unwrap());
+    drop(reopened);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn ticket_is_bound_to_host_certificate_and_single_use() {
     let authority = Authority::generate().unwrap();
     let verifier = DirectVerifier::new(&authority.public_key(), "host-a", "fingerprint").unwrap();

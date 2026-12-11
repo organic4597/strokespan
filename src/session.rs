@@ -210,6 +210,39 @@ pub fn create_identity_tls(ip: &str) -> Result<SessionTls> {
     tls_from_parts(cert_der, key_der, ip)
 }
 
+pub fn prepare_host_tls(
+    origin: Option<&str>,
+    dir: &std::path::Path,
+    ip: &str,
+) -> Result<(Option<crate::identity::Identity>, SessionTls)> {
+    if origin.is_none() {
+        return Ok((None, create_identity_tls(ip)?));
+    }
+    let mut saved = crate::identity::Identity::load(dir)?;
+    if let (Some(origin), Some(identity)) = (origin, &saved) {
+        ensure!(
+            identity.origin == origin,
+            "identity belongs to {}; use another --identity-dir or remove it deliberately",
+            identity.origin
+        );
+    }
+    let tls = match &saved {
+        Some(identity) => resume_identity_tls(identity, ip)?,
+        None => create_identity_tls(ip)?,
+    };
+    if let Some(identity) = &mut saved
+        && (identity.cert_der != tls.cert_der
+            || identity.cert_ip != tls.cert_ip
+            || identity.fingerprint != tls.fingerprint)
+    {
+        identity.cert_der = tls.cert_der.clone();
+        identity.cert_ip = tls.cert_ip.clone();
+        identity.fingerprint = tls.fingerprint.clone();
+        identity.save(dir)?;
+    }
+    Ok((saved, tls))
+}
+
 /// Reuses the stored key. Reissues the certificate only when the address changed,
 /// so a same-address restart keeps the exact same fingerprint.
 pub fn resume_identity_tls(identity: &crate::identity::Identity, ip: &str) -> Result<SessionTls> {
