@@ -1103,6 +1103,37 @@ async fn heartbeat_rate_limited() {
 }
 
 #[tokio::test]
+async fn unauthorized_heartbeats_do_not_exhaust_a_hosts_quota() {
+    let fixture = AdminFixture::new();
+    let token = login_token(&fixture.center, "operator01", "original-password").await;
+    let (_, host) = call(
+        &fixture.center,
+        "POST",
+        "/v1/devices",
+        Some(&token),
+        registration("Work PC", None, None),
+    )
+    .await;
+    let path = format!(
+        "/v1/devices/{}/heartbeat",
+        host["host_id"].as_str().unwrap()
+    );
+    for _ in 0..13 {
+        let (status, _) = call(&fixture.center, "POST", &path, Some("wrong"), json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        &path,
+        Some(host["host_token"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn unapproved_host_cannot_grant() {
     let fixture = AdminFixture::new();
     let token = login_token(&fixture.center, "operator01", "original-password").await;
@@ -1321,6 +1352,45 @@ async fn logout_without_body_still_works() {
         "/v1/auth/logout",
         Some(login["token"].as_str().unwrap()),
         json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn logout_cannot_revoke_another_accounts_refresh_family() {
+    let fixture = AdminFixture::new();
+    let (_, first) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"original-password"}),
+    )
+    .await;
+    let (_, other) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"other02","password":"other-password"}),
+    )
+    .await;
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/logout",
+        Some(first["token"].as_str().unwrap()),
+        json!({"refresh_token":other["refresh_token"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        json!({"refresh_token":other["refresh_token"]}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

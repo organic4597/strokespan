@@ -157,7 +157,19 @@ impl Center {
                 hash TEXT PRIMARY KEY,
                 new_token TEXT NOT NULL,
                 expires INTEGER NOT NULL
-            );")?;
+            );
+            CREATE TRIGGER IF NOT EXISTS password_change_revokes_refresh
+                AFTER UPDATE OF hash ON users
+                WHEN OLD.hash != NEW.hash
+                BEGIN
+                    DELETE FROM refresh WHERE owner=NEW.id;
+                END;
+            CREATE TRIGGER IF NOT EXISTS refresh_delete_cleans_grace
+                AFTER DELETE ON refresh
+                BEGIN
+                    DELETE FROM refresh_grace WHERE hash=OLD.hash;
+                END;
+            DELETE FROM refresh_grace WHERE hash NOT IN (SELECT hash FROM refresh);")?;
         Ok(Arc::new(Self {
             db: Mutex::new(db),
             authority: Authority::from_pkcs8(key)?,
@@ -358,6 +370,7 @@ impl Center {
             .optional()
             .map_err(internal)?;
         let Some((owner, family, replaced_by)) = row else {
+            tx.commit().map_err(internal)?;
             return Err(Failure(StatusCode::UNAUTHORIZED));
         };
         if replaced_by.is_some() {
@@ -383,6 +396,18 @@ impl Center {
                 expires_in: 43200,
             });
         }
+        let rotations: u32 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM refresh_grace g JOIN refresh r ON r.hash=g.hash
+             WHERE r.family=?1 AND g.expires>?2",
+                params![family, now + 30],
+                |row| row.get(0),
+            )
+            .map_err(internal)?;
+        if rotations >= 2 {
+            tx.commit().map_err(internal)?;
+            return Err(Failure(StatusCode::TOO_MANY_REQUESTS));
+        }
         let replacement = random_token();
         tx.execute(
             "UPDATE refresh SET replaced_by=?2 WHERE hash=?1",
@@ -394,6 +419,12 @@ impl Center {
             "INSERT INTO refresh_grace(hash,new_token,expires) VALUES(?1,?2,?3)
              ON CONFLICT(hash) DO UPDATE SET new_token=excluded.new_token, expires=excluded.expires",
             params![hash(token), replacement, now + 60],
+        )
+        .map_err(internal)?;
+        tx.execute(
+            "UPDATE refresh_grace SET new_token=?1
+             WHERE hash IN (SELECT hash FROM refresh WHERE family=?2) AND expires>?3",
+            params![replacement, family, now],
         )
         .map_err(internal)?;
         let access = issue_access(&tx, &owner, now).map_err(internal)?;
@@ -444,6 +475,8 @@ async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>)
             .map_err(internal)?;
         tx.execute("DELETE FROM refresh WHERE expires<=?1", [now])
             .map_err(internal)?;
+        tx.execute("DELETE FROM refresh_grace WHERE expires<=?1", [now])
+            .map_err(internal)?;
         // Password verification runs without the DB lock; reject a reset or deletion during it.
         let inserted = tx
             .execute(
@@ -472,14 +505,14 @@ async fn logout(
     headers: HeaderMap,
     body: Option<Json<LogoutRequest>>,
 ) -> Api<bool> {
-    center.owner(&headers)?;
+    let owner = center.owner(&headers)?;
     let access = hash(bearer(&headers).unwrap());
     let mut db = center.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
     if let Some(refresh) = body.as_ref().and_then(|body| body.refresh_token.as_deref()) {
         tx.execute(
-            "DELETE FROM refresh WHERE family=(SELECT family FROM refresh WHERE hash=?1)",
-            [hash(refresh)],
+            "DELETE FROM refresh WHERE family=(SELECT family FROM refresh WHERE hash=?1 AND owner=?2)",
+            params![hash(refresh), owner],
         )
         .map_err(internal)?;
     }
@@ -717,7 +750,6 @@ async fn heartbeat(
     UrlPath(id): UrlPath<String>,
     Json(body): Json<Heartbeat>,
 ) -> Api<Seen> {
-    center.limit(format!("heartbeat:{id}"), 12)?;
     let token = bearer(&headers).ok_or(Failure(StatusCode::UNAUTHORIZED))?;
     if let Some(fingerprint) = &body.fingerprint
         && (fingerprint.len() != 64
@@ -749,6 +781,7 @@ async fn heartbeat(
     if stored.as_deref() != Some(hash(token).as_str()) {
         return Err(Failure(StatusCode::UNAUTHORIZED));
     }
+    center.limit(format!("heartbeat:{id}"), 12)?;
     if let Some(endpoints) = &endpoints {
         tx.execute(
             "UPDATE host_state SET endpoints=?2 WHERE host_id=?1",
@@ -1112,6 +1145,50 @@ mod refresh_tests {
     }
 
     #[test]
+    fn grace_recovers_the_current_token_after_two_rotations() {
+        let fixture = Fixture::new();
+        let now = 1_000_000;
+        let token = fixture.issue(now);
+        let first = fixture.center.refresh_at(&token, now).unwrap();
+        let second = fixture
+            .center
+            .refresh_at(&first.refresh_token, now + 1)
+            .unwrap();
+        let recovered = fixture.center.refresh_at(&token, now + 2).unwrap();
+        assert_eq!(recovered.refresh_token, second.refresh_token);
+        assert!(
+            fixture
+                .center
+                .refresh_at(&recovered.refresh_token, now + 62)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn family_rotation_limit_does_not_block_grace_recovery() {
+        let fixture = Fixture::new();
+        let now = 1_000_000;
+        let token = fixture.issue(now);
+        let first = fixture.center.refresh_at(&token, now).unwrap();
+        let second = fixture
+            .center
+            .refresh_at(&first.refresh_token, now + 1)
+            .unwrap();
+        assert!(matches!(
+            fixture.center.refresh_at(&second.refresh_token, now + 2),
+            Err(Failure(StatusCode::TOO_MANY_REQUESTS))
+        ));
+        let recovered = fixture.center.refresh_at(&token, now + 3).unwrap();
+        assert_eq!(recovered.refresh_token, second.refresh_token);
+        assert!(
+            fixture
+                .center
+                .refresh_at(&second.refresh_token, now + 30)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn reuse_after_grace_revokes_the_family() {
         let fixture = Fixture::new();
         let now = 1_000_000;
@@ -1158,6 +1235,119 @@ mod refresh_tests {
             .set_password("operator01", "replacement-password")
             .unwrap();
         assert!(fixture.center.refresh_at(&token, now).is_err());
+    }
+
+    #[test]
+    fn legacy_password_reset_revokes_refresh_after_reopen() {
+        let fixture = Fixture::new();
+        let now = 1_000_000;
+        let token = fixture.issue(now);
+        let encoded = password_hash("replacement-password").unwrap();
+        let key = Authority::generate_pkcs8().unwrap();
+        {
+            let mut db = Connection::open(fixture.dir.join("center.sqlite")).unwrap();
+            let tx = db.transaction().unwrap();
+            tx.execute(
+                "UPDATE users SET hash=?1 WHERE email=?2",
+                params![encoded, "operator01"],
+            )
+            .unwrap();
+            tx.execute(
+                "DELETE FROM logins WHERE owner=(SELECT id FROM users WHERE email=?1)",
+                ["operator01"],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let reopened = Center::open(&fixture.dir.join("center.sqlite"), &key).unwrap();
+        assert!(reopened.refresh_at(&token, now).is_err());
+    }
+
+    #[tokio::test]
+    async fn revoked_refresh_never_leaves_plaintext_grace_tokens() {
+        for action in ["logout", "password", "account"] {
+            let fixture = Fixture::new();
+            let now = unix_time();
+            let token = fixture.issue(now);
+            let rotated = fixture.center.refresh_at(&token, now).unwrap();
+            match action {
+                "logout" => {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        "Authorization",
+                        format!("Bearer {}", rotated.token).parse().unwrap(),
+                    );
+                    let _ = logout(
+                        State(Arc::clone(&fixture.center)),
+                        headers,
+                        Some(Json(LogoutRequest {
+                            refresh_token: Some(rotated.refresh_token),
+                        })),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "password" => fixture
+                    .center
+                    .set_password("operator01", "replacement-password")
+                    .unwrap(),
+                _ => fixture.center.remove_user("operator01").unwrap(),
+            }
+            let count: i64 = fixture
+                .center
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM refresh_grace", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{action} left plaintext tokens");
+        }
+    }
+
+    #[test]
+    fn rejected_refresh_commits_expiry_cleanup() {
+        let fixture = Fixture::new();
+        let now = 1_000_000;
+        let token = fixture.issue(now);
+        fixture.center.refresh_at(&token, now).unwrap();
+        assert!(
+            fixture
+                .center
+                .refresh_at("unknown", now + 2_592_001)
+                .is_err()
+        );
+        let db = fixture.center.db.lock().unwrap();
+        let refresh: i64 = db
+            .query_row("SELECT COUNT(*) FROM refresh", [], |row| row.get(0))
+            .unwrap();
+        let grace: i64 = db
+            .query_row("SELECT COUNT(*) FROM refresh_grace", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((refresh, grace), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn login_prunes_expired_grace_tokens() {
+        let fixture = Fixture::new();
+        let token = fixture.issue(1_000_000);
+        fixture.center.refresh_at(&token, 1_000_000).unwrap();
+        let _ = login(
+            State(Arc::clone(&fixture.center)),
+            Json(Credentials {
+                email: "operator01".into(),
+                password: "original-password".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let count: i64 = fixture
+            .center
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM refresh_grace", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]
