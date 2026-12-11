@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use std::{io::BufRead, net::SocketAddr, path::PathBuf};
 use strokespan_center::{Center, load_key};
@@ -20,6 +20,18 @@ enum Command {
         #[arg(long)]
         password_stdin: bool,
     },
+    SetPassword {
+        account: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    ListUsers,
+    RemoveUser {
+        account: String,
+    },
+    ListDevices {
+        account: String,
+    },
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
@@ -31,6 +43,16 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
+    if matches!(
+        &options.command,
+        Command::SetPassword { .. }
+            | Command::ListUsers
+            | Command::ListDevices { .. }
+            | Command::RemoveUser { .. }
+    ) {
+        ensure!(options.database.is_file(), "database does not exist");
+        ensure!(options.key.is_file(), "signing key does not exist");
+    }
     let key = load_key(&options.key)?;
     match options.command {
         Command::AddUser {
@@ -38,15 +60,33 @@ async fn main() -> Result<()> {
             password_stdin,
         } => {
             let center = Center::open(&options.database, &key)?;
-            let password = if password_stdin {
-                let mut line = String::new();
-                std::io::stdin().lock().read_line(&mut line)?;
-                line.trim_end_matches(['\r', '\n']).to_owned()
-            } else {
-                rpassword::prompt_password("New password (minimum 8 bytes): ")?
-            };
+            let password = read_password(password_stdin)?;
             center.add_user(&email, &password)?;
             println!("Account created.");
+        }
+        Command::SetPassword {
+            account,
+            password_stdin,
+        } => {
+            let center = Center::open(&options.database, &key)?;
+            center.set_password(&account, &read_password(password_stdin)?)?;
+            println!("Password changed. Existing account logins have been revoked.");
+        }
+        Command::ListUsers => {
+            let center = Center::open(&options.database, &key)?;
+            println!("{}", serde_json::to_string_pretty(&center.list_users()?)?);
+        }
+        Command::RemoveUser { account } => {
+            let center = Center::open(&options.database, &key)?;
+            center.remove_user(&account)?;
+            println!("Account and its device registrations and logins removed.");
+        }
+        Command::ListDevices { account } => {
+            let center = Center::open(&options.database, &key)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&center.list_devices(&account)?)?
+            );
         }
         Command::Serve {
             listen,
@@ -65,4 +105,16 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn read_password(password_stdin: bool) -> Result<String> {
+    if password_stdin {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+    } else {
+        Ok(rpassword::prompt_password(
+            "New password (minimum 8 bytes): ",
+        )?)
+    }
 }

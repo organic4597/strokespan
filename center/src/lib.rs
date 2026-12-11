@@ -110,21 +110,70 @@ impl Center {
     }
 
     pub fn add_user(&self, email: &str, password: &str) -> Result<()> {
-        let email = email.trim().to_ascii_lowercase();
-        ensure!(
-            !email.is_empty() && email.len() <= 254 && !email.chars().any(char::is_whitespace),
-            "invalid account identifier"
-        );
-        ensure!(
-            (8..=1024).contains(&password.len()),
-            "password must have 8..1024 UTF-8 bytes"
-        );
+        let email = normalize_account(email)?;
         let hash = password_hash(password)?;
         self.db.lock().unwrap().execute(
             "INSERT INTO users VALUES(?1,?2,?3)",
             params![random_token(), email, hash],
         )?;
         Ok(())
+    }
+
+    pub fn set_password(&self, email: &str, password: &str) -> Result<()> {
+        let email = normalize_account(email)?;
+        let encoded = password_hash(password)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        ensure!(
+            tx.execute(
+                "UPDATE users SET hash=?1 WHERE email=?2",
+                params![encoded, email]
+            )? == 1,
+            "account not found"
+        );
+        tx.execute(
+            "DELETE FROM logins WHERE owner=(SELECT id FROM users WHERE email=?1)",
+            [&email],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_users(&self) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut query = db.prepare("SELECT email FROM users ORDER BY email")?;
+        Ok(query
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn remove_user(&self, email: &str) -> Result<()> {
+        let email = normalize_account(email)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let owner: String = tx
+            .query_row("SELECT id FROM users WHERE email=?1", [&email], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .context("account not found")?;
+        tx.execute("DELETE FROM logins WHERE owner=?1", [&owner])?;
+        tx.execute("DELETE FROM hosts WHERE owner=?1", [&owner])?;
+        tx.execute("DELETE FROM users WHERE id=?1", [&owner])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_devices(&self, email: &str) -> Result<Vec<Device>> {
+        let email = normalize_account(email)?;
+        let db = self.db.lock().unwrap();
+        let owner: String = db
+            .query_row("SELECT id FROM users WHERE email=?1", [&email], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .context("account not found")?;
+        Ok(device_list(&db, &owner)?)
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -228,18 +277,23 @@ async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>)
                 .verify_password(body.password.as_bytes(), &hash)
                 .is_ok()
         });
-        let Some((owner, _)) = row.filter(|_| valid) else {
+        let Some((owner, encoded)) = row.filter(|_| valid) else {
             return Err(Failure(StatusCode::UNAUTHORIZED));
         };
         let token = random_token();
         let db = center.db.lock().unwrap();
         db.execute("DELETE FROM logins WHERE expires<=?1", [unix_time()])
             .map_err(internal)?;
-        db.execute(
-            "INSERT INTO logins VALUES(?1,?2,?3)",
-            params![hash(&token), owner, unix_time() + 43200],
-        )
-        .map_err(internal)?;
+        // Password verification runs without the DB lock; reject a reset or deletion during it.
+        let inserted = db
+            .execute(
+                "INSERT INTO logins SELECT ?1,id,?3 FROM users WHERE id=?2 AND hash=?4",
+                params![hash(&token), owner, unix_time() + 43200, encoded],
+            )
+            .map_err(internal)?;
+        if inserted != 1 {
+            return Err(Failure(StatusCode::UNAUTHORIZED));
+        }
         Ok(Json(Login { token }))
     })
     .await
@@ -370,20 +424,19 @@ async fn session(
 async fn devices(State(center): State<Arc<Center>>, headers: HeaderMap) -> Api<Vec<Device>> {
     let owner = center.owner(&headers)?;
     let db = center.db.lock().unwrap();
-    let mut query = db
-        .prepare("SELECT id,name FROM hosts WHERE owner=?1 ORDER BY name")
-        .map_err(internal)?;
-    let list = query
-        .query_map([owner], |r| {
+    device_list(&db, &owner).map(Json).map_err(internal)
+}
+
+fn device_list(db: &Connection, owner: &str) -> rusqlite::Result<Vec<Device>> {
+    let mut query = db.prepare("SELECT id,name FROM hosts WHERE owner=?1 ORDER BY name")?;
+    query
+        .query_map([owner], |row| {
             Ok(Device {
-                id: r.get(0)?,
-                name: r.get(1)?,
+                id: row.get(0)?,
+                name: row.get(1)?,
             })
-        })
-        .map_err(internal)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(internal)?;
-    Ok(Json(list))
+        })?
+        .collect()
 }
 
 async fn revoke(
@@ -442,12 +495,25 @@ fn random_code() -> String {
     }
 }
 fn password_hash(password: &str) -> Result<String> {
+    ensure!(
+        (8..=1024).contains(&password.len()),
+        "password must have 8..1024 UTF-8 bytes"
+    );
     let salt = SaltString::encode_b64(uuid::Uuid::new_v4().as_bytes())
         .map_err(|_| anyhow::anyhow!("generate salt"))?;
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
         .map_err(|_| anyhow::anyhow!("hash password"))
+}
+
+fn normalize_account(email: &str) -> Result<String> {
+    let email = email.trim().to_ascii_lowercase();
+    ensure!(
+        !email.is_empty() && email.len() <= 254 && !email.chars().any(char::is_whitespace),
+        "invalid account identifier"
+    );
+    Ok(email)
 }
 pub fn valid_endpoint(value: &str) -> bool {
     value

@@ -9,6 +9,61 @@ use std::sync::Arc;
 use strokespan_center::Center;
 use tower::ServiceExt;
 
+struct AdminFixture {
+    center: Arc<Center>,
+    dir: TestDirectory,
+}
+
+struct TestDirectory(std::path::PathBuf);
+
+impl TestDirectory {
+    fn join(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl AdminFixture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("strokespan-admin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let key = Authority::generate_pkcs8().unwrap();
+        std::fs::write(dir.join("center.key"), &key).unwrap();
+        let center = Center::open(&dir.join("center.sqlite"), &key).unwrap();
+        center.add_user("Operator01", "original-password").unwrap();
+        center.add_user("other02", "other-password").unwrap();
+        Self {
+            center,
+            dir: TestDirectory(dir),
+        }
+    }
+
+    fn run(&self, args: &[&str], password: Option<&str>) -> std::process::Output {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(env!("CARGO_BIN_EXE_strokespan-center"))
+            .arg("--database")
+            .arg(self.dir.join("center.sqlite"))
+            .arg("--key")
+            .arg(self.dir.join("center.key"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(password) = password {
+            writeln!(child.stdin.take().unwrap(), "{password}").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+}
+
 async fn call(
     center: &Arc<Center>,
     method: &str,
@@ -31,6 +86,396 @@ async fn call(
     let status = response.status();
     let data = response.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&data).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn admin_password_change_revokes_logins_but_keeps_devices() {
+    let fixture = AdminFixture::new();
+    let center = &fixture.center;
+    let (_, login) = call(
+        center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"original-password"}),
+    )
+    .await;
+    let token = login["token"].as_str().unwrap();
+    let (_, other) = call(
+        center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"other02","password":"other-password"}),
+    )
+    .await;
+    let other_token = other["token"].as_str().unwrap();
+    let (_, host) = call(center, "POST", "/v1/devices", Some(token),
+        json!({"name":"Work PC","endpoint":"wss://192.168.1.5:45902/session","fingerprint":"a".repeat(64)})).await;
+
+    let output = fixture.run(
+        &["set-password", " Operator01 ", "--password-stdin"],
+        Some("replacement-password"),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("replacement-password"));
+    assert_eq!(
+        call(center, "GET", "/v1/devices", Some(token), json!({}))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(center, "GET", "/v1/devices", Some(other_token), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            center,
+            "POST",
+            "/v1/auth/login",
+            None,
+            json!({"email":"operator01","password":"original-password"})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, updated) = call(
+        center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"replacement-password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, devices) = call(
+        center,
+        "GET",
+        "/v1/devices",
+        updated["token"].as_str(),
+        json!({}),
+    )
+    .await;
+    assert_eq!(devices, json!([{"id":host["host_id"],"name":"Work PC"}]));
+}
+
+#[tokio::test]
+async fn admin_listings_are_scoped_and_hide_secrets() {
+    let fixture = AdminFixture::new();
+    let (_, login) = call(
+        &fixture.center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"original-password"}),
+    )
+    .await;
+    let token = login["token"].as_str().unwrap();
+    let (_, host) = call(&fixture.center, "POST", "/v1/devices", Some(token),
+        json!({"name":"Work PC","endpoint":"wss://192.168.1.5:45902/session","fingerprint":"a".repeat(64)})).await;
+    let users = fixture.run(&["list-users"], None);
+    assert!(
+        users.status.success(),
+        "{}",
+        String::from_utf8_lossy(&users.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&users.stdout).unwrap(),
+        json!(["operator01", "other02"])
+    );
+    let devices = fixture.run(&["list-devices", " Operator01 "], None);
+    assert!(
+        devices.status.success(),
+        "{}",
+        String::from_utf8_lossy(&devices.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&devices.stdout).unwrap(),
+        json!([{"id":host["host_id"],"name":"Work PC"}])
+    );
+    let empty = fixture.run(&["list-devices", "other02"], None);
+    assert!(empty.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty.stdout).unwrap(),
+        json!([])
+    );
+    assert!(
+        !fixture
+            .run(&["list-devices", "missing"], None)
+            .status
+            .success()
+    );
+    for output in [&users, &devices, &empty] {
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for secret in [token, "original-password", "$argon2"] {
+                assert!(!text.contains(secret));
+            }
+            assert!(!text.contains(&format!("\"{}\"", host["code"].as_str().unwrap())));
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_remove_user_is_scoped_and_allows_clean_recreation() {
+    let fixture = AdminFixture::new();
+    let center = &fixture.center;
+    let (_, login) = call(
+        center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"original-password"}),
+    )
+    .await;
+    let token = login["token"].as_str().unwrap();
+    let (_, other) = call(
+        center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"other02","password":"other-password"}),
+    )
+    .await;
+    let other_token = other["token"].as_str().unwrap();
+    for (token, name) in [(token, "Work PC"), (other_token, "Other PC")] {
+        assert_eq!(call(center, "POST", "/v1/devices", Some(token),
+            json!({"name":name,"endpoint":"wss://192.168.1.5:45902/session","fingerprint":"a".repeat(64)})).await.0,
+            StatusCode::OK);
+    }
+    let output = fixture.run(&["remove-user", " Operator01 "], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        call(center, "GET", "/v1/devices", Some(token), json!({}))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            center,
+            "POST",
+            "/v1/auth/login",
+            None,
+            json!({"email":"operator01","password":"original-password"})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, other_devices) =
+        call(center, "GET", "/v1/devices", Some(other_token), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(other_devices[0]["name"], "Other PC");
+    let users = fixture.run(&["list-users"], None);
+    assert!(users.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&users.stdout).unwrap(),
+        json!(["other02"])
+    );
+    assert!(
+        !fixture
+            .run(&["remove-user", "operator01"], None)
+            .status
+            .success()
+    );
+    center
+        .add_user("operator01", "new-account-password")
+        .unwrap();
+    let (_, recreated) = call(
+        center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"new-account-password"}),
+    )
+    .await;
+    let (status, devices) = call(
+        center,
+        "GET",
+        "/v1/devices",
+        recreated["token"].as_str(),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(devices, json!([]));
+    assert_eq!(
+        call(center, "GET", "/v1/devices", Some(token), json!({}))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn admin_invalid_password_and_unknown_account_preserve_state() {
+    let fixture = AdminFixture::new();
+    let center = &fixture.center;
+    let (_, login) = call(
+        center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"original-password"}),
+    )
+    .await;
+    let token = login["token"].as_str().unwrap();
+    for password in [
+        String::new(),
+        "1234567".into(),
+        "x".repeat(1025),
+        "가나".into(),
+    ] {
+        let output = fixture.run(
+            &["set-password", "operator01", "--password-stdin"],
+            Some(&password),
+        );
+        assert!(!output.status.success());
+        assert_eq!(
+            call(center, "GET", "/v1/devices", Some(token), json!({}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    for account in ["missing", "bad id", ""] {
+        assert!(
+            !fixture
+                .run(
+                    &["set-password", account, "--password-stdin"],
+                    Some("replacement-password")
+                )
+                .status
+                .success()
+        );
+    }
+    assert_eq!(
+        call(
+            center,
+            "POST",
+            "/v1/auth/login",
+            None,
+            json!({"email":"operator01","password":"original-password"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let output = fixture.run(
+        &["set-password", "operator01", "--password-stdin"],
+        Some("éééé"),
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        call(
+            center,
+            "POST",
+            "/v1/auth/login",
+            None,
+            json!({"email":"operator01","password":"éééé"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+
+#[test]
+fn admin_commands_require_existing_database_and_key() {
+    let fixture = AdminFixture::new();
+    let database = fixture.dir.join("center.sqlite");
+    let key = fixture.dir.join("center.key");
+    let missing_database = fixture.dir.join("missing.sqlite");
+    let missing_key = fixture.dir.join("missing.key");
+    let commands: &[&[&str]] = &[
+        &["list-users"],
+        &["list-devices", "operator01"],
+        &["set-password", "operator01", "--password-stdin"],
+        &["remove-user", "operator01"],
+    ];
+    for args in commands {
+        for (database, key) in [(&missing_database, &key), (&database, &missing_key)] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_strokespan-center"))
+                .arg("--database")
+                .arg(database)
+                .arg("--key")
+                .arg(key)
+                .args(*args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(!missing_database.exists());
+            assert!(!missing_key.exists());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_password_reset_does_not_leave_concurrent_old_password_sessions() {
+    let fixture = AdminFixture::new();
+    let mut attempts = Vec::new();
+    for _ in 0..3 {
+        let center = Arc::clone(&fixture.center);
+        attempts.push(tokio::spawn(async move {
+            call(
+                &center,
+                "POST",
+                "/v1/auth/login",
+                None,
+                json!({"email":"operator01","password":"original-password"}),
+            )
+            .await
+        }));
+    }
+    let center = Arc::clone(&fixture.center);
+    tokio::task::spawn_blocking(move || center.set_password("operator01", "replacement-password"))
+        .await
+        .unwrap()
+        .unwrap();
+    for attempt in attempts {
+        let (status, login) = attempt.await.unwrap();
+        assert!(matches!(status, StatusCode::OK | StatusCode::UNAUTHORIZED));
+        if status == StatusCode::OK {
+            assert_eq!(
+                call(
+                    &fixture.center,
+                    "GET",
+                    "/v1/devices",
+                    login["token"].as_str(),
+                    json!({})
+                )
+                .await
+                .0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+    assert_eq!(
+        call(
+            &fixture.center,
+            "POST",
+            "/v1/auth/login",
+            None,
+            json!({"email":"operator01","password":"replacement-password"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

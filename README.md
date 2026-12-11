@@ -6,7 +6,7 @@
 
 StrokeSpan은 같은 네트워크에서 데스크톱 화면을 iPad로 복제합니다. 그림은 데스크톱 앱에서 작업하고, Apple Pencil 입력은 iPad에서 보냅니다.
 
-**Windows + iPadOS 16.5에서 화면 표시와 펜 드래그를 확인했습니다.** macOS 호스트는 CI를 통과했으며, 화면 캡처와 입력은 Mac 실기기에서 검증할 예정입니다. 계정 로그인(로그인 센터)과 Apple USB 터널 기반 유선 모드는 코드가 준비됐고 실기기 검증을 남겨 두었습니다.
+**Windows + iPadOS 16.5에서 화면 표시와 펜 드래그를 확인했습니다.** v0.1.1 인계 기록에는 계정 로그인·PC 등록·코드 교환·LAN 직접 연결 확인이 포함됩니다. macOS 호스트는 CI를 통과했으며, Mac 화면·입력과 양 OS의 USB 직결은 실기기 검증을 남겨 두었습니다. 검증 범위와 다음 작업은 [구현·검증 계획](docs/superpowers/plans/2026-12-11-roadmap-execution.md)에서 구분합니다.
 
 [릴리스 다운로드](https://github.com/organic4597/strokespan/releases) · [Windows에서 연결하기](#windows에서-연결하기) · [계정 로그인](#계정-로그인--로그인-센터) · [USB 유선 모드](#usb-유선-모드-실험적) · [iPad 앱 빌드·설치](#ipad-앱-빌드설치) · [개발 로드맵](#다음-작업) · [CI 실행 기록](https://github.com/organic4597/strokespan/actions/workflows/ci.yml)
 
@@ -18,7 +18,7 @@ StrokeSpan은 같은 네트워크에서 데스크톱 화면을 iPad로 복제합
 | 펜 주입 | `InjectSyntheticPointerInput` (필압·기울기), 검증됨 | `CGEvent` (필압만, 기울기 없음), 구현됨·미검증 |
 | 좌/우 클릭 | `SendInput` 가상 데스크톱 절대 좌표, 검증됨 | `CGEvent` 버튼 이벤트, 구현됨·미검증 |
 | 다중 모니터 | 3대 캡처 검증됨 (음수 좌표 포함) | 열거·선택 구현, 미검증 |
-| 계정 로그인·기기 코드 | 로그인 센터 + 호스트 등록 구현, 실기기 미검증 | 동일 코드 공유 |
+| 계정 로그인·기기 코드 | v0.1.1 인계상 실기기 확인 | 동일 코드 공유, 실기기 미검증 |
 | 유선 USB | Apple usbmuxd 터널 구현 (실험적) | usbmuxd 터널 구현, 미검증 |
 | 트레이 UI·QR 페어링 | 예정 | 예정 |
 
@@ -63,6 +63,23 @@ cargo run --locked -p strokespan-center -- serve 0.0.0.0:8080
 ```
 
 호스트가 출력한 6자리 코드를 iPad 앱의 **Account login** 항목에서 승인하면, iPad는 로그인 센터에서 받은 연결 티켓으로 데스크톱에 직접 접속합니다. 티켓은 단일 사용이며 연결 창은 약 90초, 세션은 1시간입니다.
+
+### 센터 계정 관리 CLI (개발 브랜치)
+
+아래 명령은 개발 브랜치에 추가됐으며 정식 v0.1.1 배포본에는 아직 포함되지 않았습니다. 관리자는 기존 DB·서명 키 경로를 지정합니다. 비밀번호는 명령 인자가 아니라 비표시 프롬프트로 입력하며, 자동 테스트에서는 `--password-stdin`을 사용할 수 있습니다.
+
+```sh
+strokespan-center --database /path/to/center.sqlite --key /path/to/center.key list-users
+strokespan-center --database /path/to/center.sqlite --key /path/to/center.key list-devices operator01
+strokespan-center --database /path/to/center.sqlite --key /path/to/center.key set-password operator01
+strokespan-center --database /path/to/center.sqlite --key /path/to/center.key remove-user operator01
+```
+
+- `list-users`는 정렬된 계정 목록, `list-devices`는 해당 계정의 기기 ID·이름을 JSON으로 출력합니다. 비밀번호·토큰·해시는 출력하지 않습니다.
+- `set-password`는 기존 로그인 세션을 무효화하고 계정·PC 등록은 보존합니다. 비밀번호는 기존과 같은 UTF-8 8~1024바이트입니다.
+- **`remove-user`는 해당 계정과 모든 PC 등록·로그인을 삭제합니다.** 없는 계정은 오류이며 다른 계정은 보존합니다.
+- 이미 열린 직접 연결·발급된 티켓이 즉시 종료되는 기능은 아닙니다. 새 관리 명령은 DB·키 경로가 없으면 파일을 자동 생성하지 않고 실패합니다.
+- 상세 정책·heartbeat 제안은 [인증·관리 CLI 설계](docs/superpowers/specs/2026-12-11-center-admin-and-windows-auth-design.md), 검증 범위는 [테스트 기록](docs/testing/center-admin-20261211.md)에 있습니다.
 
 ## USB 유선 모드 (실험적)
 
@@ -152,17 +169,18 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=1
 ```
 
-[CI](.github/workflows/ci.yml)는 Windows와 macOS에서 이 검사를 실행합니다. [릴리스 워크플로](.github/workflows/release.yml)는 `v*` 태그에서 Windows x64, macOS arm64/x64 CLI 바이너리를 패키징합니다. IPA는 위의 별도 빌드 절차를 사용합니다.
+[CI](.github/workflows/ci.yml)는 Linux·Windows·macOS에서 이 검사를 실행합니다. [릴리스 워크플로](.github/workflows/release.yml)는 `v*` 태그에서 Linux center, Windows x64, macOS arm64/x64 CLI 바이너리를 패키징합니다. IPA는 별도 빌드 절차를 사용하며 릴리스에서 이전 IPA를 해시 확인 후 이월할 수 있습니다. 새 iPad 코드가 포함된 버전은 새 IPA 빌드·설치를 별도로 검증해야 합니다.
 
 ## 다음 작업
 
-1. Windows 트레이 아이콘 + 설정 창 + 화면 오버레이 (모니터·FPS·품질·연결 상태).
-2. 인증서·토큰을 파일로 보존해 재실행 후에도 iPad가 자동 재연결.
-3. 페어링 링크 QR 코드 표시.
-4. Mac에서 화면 캡처·펜 입력과 유선/무선 연결을 실기기로 검증하고 메뉴 막대 UI와 앱 패키징 개발.
-5. iPadOS 16.5 실기기에서 계정 로그인·USB 유선 모드 검증.
-6. 운영 서버 구축: [docs/server-deployment.md](docs/server-deployment.md) 계획에 따라 센터 배포·백업·모니터링 적용.
-7. 확장(가상) 디스플레이와 외부 네트워크용 선택적 릴레이.
+1. **v0.2.0:** 영속 호스트 신원·host_token·heartbeat·refresh와 iPad 세션 복구. 최초 1회 승인 후 재등록 없는 재접속부터 완성합니다.
+2. **v0.3.0:** Windows 트레이, 로그인 창·설정·사용자 선택 자동 시작.
+3. **v0.4.0:** 통합 로그인·기기 관리, iPad 카드·HUD, Windows ↔ iPad 유·무선과 새 IPA 실기기 검증.
+4. **v0.5.0+:** 실측에 따른 전송 최적화·펜 기능·연결 개선. 가상 디스플레이와 원격 릴레이는 별도 설계·승인 후 진행합니다.
+
+작업 ID별 상태·테스트 단계·출시 조건·즉시 구현할 항목은 [로드맵별 구현·검증 계획](docs/superpowers/plans/2026-12-11-roadmap-execution.md)에 기록합니다.
+
+현재 우선순위는 **Windows 호스트·인증센터·새 IPA**입니다. Mac은 Windows의 기능·플로우·구조를 확정한 뒤 포팅·실기기 검증하며, 기존 Mac 코드·CI는 유지합니다.
 
 자세한 제품 정의는 [docs/PRODUCT.md](docs/PRODUCT.md), 전체 개발 로드맵은 [docs/ROADMAP.md](docs/ROADMAP.md), 연결·인증 구조는 [docs/connection-plan.md](docs/connection-plan.md), 운영 서버 구축 절차는 [docs/server-deployment.md](docs/server-deployment.md)를 참고하세요.
 

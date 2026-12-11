@@ -3,6 +3,18 @@
 > 기준일: 2026-12-11 · 기준 릴리스: `v0.1.1`  
 > 관련 문서: [제품 정의](PRODUCT.md) · [연결·로그인 센터 계획](connection-plan.md) · [운영 서버 구축 계획](server-deployment.md)
 
+## 실행·진행 현황
+
+목표를 작업 ID, 현재 증빙, T0~T6 테스트 단계, 버전별 출시 조건으로 나눈 문서는 [로드맵별 구현·검증 계획](superpowers/plans/2026-12-11-roadmap-execution.md)에 둡니다.
+
+- 현재 기준선: `v0.1.1` 배포. Windows/iPad 실기기 확인은 인계 기록 기준이며 Mac/USB는 검증 대기입니다.
+- 다음 작업: **Phase 1 / v0.2.0**, `P1-00` 인증·이행 계약 확정부터 시작합니다.
+- 2026-12-11 우선순위 변경: **Windows 호스트 + 인증센터 + 새 IPA**를 먼저 완성합니다. Mac은 Windows의 기능·플로우·구조를 확정한 뒤 포팅하고 실제 Mac에서 검증하며, Mac 미완료를 Windows 출시 차단 조건으로 두지 않습니다. 기존 Mac 코드·CI는 보존합니다.
+- 개발 브랜치에서 계정 관리 CLI `set-password`, `remove-user`, `list-users`, `list-devices` 구현과 Linux 회귀 테스트를 완료했습니다. 정식 릴리스·운영 반영은 아직 하지 않았습니다.
+- 진행은 **설계 / 구현 / 자동 테스트 / 실기기 / 배포**를 따로 기록합니다. CI 통과를 전체 지원 완료로 세지 않습니다.
+- IPA 이월 패키징과 새 Swift 소스 빌드는 구분합니다. iPad 코드 변경 버전은 새 IPA 빌드·설치가 출시 조건입니다.
+- 아래의 “완료”는 v0.1.x 기준 기능 상태입니다. 후속 버전 목표 또는 이번 작업의 신규 재검증 결과가 아닙니다.
+
 ---
 
 ## 1. 제품 비전과 3-티어 아키텍처
@@ -44,7 +56,7 @@ StrokeSpan은 iPad + Apple Pencil을 Windows / macOS 데스크톱의 저지연 �
 
 - **영속 호스트 신원 및 인증서 보관**
   - 호스트별 영구 장치 키(`host_secret` / TLS 키쌍 + 고정 `fingerprint`)를 로컬 보안 저장소에 보관합니다.
-  - Windows: DPAPI(`CryptProtectData`) 암호화 파일 / macOS: Keychain / Linux 테스트: `0600` 키 파일.
+  - 우선 Windows: DPAPI(`CryptProtectData`) 암호화 파일. 테스트용 키 파일은 권한 `0600`을 적용합니다. macOS Keychain 포팅은 후속 단계입니다.
 - **호스트 장치 토큰 및 자동 엔드포인트 갱신**
   - 최초 1회 로그인 + 6자리 코드 승인 시 서버가 호스트 전용 장기 `host_token`(회전·폐기 가능)을 발급합니다.
   - 이후 PC 재부팅·앱 재실행·IP 변경 시 비밀번호 재입력 없이 `POST /v1/devices/{id}/heartbeat`로 현재 LAN IPv4 후보 목록(`endpoints[]`)과 온라인 상태를 자동 갱신합니다.
@@ -54,21 +66,21 @@ StrokeSpan은 iPad + Apple Pencil을 Windows / macOS 데스크톱의 저지연 �
 - **센터 관리 CLI 보완 (운영 P0)**
   - `set-password <account>`, `remove-user <account>`, `list-users`, `list-devices` CLI 서브커맨드 추가.
 
-### Phase 2 · 데스크톱 백그라운드 트레이 / 메뉴바 앱 (Tailscale UX)
+### Phase 2 · Windows 백그라운드 트레이 앱 우선 (Tailscale UX)
 
 CLI 터미널 실행 방식을 데스크톱 상주형 GUI 앱으로 전환합니다.
 
 - **Windows 시스템 트레이 앱 (우측 하단 알림 영역)**
   - 트레이 상주 프로세스: 연결 대기 / iPad 연결됨 / 오프라인 상태별 트레이 아이콘 표시.
   - 트레이 메뉴: 로그인 상태 및 계정 표시, 6자리 최초 등록 코드 모달/복사, 모니터 선택(`Monitor 1/2/3`), FPS(`24/60`)·해상도(`max-edge`)·화질(`quality`) 전환, Windows 시작 시 자동 실행 토글, 로그 폴더 열기, 종료.
-- **macOS 메뉴 막대(Menu Bar) 앱 (우측 상단)**
+- **macOS 메뉴 막대(Menu Bar) 앱 (우측 상단, Windows 안정화 후 포팅)**
   - `.app` 번들 패키징([`StrokeSpan.icns`](../assets/StrokeSpan.icns) 적용), Dock 아이콘 숨김(`LSUIElement`) 옵션 지원.
   - 화면 기록(Screen Recording) / 손쉬운 사용(Accessibility) 권한 상태 점검 및 시스템 설정 바로가기 안내.
 - **경량 설정/로그인 창 & 웹 로그인 흐름 통합**
   - Windows·macOS 모두 첫 실행 시 로그인 센터 주소(`https://strokespan.pyochang.online` 기본값/기억)와 계정 로그인 창(또는 브라우저 로그인 페이지 승인 흐름)으로 진입합니다.
   - 초기 등록이 끝난 뒤에는 창을 닫아도 트레이/메뉴바에서 계속 대기합니다.
 
-### Phase 3 · 전 플랫폼 UI/UX 고도화 & macOS 실기기 검증
+### Phase 3 · Windows/iPad UI·USB 검증 우선, Mac은 후속 포팅
 
 - **로그인 페이지 기반 통합 인증 UX**
   - 센터 웹에 계정 로그인·기기 등록 승인 페이지(`/login`, `/pair` 등)를 제공해 Windows·macOS·iPadOS 어디서든 동일한 계정·기기 관리를 경험할 수 있게 합니다.
@@ -76,7 +88,7 @@ CLI 터미널 실행 방식을 데스크톱 상주형 GUI 앱으로 전환합니
 - **iPad 앱 UI 개편**
   - 등록된 PC 카드 그리드(Windows/Mac 아이콘, 마지막 접속 시각, LAN/USB/원격 경로 상태 표시).
   - 그리기 방해 없는 엣지 스와이프/플로팅 미니 HUD: 연결 상태(RTT ms, FPS), **Pen / Tap** 모드 전환, 화면 확대/이동 잠금, 빠른 단축키 팔레트 토글.
-- **macOS 실기기 완전 검증**
+- **macOS 실기기 완전 검증(Windows 플로우 확정 후 별도 진행)**
   - Apple Silicon / Intel Mac에서 `ScreenCaptureKit`(macOS 12.3+ 고성능 캡처) 전환 검토 및 `CGEvent` 펜 필압·틸트·클릭 실기기 검증.
 
 ### Phase 4 · 전송 성능, 펜 기능 확장 & 원격 연결 (추가 개선 백로그)
@@ -111,6 +123,7 @@ CLI 터미널 실행 방식을 데스크톱 상주형 GUI 앱으로 전환합니
 | --- | --- | --- |
 | **v0.1.x** *(현재)* | 로그인 센터 운영 + 웹 릴리즈 페이지 + 실기기 검증 | 101 서버 가동, `v0.1.1` 전 플랫폼 배포, Windows ↔ iPadOS 16.5 연결 확인 |
 | **v0.2.0** | 1회 등록 영속 신원 & 원클릭 재접속 | PC 재실행 후 코드 재입력 없이 iPad 아이콘 탭만으로 2초 내 재연결 |
-| **v0.3.0** | Windows 트레이 / macOS 메뉴바 상주 앱 | CLI 없이 트레이 아이콘으로 로그인·등록·모니터 선택·자동 실행 제어 |
-| **v0.4.0** | iPad UI 개편 + Mac/USB 실기기 완전 검증 | MacBook ↔ iPad 및 Windows ↔ iPad 유·무선 4조합 통과 |
+| **v0.3.0** | Windows 트레이 상주 앱 | CLI 없이 트레이 아이콘으로 로그인·등록·모니터 선택·자동 실행 제어 |
+| **v0.4.0** | Windows/iPad UI 개편 + Windows USB 실기기 검증 | Windows ↔ iPad 유·무선 검증과 새 IPA 설치 통과 |
+| **Mac 후속 포팅** | 확정된 Windows 기능·플로우 이식 | MacBook ↔ iPad 유·무선과 메뉴바·권한을 실제 Mac에서 검증. 최종 목표는 4조합 지원 |
 | **v0.5.0+** | 부분 전송/하드웨어 코덱·퀵 단축키·선택적 원격 릴레이 | 지연 p95 개선 측정, 외부망 원격 연결 검증 |
