@@ -8,6 +8,7 @@
 - 공개 주소: `https://strokespan.pyochang.online`. Cloudflare 원격 관리 Tunnel → nginx `127.0.0.1:45901` → center `127.0.0.1:45900`. 별도 80/443 인바운드 개방·Caddy 설치·Tunnel 재시작을 요구하지 않습니다.
 - 현재 다운로드 화면은 `/`, `/releases`, 상태 확인은 `/healthz`입니다. 인증 API만 있던 초기 버전과 구분합니다.
 - 배포는 검증된 정식 GitHub Release의 출처·CI·해시를 확인하고 재빌드 없이 적용합니다. 운영 소스 직접 수정·서버 직접 빌드는 하지 않습니다.
+- 다운로드 카탈로그는 101의 `strokespan-release-sync.timer`가 10분마다 최신 게시 릴리스를 확인해 `SHA256SUMS.txt` 검증 후 `/var/lib/strokespan/releases`를 교체합니다. 페이지 요약은 GitHub 릴리스 제목을 사용하며, 센터 바이너리는 자동 교체하지 않습니다. 배포 기록은 `docs/deployments/`에 남깁니다.
 - DB·서명 키·계정·세션·설정을 보존합니다. 백업은 `/srv/nas/wd-1tb/service-backups/strokespan-center/latest`의 최신 정상 복구 세트 정책을 따릅니다. 쓰기 전 실제 마운트·여유 공간을 확인합니다.
 - 아래의 운영 DB SQL·복원·키 교체 예시는 현재 상태에 적용을 승인한 명령이 아닙니다. 후속 스키마 도입 전 [구현·검증 계획](superpowers/plans/2026-12-11-roadmap-execution.md)의 T5 이행·복구 검증과 호스트 규약을 우선합니다.
 
