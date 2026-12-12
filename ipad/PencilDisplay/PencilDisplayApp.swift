@@ -21,7 +21,6 @@ private struct DisplayScreen: View {
     @State private var heldFrame: UIImage?
     @State private var linkText = ""
     @State private var showManualLAN = false
-    @State private var showUSB = false
     @State private var hostPendingDelete: RegisteredHost?
     @State private var didAutoConnect = false
 
@@ -201,12 +200,17 @@ private struct DisplayScreen: View {
                     .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                 }
 
-                // Primary flow: Account login & managed PC list
-                centerEntry
+                // Unified Connection Cards: USB Wired + Wireless (Wi-Fi)
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Connections · USB & Wi-Fi")
+                        .font(.headline)
+                    usbCard
+                    centerEntry
+                }
 
                 Divider()
 
-                // Secondary flows preserved without cluttering the primary home
+                // Secondary fallback: manual LAN pairing link
                 DisclosureGroup("Manual LAN pairing link", isExpanded: $showManualLAN) {
                     VStack(alignment: .leading, spacing: 14) {
                         if connection.hasSavedLink {
@@ -221,75 +225,6 @@ private struct DisplayScreen: View {
                             .frame(minHeight: 44)
                         }
                         linkEntry
-                    }
-                    .padding(.top, 12)
-                }
-
-                DisclosureGroup("USB cable · direct V2", isExpanded: $showUSB) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Connect a data cable and trust this computer if prompted. Tap Listen over USB, then enter the 6-digit USB code in Windows StrokeSpan Host. Registered PCs can reconnect directly without a new code.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        Text(usb.status).font(.footnote)
-                        if usb.listening {
-                            if !usb.code.isEmpty {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("USB 6-digit pairing code (separate from wireless PC approval)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text(usb.code)
-                                        .font(.title2.monospacedDigit().bold())
-                                        .textSelection(.enabled)
-                                    if let expiresAt = usb.codeExpiresAt {
-                                        Text("Expires at \(expiresAt.formatted(date: .omitted, time: .shortened)) · single-use")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                            } else {
-                                Text("No active 6-digit code. Already-registered PCs can still reconnect, or issue a fresh code for a new PC.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            HStack(spacing: 12) {
-                                Button("New 6-digit code") { usb.reissueCode() }
-                                    .buttonStyle(.bordered)
-                                    .frame(minHeight: 44)
-                                Button("Stop USB listener") { usb.stop() }
-                                    .buttonStyle(.bordered)
-                                    .frame(minHeight: 44)
-                            }
-                        } else {
-                            Button("Listen over USB") {
-                                connection.disconnect()
-                                heldFrame = nil
-                                didAutoConnect = true
-                                usb.start()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .frame(minHeight: 44)
-                        }
-
-                        if !usb.pairedIDs.isEmpty {
-                            Divider()
-                            Text("Registered USB PCs (\(usb.pairedIDs.count))")
-                                .font(.caption.bold())
-                                .foregroundStyle(.secondary)
-                            ForEach(usb.pairedIDs, id: \.self) { pairingID in
-                                HStack {
-                                    Text(String(pairingID.prefix(12)) + "…")
-                                        .font(.caption.monospaced())
-                                    Spacer()
-                                    Button("Revoke", role: .destructive) {
-                                        usb.revokePairing(pairingID)
-                                    }
-                                    .font(.caption)
-                                }
-                            }
-                        }
                     }
                     .padding(.top, 12)
                 }
@@ -400,6 +335,99 @@ private struct DisplayScreen: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private var usbCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                Label("USB Wired", systemImage: "cable.connector")
+                    .font(.headline)
+                Spacer()
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(usb.active ? Color.green : (usb.listening ? Color.blue : Color.secondary.opacity(0.5)))
+                        .frame(width: 8, height: 8)
+                    Text(usb.active ? "Connected" : (usb.listening ? "Listening" : "Off"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(usb.active ? .green : (usb.listening ? .blue : .secondary))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(.thinMaterial, in: Capsule())
+            }
+
+            Text(usb.status)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if usb.listening {
+                if !usb.code.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("USB 6-digit pairing code (separate from Wi-Fi PC approval)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(usb.code)
+                            .font(.title2.monospacedDigit().bold())
+                            .textSelection(.enabled)
+                        if let expiresAt = usb.codeExpiresAt {
+                            Text("Expires at \(expiresAt.formatted(date: .omitted, time: .shortened)) · single-use")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                } else {
+                    Text("Registered PCs can reconnect directly over USB, or tap New 6-digit code for a new PC.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 10) {
+                    Button("New 6-digit code") { usb.reissueCode() }
+                        .buttonStyle(.bordered)
+                        .frame(minHeight: 44)
+                    Button("Stop USB") { usb.stop() }
+                        .buttonStyle(.bordered)
+                        .frame(minHeight: 44)
+                }
+            } else {
+                Button {
+                    connection.disconnect()
+                    heldFrame = nil
+                    didAutoConnect = true
+                    usb.start()
+                } label: {
+                    Label("Listen over USB", systemImage: "cable.connector")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .frame(minHeight: 44)
+            }
+
+            if !usb.pairedIDs.isEmpty {
+                Divider()
+                Text("Registered USB PCs (\(usb.pairedIDs.count))")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                ForEach(usb.pairedIDs, id: \.self) { pairingID in
+                    HStack {
+                        Label(String(pairingID.prefix(12)) + "…", systemImage: "desktopcomputer")
+                            .font(.caption.monospaced())
+                        Spacer()
+                        Button("Revoke", role: .destructive) {
+                            usb.revokePairing(pairingID)
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var centerEntry: some View {
@@ -566,7 +594,7 @@ private struct DisplayScreen: View {
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(host.name)
+                        Label(host.name, systemImage: "wifi")
                             .font(.headline)
                             .lineLimit(1)
                         Spacer(minLength: 4)
