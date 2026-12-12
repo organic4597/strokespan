@@ -9,6 +9,7 @@ fn sample(phase: PenPhase) -> PenSample {
         tilt_x: -25.0,
         tilt_y: 20.0,
         click: None,
+        scroll_y: None,
     }
 }
 
@@ -76,4 +77,36 @@ fn mouse_drag_tracks_lifecycle_and_releases_on_disconnect() {
     assert_eq!(released.len(), 1);
     assert_eq!(released[0].phase, PenPhase::Up);
     assert_eq!(released[0].click, Some(ClickButton::Drag));
+}
+
+#[test]
+fn smart_stroke_tracks_lifecycle_and_scroll_maps_wheel_units() {
+    let display = DisplayRect::new(0, 0, 1920, 1080).unwrap();
+    let mut stroke = Stroke::default();
+    let down: PenSample = serde_json::from_str(
+        r#"{"phase":"down","x":0.3,"y":0.4,"pressure":0.7,"tilt_x":5.0,"tilt_y":-5.0,"click":"smart"}"#,
+    )
+    .unwrap();
+    let scroll: PenSample = serde_json::from_str(
+        r#"{"phase":"move","x":0.5,"y":0.5,"pressure":0.0,"tilt_x":0.0,"tilt_y":0.0,"click":"scroll","scroll_y":1.5}"#,
+    )
+    .unwrap();
+    let bad_scroll: PenSample = serde_json::from_str(
+        r#"{"phase":"move","x":0.5,"y":0.5,"pressure":0.0,"tilt_x":0.0,"tilt_y":0.0,"click":"scroll","scroll_y":99.0}"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        stroke.accept(down, display).unwrap().click,
+        Some(ClickButton::Smart)
+    );
+    let sc = stroke.accept(scroll, display).unwrap();
+    assert_eq!(sc.click, Some(ClickButton::Scroll));
+    assert_eq!(sc.scroll_y, 180);
+    assert!(bad_scroll.to_pixels(display).is_none());
+
+    let released = stroke.release_all();
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].click, Some(ClickButton::Smart));
+    assert_eq!(released[0].phase, PenPhase::Up);
 }

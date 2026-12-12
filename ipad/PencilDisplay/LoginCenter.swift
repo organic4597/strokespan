@@ -32,6 +32,11 @@ enum SecretStore {
     }
 }
 
+struct AvailableUpdate: Equatable {
+    let version: String
+    let installURL: URL?
+}
+
 @MainActor
 final class LoginCenter: ObservableObject {
     static let defaultOrigin = "https://strokespan.pyochang.online"
@@ -47,6 +52,7 @@ final class LoginCenter: ObservableObject {
     @Published private(set) var signedIn = false
     @Published private(set) var signedInAccount = ""
     @Published private(set) var signedInOrigin = ""
+    @Published private(set) var availableUpdate: AvailableUpdate?
 
     private let engine: CenterSessionEngine
     private var autoRefreshTask: Task<Void, Never>?
@@ -226,5 +232,35 @@ final class LoginCenter: ObservableObject {
         password = ""
         error = nil
         refreshFailed = false
+    }
+
+    /// Checks `<origin>/api/releases/latest` for a newer TrollStore IPA without blocking login.
+    func checkForUpdates() async {
+        let candidateOrigin = signedInOrigin.isEmpty ? address : signedInOrigin
+        guard let normalized = try? validateCenterOrigin(candidateOrigin),
+              let url = URL(string: normalized + "/api/releases/latest") else { return }
+        struct Manifest: Decodable {
+            struct Asset: Decodable {
+                let id: String
+                let available: Bool
+                let install_url: String?
+            }
+            let version: String
+            let assets: [Asset]
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { return }
+        let currentShort = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
+        let remoteClean = manifest.version.hasPrefix("v") ? String(manifest.version.dropFirst()) : manifest.version
+        guard !remoteClean.isEmpty, remoteClean != currentShort, !remoteClean.hasPrefix(currentShort + "-") else {
+            availableUpdate = nil
+            return
+        }
+        let ipa = manifest.assets.first(where: { $0.id == "ipad" && $0.available })
+        let installURL = ipa?.install_url.flatMap(URL.init(string:)) ?? URL(string: normalized)
+        availableUpdate = AvailableUpdate(version: manifest.version, installURL: installURL)
     }
 }

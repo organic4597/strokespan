@@ -2,29 +2,49 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-struct PencilSurface: UIViewRepresentable {
+struct PencilSurface: UIViewControllerRepresentable {
     let frame: UIImage
     let mode: InputMode
     let send: (PenSample) -> Void
+    let onCycleMode: () -> Void
 
-    func makeUIView(context: Context) -> PencilView {
-        PencilView()
+    func makeUIViewController(context: Context) -> PencilSurfaceController {
+        PencilSurfaceController()
     }
 
-    func updateUIView(_ view: PencilView, context: Context) {
-        view.imageView.image = frame
-        view.send = send
-        view.mode = mode
+    func updateUIViewController(_ controller: PencilSurfaceController, context: Context) {
+        controller.pencilView.imageView.image = frame
+        controller.pencilView.send = send
+        controller.pencilView.onCycleMode = onCycleMode
+        controller.pencilView.mode = mode
     }
 }
 
-final class PencilView: UIView, UIScribbleInteractionDelegate {
+/// Defers all 4 iPadOS screen-edge system gestures so a resting wrist/palm
+/// never accidentally swipes out of the drawing canvas.
+final class PencilSurfaceController: UIViewController {
+    let pencilView = PencilView()
+
+    override func loadView() {
+        view = pencilView
+    }
+
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        .all
+    }
+}
+
+final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
     let imageView = UIImageView()
     var send: ((PenSample) -> Void)?
+    var onCycleMode: (() -> Void)?
 
-    /// Switching to `.pen` removes the finger recognizers entirely, so a palm
-    /// resting on the screen cannot produce a click.
-    var mode: InputMode = .pen {
+    /// Palm rejection thresholds: ignore wide palm contacts (>28pt) and
+    /// suppress finger gestures for 1.2s after Apple Pencil activity.
+    private let maxFingerRadius: CGFloat = 28.0
+    private let writingGuardSeconds: TimeInterval = 1.2
+
+    var mode: InputMode = .smart {
         didSet {
             guard mode != oldValue else { return }
             releasePencil()
@@ -37,26 +57,20 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
     private var activePencil: UITouch?
     private var lastPoint: PenSample?
     private var lastFingerDragPoint: PenSample?
+    private var lastPencilActivity: TimeInterval = 0
+    private var lastScrollTranslationY: CGFloat = 0
     private var pointerPosition: CGPoint?
     private var pointerHideWorkItem: DispatchWorkItem?
 
     private let pointer = UIView()
     private let pointerDiameter: CGFloat = 18
 
-    private lazy var dragGesture: UIPanGestureRecognizer = {
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleFingerDrag(_:)))
-        pan.minimumNumberOfTouches = 1
-        pan.maximumNumberOfTouches = 1
-        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        pan.cancelsTouchesInView = false
-        return pan
-    }()
-
     private lazy var singleTap: UITapGestureRecognizer = {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
         tap.numberOfTouchesRequired = 1
         tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         tap.cancelsTouchesInView = false
+        tap.delegate = self
         return tap
     }()
 
@@ -65,39 +79,91 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
         tap.numberOfTouchesRequired = 2
         tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         tap.cancelsTouchesInView = false
+        tap.delegate = self
         return tap
+    }()
+
+    private lazy var dragGesture: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleFingerDrag(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        pan.cancelsTouchesInView = false
+        pan.delegate = self
+        return pan
+    }()
+
+    /// Two-finger vertical drag sends mouse wheel scroll in ALL modes (Smart, Pen, Mouse).
+    private lazy var scrollGesture: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerScroll(_:)))
+        pan.minimumNumberOfTouches = 2
+        pan.maximumNumberOfTouches = 2
+        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        pan.cancelsTouchesInView = false
+        pan.delegate = self
+        return pan
     }()
 
     init() {
         super.init(frame: .zero)
         backgroundColor = .black
         isMultipleTouchEnabled = true
+
         imageView.contentMode = .scaleAspectFit
-        imageView.isUserInteractionEnabled = false
+        imageView.backgroundColor = .black
         addSubview(imageView)
 
-        pointer.frame = CGRect(
-            origin: .zero, size: CGSize(width: pointerDiameter, height: pointerDiameter)
-        )
+        pointer.frame = CGRect(x: 0, y: 0, width: pointerDiameter, height: pointerDiameter)
         pointer.layer.cornerRadius = pointerDiameter / 2
-        pointer.layer.borderWidth = 1.5
+        pointer.layer.borderWidth = 2
         pointer.layer.borderColor = UIColor.white.withAlphaComponent(0.9).cgColor
-        pointer.backgroundColor = UIColor.black.withAlphaComponent(0.25)
-        pointer.layer.shadowColor = UIColor.black.cgColor
-        pointer.layer.shadowOpacity = 0.6
-        pointer.layer.shadowRadius = 2
-        pointer.layer.shadowOffset = .zero
-        pointer.isUserInteractionEnabled = false
+        pointer.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.28)
         pointer.isHidden = true
+        pointer.isUserInteractionEnabled = false
         addSubview(pointer)
 
-        addInteraction(UIScribbleInteraction(delegate: self))
+        let scribble = UIScribbleInteraction(delegate: self)
+        addInteraction(scribble)
+
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = self
+        addInteraction(pencilInteraction)
+
+        addGestureRecognizer(scrollGesture)
+        updateFingerRecognizers()
+
         isAccessibilityElement = true
-        accessibilityLabel = "Windows drawing display"
+        accessibilityLabel = "Desktop drawing display"
     }
 
     func scribbleInteraction(
         _ interaction: UIScribbleInteraction, shouldBeginAt location: CGPoint
+    ) -> Bool {
+        false
+    }
+
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        onCycleMode?()
+    }
+
+    // MARK: - Palm Rejection (Radius + Writing Guard)
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard touch.type == .direct else { return false }
+        if activePencil != nil { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastPencilActivity < writingGuardSeconds {
+            return false
+        }
+        if touch.majorRadius > maxFingerRadius {
+            return false
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         false
     }
@@ -108,7 +174,10 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if imageView.frame != bounds { releasePencil() }
+        if imageView.frame != bounds {
+            releasePencil()
+            releaseFingerDrag()
+        }
         imageView.frame = bounds
     }
 
@@ -119,17 +188,20 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
         else { return }
         let region = imageRegion
         guard !region.isEmpty, region.contains(touch.location(in: self)) else { return }
+        lastPencilActivity = ProcessInfo.processInfo.systemUptime
         activePencil = touch
         publish(touch, phase: .down)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = activePencil, touches.contains(touch) else { return }
+        lastPencilActivity = ProcessInfo.processInfo.systemUptime
         publish(touch, phase: .move)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = activePencil, touches.contains(touch) else { return }
+        lastPencilActivity = ProcessInfo.processInfo.systemUptime
         publish(touch, phase: .up)
         activePencil = nil
         lastPoint = nil
@@ -156,15 +228,22 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
         let horizontal = cos(altitude)
         let vertical = sin(altitude)
         let pressure = touch.maximumPossibleForce > 0 ? touch.force / touch.maximumPossibleForce : 0
-        let isMouseMode = mode == .tap
+
+        let clickKind: PenSample.Click? = switch mode {
+        case .smart: .smart
+        case .pen: nil
+        case .tap: .drag
+        }
+        let isMouseOnly = mode == .tap
+
         let point = PenSample(
             phase: phase,
             x: unit((location.x - region.minX) / region.width),
             y: unit((location.y - region.minY) / region.height),
-            pressure: (phase == .up || isMouseMode) ? 0 : unit(pressure),
-            tilt_x: isMouseMode ? 0 : clampTilt(atan2(Double(direction.dx) * horizontal, vertical) * 180 / .pi),
-            tilt_y: isMouseMode ? 0 : clampTilt(atan2(Double(direction.dy) * horizontal, vertical) * 180 / .pi),
-            click: isMouseMode ? .drag : nil
+            pressure: (phase == .up || isMouseOnly) ? 0 : unit(pressure),
+            tilt_x: isMouseOnly ? 0 : clampTilt(atan2(Double(direction.dx) * horizontal, vertical) * 180 / .pi),
+            tilt_y: isMouseOnly ? 0 : clampTilt(atan2(Double(direction.dy) * horizontal, vertical) * 180 / .pi),
+            click: clickKind
         )
         lastPoint = point
         send?(point)
@@ -178,10 +257,10 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
         }
         activePencil = nil
         lastPoint = nil
-        pointer.isHidden = true
+        hidePointerNow()
     }
 
-    // MARK: - Tap input
+    // MARK: - Pointer indicator
 
     private func showPointer(at location: CGPoint, autoHide: Bool) {
         pointerHideWorkItem?.cancel()
@@ -204,9 +283,11 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
         pointer.isHidden = true
     }
 
+    // MARK: - Finger gestures (Mouse mode + 2-finger scroll in all modes)
+
     private func updateFingerRecognizers() {
-        let recognizers: [UIGestureRecognizer] = [singleTap, doubleTap, dragGesture]
-        for recognizer in recognizers {
+        let mouseRecognizers: [UIGestureRecognizer] = [singleTap, doubleTap, dragGesture]
+        for recognizer in mouseRecognizers {
             if mode == .tap {
                 addGestureRecognizer(recognizer)
             } else {
@@ -221,6 +302,41 @@ final class PencilView: UIView, UIScribbleInteractionDelegate {
 
     @objc private func handleTwoFingerTap(_ gesture: UITapGestureRecognizer) {
         click(.right, at: gesture.location(in: self))
+    }
+
+    @objc private func handleTwoFingerScroll(_ gesture: UIPanGestureRecognizer) {
+        guard activePencil == nil else { return }
+        let region = imageRegion
+        guard !region.isEmpty else { return }
+        let location = gesture.location(in: self)
+
+        switch gesture.state {
+        case .began:
+            lastScrollTranslationY = 0
+        case .changed:
+            let translationY = gesture.translation(in: self).y
+            let deltaPt = translationY - lastScrollTranslationY
+            guard abs(deltaPt) >= 6 else { return }
+            lastScrollTranslationY = translationY
+            // Natural-feeling scroll: dragging two fingers down scrolls page up (+wheel)
+            let notches = max(-10.0, min(10.0, Double(deltaPt) / 28.0))
+            send?(
+                PenSample(
+                    phase: .move,
+                    x: unit((location.x - region.minX) / region.width),
+                    y: unit((location.y - region.minY) / region.height),
+                    pressure: 0,
+                    tilt_x: 0,
+                    tilt_y: 0,
+                    click: .scroll,
+                    scroll_y: notches
+                )
+            )
+        case .ended, .cancelled, .failed:
+            lastScrollTranslationY = 0
+        default:
+            break
+        }
     }
 
     @objc private func handleFingerDrag(_ gesture: UIPanGestureRecognizer) {

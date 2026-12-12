@@ -80,6 +80,12 @@ unsafe extern "C" {
     fn CGContextSetInterpolationQuality(context: CGContextRef, quality: u32);
     fn CGContextDrawImage(context: CGContextRef, rect: CGRect, image: CGImageRef);
     fn CGContextRelease(context: CGContextRef);
+    fn CGEventCreateScrollWheelEvent(
+        source: *mut c_void,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+    ) -> *mut c_void;
     fn CGEventCreateMouseEvent(
         source: *mut c_void,
         mouse_type: u32,
@@ -308,6 +314,22 @@ impl PenDevice {
                     PenPhase::Move => return post(LEFT_DRAGGED, LEFT_BUTTON, point, None),
                     PenPhase::Up => return post(LEFT_UP, LEFT_BUTTON, point, None),
                 },
+                ClickButton::Smart => {
+                    // Fall through to standard CGEvent pressure-capable mouse/pen injection.
+                }
+                ClickButton::Scroll => {
+                    post(MOUSE_MOVED, LEFT_BUTTON, point, None)?;
+                    // kCGScrollEventUnitPixel = 0
+                    let event = unsafe {
+                        CGEventCreateScrollWheelEvent(null_mut(), 0, 1, pen.scroll_y / 3)
+                    };
+                    ensure!(!event.is_null(), "create macOS scroll wheel event");
+                    unsafe {
+                        CGEventPost(0, event);
+                        CFRelease(event);
+                    }
+                    return Ok(());
+                }
             }
         }
 

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
@@ -8,12 +9,15 @@ use anyhow::{Context, Result, ensure};
 
 use super::Monitor;
 use jpeg_encoder::{ColorType, Encoder};
-use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW,
     HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
     SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
@@ -25,7 +29,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEINPUT, SendInput,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_CHANGE_FIRSTBUTTON_DOWN, POINTER_CHANGE_FIRSTBUTTON_UP,
@@ -33,8 +37,9 @@ use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, MONITORINFOF_PRIMARY, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y,
-    PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, MONITORINFOF_PRIMARY,
+    PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 pub fn initialize() -> Result<()> {
@@ -239,19 +244,36 @@ impl Drop for CaptureSurface {
     }
 }
 
-pub struct PenDevice(HSYNTHETICPOINTERDEVICE);
+pub struct PenDevice {
+    handle: HSYNTHETICPOINTERDEVICE,
+    smart_as_pen: Cell<bool>,
+}
 
 impl PenDevice {
     pub fn new() -> Result<Self> {
-        Ok(Self(
-            non_null(unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE) })
-                .context("create Windows pen device")?,
-        ))
+        Ok(Self {
+            handle: non_null(unsafe {
+                CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE)
+            })
+            .context("create Windows pen device")?,
+            smart_as_pen: Cell::new(false),
+        })
     }
 
     pub fn inject(&self, pen: PixelPen) -> Result<()> {
         if let Some(button) = pen.click {
-            return click(pen.x, pen.y, button, pen.phase);
+            match button {
+                ClickButton::Smart => {
+                    if pen.phase == PenPhase::Down {
+                        self.smart_as_pen.set(is_foreground_drawing_app());
+                    }
+                    if !self.smart_as_pen.get() {
+                        return click(pen.x, pen.y, ClickButton::Drag, pen.phase, 0);
+                    }
+                    // Fall through to native WM_POINTER pen injection for drawing apps.
+                }
+                other => return click(pen.x, pen.y, other, pen.phase, pen.scroll_y),
+            }
         }
         let contact = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON;
         let (flags, button) = match pen.phase {
@@ -297,14 +319,14 @@ impl PenDevice {
                 },
             },
         };
-        check(unsafe { InjectSyntheticPointerInput(self.0, &input, 1) })
+        check(unsafe { InjectSyntheticPointerInput(self.handle, &input, 1) })
             .context("send pen input to Windows")
     }
 }
 
 impl Drop for PenDevice {
     fn drop(&mut self) {
-        unsafe { DestroySyntheticPointerDevice(self.0) };
+        unsafe { DestroySyntheticPointerDevice(self.handle) };
     }
 }
 
@@ -314,7 +336,66 @@ impl Drop for PenDevice {
 /// Absolute mouse coordinates are normalized to 0..=65535 across the whole
 /// virtual desktop, so monitors with negative origins need
 /// `MOUSEEVENTF_VIRTUALDESK` and the virtual-screen metrics.
-fn click(x: i32, y: i32, button: ClickButton, phase: PenPhase) -> Result<()> {
+fn is_foreground_drawing_app() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 {
+        return false;
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(process) };
+    if ok == 0 || len == 0 {
+        return false;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let exe = full
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        exe.as_str(),
+        "photoshop.exe"
+            | "krita.exe"
+            | "clipstudiopaint.exe"
+            | "sai.exe"
+            | "sai2.exe"
+            | "mspaint.exe"
+            | "onenote.exe"
+            | "onenoteim.exe"
+            | "blender.exe"
+            | "illustrator.exe"
+            | "medibangpaintpro.exe"
+            | "firealpaca.exe"
+            | "rebelle.exe"
+            | "affinityphoto.exe"
+            | "affinityphoto2.exe"
+            | "affinitydesigner.exe"
+            | "affinitydesigner2.exe"
+            | "drawboardpdf.exe"
+            | "whiteboard.exe"
+            | "sketchbook.exe"
+            | "corelpainter.exe"
+            | "gimp-2.10.exe"
+            | "gimp-3.0.exe"
+            | "inkscape.exe"
+            | "opencanvas.exe"
+            | "storyboardpro.exe"
+            | "zbrush.exe"
+    )
+}
+
+fn click(x: i32, y: i32, button: ClickButton, phase: PenPhase, scroll_y: i32) -> Result<()> {
     let (origin_x, origin_y) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -352,18 +433,28 @@ fn click(x: i32, y: i32, button: ClickButton, phase: PenPhase) -> Result<()> {
             position | MOUSEEVENTF_RIGHTDOWN,
             position | MOUSEEVENTF_RIGHTUP,
         ],
-        (ClickButton::Drag, PenPhase::Down) => &[position, position | MOUSEEVENTF_LEFTDOWN],
-        (ClickButton::Drag, PenPhase::Move) => &[position],
-        (ClickButton::Drag, PenPhase::Up) => &[position, position | MOUSEEVENTF_LEFTUP],
+        (ClickButton::Drag | ClickButton::Smart, PenPhase::Down) => {
+            &[position, position | MOUSEEVENTF_LEFTDOWN]
+        }
+        (ClickButton::Drag | ClickButton::Smart, PenPhase::Move) => &[position],
+        (ClickButton::Drag | ClickButton::Smart, PenPhase::Up) => {
+            &[position, position | MOUSEEVENTF_LEFTUP]
+        }
+        (ClickButton::Scroll, _) => &[position, position | MOUSEEVENTF_WHEEL],
     };
     for &flags in sequence {
+        let wheel_data = if flags & MOUSEEVENTF_WHEEL != 0 {
+            scroll_y as u32
+        } else {
+            0
+        };
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
                     dx: absolute_x,
                     dy: absolute_y,
-                    mouseData: 0,
+                    mouseData: wheel_data,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,

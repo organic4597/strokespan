@@ -6,7 +6,7 @@ import UIKit
 
 struct PenSample: Encodable {
     enum Phase: String, Encodable { case down, move, up }
-    enum Click: String, Encodable { case left, right, drag }
+    enum Click: String, Encodable { case left, right, drag, smart, scroll }
 
     var phase: Phase
     let x: Double
@@ -14,8 +14,10 @@ struct PenSample: Encodable {
     var pressure: Double
     let tilt_x: Double
     let tilt_y: Double
-    /// Present only for discrete clicks; `nil` is omitted by the encoder.
+    /// Present for clicks, drag, smart auto-switch strokes, or wheel scroll.
     var click: Click? = nil
+    /// Vertical wheel scroll notches (+ up, - down) for `.scroll`.
+    var scroll_y: Double? = nil
 }
 
 /// Which input the screen accepts.
@@ -24,6 +26,7 @@ struct PenSample: Encodable {
 /// draws cannot also press buttons, and a finger that presses buttons cannot
 /// stay out of the way of a resting palm.
 enum InputMode: String, CaseIterable, Identifiable {
+    case smart
     case pen
     case tap
 
@@ -31,6 +34,7 @@ enum InputMode: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .smart: "Smart"
         case .pen: "Pen"
         case .tap: "Mouse"
         }
@@ -38,6 +42,7 @@ enum InputMode: String, CaseIterable, Identifiable {
 
     var symbol: String {
         switch self {
+        case .smart: "wand.and.stars"
         case .pen: "pencil.tip"
         case .tap: "hand.tap"
         }
@@ -45,8 +50,17 @@ enum InputMode: String, CaseIterable, Identifiable {
 
     var summary: String {
         switch self {
-        case .pen: "Pen draws. Fingers are ignored."
-        case .tap: "Mouse mode: drag to select text, tap to click, 2-finger tap to right-click."
+        case .smart: "Smart: Mouse in browsers/apps, Pen in drawing apps. 2-finger drag scrolls."
+        case .pen: "Pen draws with pressure. 2-finger drag scrolls; palm ignored."
+        case .tap: "Mouse: drag selects text, 1-tap clicks, 2-finger drag scrolls."
+        }
+    }
+
+    var nextMode: InputMode {
+        switch self {
+        case .smart: .pen
+        case .pen: .tap
+        case .tap: .smart
         }
     }
 }
@@ -133,7 +147,17 @@ final class DisplayConnection: ObservableObject {
 
     func send(_ sample: PenSample) {
         guard status == .streaming, let socket else { return }
-        if (sample.click == nil || sample.click == .drag), sample.phase == .move {
+        if sample.click == .scroll {
+            if pending.last?.click == .scroll, let prev = pending.last?.scroll_y, let cur = sample.scroll_y {
+                let merged = max(-18.0, min(18.0, prev + cur))
+                pending[pending.count - 1] = PenSample(
+                    phase: .move, x: sample.x, y: sample.y,
+                    pressure: 0, tilt_x: 0, tilt_y: 0, click: .scroll, scroll_y: merged
+                )
+            } else if pending.count < 128 {
+                pending.append(sample)
+            }
+        } else if (sample.click == nil || sample.click == .drag || sample.click == .smart), sample.phase == .move {
             if pending.last?.phase == .move && pending.last?.click == sample.click {
                 pending[pending.count - 1] = sample
             } else if pending.count < 128 {

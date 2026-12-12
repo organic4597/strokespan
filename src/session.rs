@@ -493,7 +493,12 @@ pub(crate) async fn queue_sample(
     if sample.to_pixels(display).is_none() {
         return false;
     }
-    if matches!(sample.click, None | Some(ClickButton::Drag)) && sample.phase == PenPhase::Move {
+    if (matches!(
+        sample.click,
+        None | Some(ClickButton::Drag | ClickButton::Smart)
+    ) && sample.phase == PenPhase::Move)
+        || matches!(sample.click, Some(ClickButton::Scroll))
+    {
         return matches!(
             input.try_send(sample),
             Ok(()) | Err(mpsc::error::TrySendError::Full(_))
@@ -519,6 +524,7 @@ async fn saturated_queue_only_skips_motion() {
         tilt_x: 0.0,
         tilt_y: 0.0,
         click: Some(ClickButton::Drag),
+        scroll_y: None,
     };
     assert!(queue_sample(&tx, sample, display).await);
     sample.phase = PenPhase::Move;

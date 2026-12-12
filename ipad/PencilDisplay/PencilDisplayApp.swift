@@ -12,10 +12,12 @@ struct PencilDisplayApp: App {
 
 private struct DisplayScreen: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @StateObject private var connection = DisplayConnection()
     @StateObject private var center = LoginCenter()
     @StateObject private var usb = USBConnection()
-    @State private var mode: InputMode = .pen
+    @AppStorage("inputMode") private var mode: InputMode = .smart
+    @State private var barCollapsed = false
     @State private var heldFrame: UIImage?
     @State private var linkText = ""
     @State private var showManualLAN = false
@@ -47,7 +49,7 @@ private struct DisplayScreen: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                Task { await center.restore() }
+                Task { await center.restore(); await center.checkForUpdates() }
                 return
             }
             guard phase == .background else { return }
@@ -62,38 +64,70 @@ private struct DisplayScreen: View {
 
     private func stream(_ frame: UIImage) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                Text(mode.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                Picker("Input mode", selection: $mode) {
-                    ForEach(InputMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+            if !barCollapsed {
+                HStack(spacing: 12) {
+                    Text(mode.summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Picker("Input mode", selection: $mode) {
+                        ForEach(InputMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .controlSize(.large)
+                    .frame(width: 220)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { barCollapsed = true }
+                    } label: {
+                        Image(systemName: "chevron.up.circle")
+                            .font(.title3)
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Hide toolbar")
+                    Button {
+                        heldFrame = nil
+                        connection.disconnect()
+                        usb.stop()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Disconnect")
                 }
-                .pickerStyle(.segmented)
-                .controlSize(.large)
-                .frame(width: 180)
-                Button {
-                    heldFrame = nil
-                    connection.disconnect()
-                    usb.stop()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Disconnect")
+                .padding(.horizontal, 16)
+                .frame(height: 52)
+                .background(.bar)
             }
-            .padding(.horizontal, 16)
-            .frame(height: 52)
-            .background(.bar)
 
-            PencilSurface(frame: frame, mode: mode, send: { sample in
-                if usb.active { usb.send(sample) } else { connection.send(sample) }
-            })
+            PencilSurface(
+                frame: frame,
+                mode: mode,
+                send: { sample in
+                    if usb.active { usb.send(sample) } else { connection.send(sample) }
+                },
+                onCycleMode: {
+                    mode = mode.nextMode
+                }
+            )
+            .overlay(alignment: .topTrailing) {
+                if barCollapsed {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { barCollapsed = false }
+                    } label: {
+                        Label(mode.title, systemImage: mode.symbol)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .padding(12)
+                    .accessibilityLabel("Show toolbar")
+                }
+            }
         }
         .background(.black)
         .overlay(alignment: .top) {
@@ -150,6 +184,22 @@ private struct DisplayScreen: View {
                 }
 
                 statusRow
+
+                if let update = center.availableUpdate {
+                    HStack(spacing: 12) {
+                        Label("New version available: \(update.version)", systemImage: "arrow.down.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.blue)
+                        Spacer()
+                        if let url = update.installURL {
+                            Button("Update") { openURL(url) }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                        }
+                    }
+                    .padding(12)
+                    .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                }
 
                 // Primary flow: Account login & managed PC list
                 centerEntry
@@ -223,7 +273,7 @@ private struct DisplayScreen: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = false
-            Task { await center.restore() }
+            Task { await center.restore(); await center.checkForUpdates() }
             if !didAutoConnect, usb.code.isEmpty, !center.signedIn, connection.hasSavedLink, connection.status == .idle {
                 didAutoConnect = true
             }

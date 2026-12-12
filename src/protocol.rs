@@ -45,6 +45,8 @@ pub enum ClickButton {
     Left,
     Right,
     Drag,
+    Smart,
+    Scroll,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -56,8 +58,11 @@ pub struct PenSample {
     pub pressure: f64,
     pub tilt_x: f64,
     pub tilt_y: f64,
-    /// When present the sample is a click command, not part of a stroke.
+    /// When present the sample is a click, drag, smart stroke, or scroll command.
     pub click: Option<ClickButton>,
+    /// Vertical wheel scroll notches (positive = up, negative = down) for `ClickButton::Scroll`.
+    #[serde(default)]
+    pub scroll_y: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +74,7 @@ pub struct PixelPen {
     pub tilt_x: i32,
     pub tilt_y: i32,
     pub click: Option<ClickButton>,
+    pub scroll_y: i32,
 }
 
 impl PenSample {
@@ -82,6 +88,12 @@ impl PenSample {
         {
             return None;
         }
+
+        let scroll_y = match self.scroll_y {
+            Some(delta) if (-20.0..=20.0).contains(&delta) => (delta * 120.0).round() as i32,
+            Some(_) => return None,
+            None => 0,
+        };
 
         let (left, top) = display.origin();
         let (width, height) = display.size();
@@ -97,6 +109,7 @@ impl PenSample {
             tilt_x: self.tilt_x.round() as i32,
             tilt_y: self.tilt_y.round() as i32,
             click: self.click,
+            scroll_y,
         })
     }
 }
@@ -105,20 +118,29 @@ impl PenSample {
 pub struct Stroke {
     pen: Option<PixelPen>,
     drag: Option<PixelPen>,
+    smart: Option<PixelPen>,
 }
 
 impl Stroke {
     pub fn accept(&mut self, sample: PenSample, display: DisplayRect) -> Option<PixelPen> {
         let pen = sample.to_pixels(display)?;
         match pen.click {
-            Some(ClickButton::Left | ClickButton::Right) => {
-                // One-shot clicks must not disturb stroke tracking.
+            Some(ClickButton::Left | ClickButton::Right | ClickButton::Scroll) => {
+                // One-shot clicks and scroll ticks must not disturb stroke tracking.
                 return Some(pen);
             }
             Some(ClickButton::Drag) => {
                 match (self.drag.is_some(), pen.phase) {
                     (false, PenPhase::Down) | (true, PenPhase::Move) => self.drag = Some(pen),
                     (true, PenPhase::Up) => self.drag = None,
+                    _ => return None,
+                }
+                return Some(pen);
+            }
+            Some(ClickButton::Smart) => {
+                match (self.smart.is_some(), pen.phase) {
+                    (false, PenPhase::Down) | (true, PenPhase::Move) => self.smart = Some(pen),
+                    (true, PenPhase::Up) => self.smart = None,
                     _ => return None,
                 }
                 return Some(pen);
@@ -142,6 +164,9 @@ impl Stroke {
                 ..active
             });
         }
+        if let Some(active) = self.release_smart() {
+            return Some(active);
+        }
         self.release_drag()
     }
 
@@ -155,6 +180,16 @@ impl Stroke {
         })
     }
 
+    pub fn release_smart(&mut self) -> Option<PixelPen> {
+        let active = self.smart.take()?;
+        Some(PixelPen {
+            phase: PenPhase::Up,
+            pressure: 0,
+            click: Some(ClickButton::Smart),
+            ..active
+        })
+    }
+
     pub fn release_all(&mut self) -> Vec<PixelPen> {
         let mut out = Vec::new();
         if let Some(active) = self.pen.take() {
@@ -164,6 +199,9 @@ impl Stroke {
                 click: None,
                 ..active
             });
+        }
+        if let Some(active) = self.release_smart() {
+            out.push(active);
         }
         if let Some(active) = self.release_drag() {
             out.push(active);
