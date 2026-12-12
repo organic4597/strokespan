@@ -101,7 +101,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn seal(plain: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn seal(plain: &[u8]) -> Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
@@ -138,7 +138,7 @@ fn seal(plain: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn unseal(cipher: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unseal(cipher: &[u8]) -> Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,

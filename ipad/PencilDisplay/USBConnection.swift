@@ -1,7 +1,71 @@
 import Combine
 import Foundation
 import Network
+import Security
 import UIKit
+
+/// Persisted independently of the centre account. The ID is a lookup hint;
+/// the pairing protocol must verify possession of the associated secret.
+struct USBPairingCredential: Codable, Equatable {
+    let pairingID: String
+    let secret: Data
+}
+
+enum USBPairingStoreError: Error {
+    case keychain(OSStatus)
+    case invalidCredential
+}
+
+final class USBPairingStore {
+    private let service = "online.pyochang.strokespan.usb-pairing.v1"
+
+    func load(pairingID: String) throws -> USBPairingCredential? {
+        var query = baseQuery(pairingID: pairingID)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw USBPairingStoreError.keychain(status) }
+        guard let data = result as? Data else { throw USBPairingStoreError.invalidCredential }
+        let value = try JSONDecoder().decode(USBPairingCredential.self, from: data)
+        guard value.pairingID == pairingID, value.secret.count == 32 else {
+            throw USBPairingStoreError.invalidCredential
+        }
+        return value
+    }
+
+    func save(_ credential: USBPairingCredential) throws {
+        guard !credential.pairingID.isEmpty, credential.secret.count == 32,
+              credential.secret.contains(where: { $0 != 0 }) else {
+            throw USBPairingStoreError.invalidCredential
+        }
+        let data = try JSONEncoder().encode(credential)
+        let query = baseQuery(pairingID: credential.pairingID)
+        let attributes = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound else { throw USBPairingStoreError.keychain(status) }
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let added = SecItemAdd(item as CFDictionary, nil)
+        guard added == errSecSuccess else { throw USBPairingStoreError.keychain(added) }
+    }
+
+    func delete(pairingID: String) throws {
+        let status = SecItemDelete(baseQuery(pairingID: pairingID) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw USBPairingStoreError.keychain(status)
+        }
+    }
+
+    private func baseQuery(pairingID: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: pairingID]
+    }
+}
 
 /// Apple's local USB tunnel terminates on loopback, not the Wi-Fi interface.
 @MainActor

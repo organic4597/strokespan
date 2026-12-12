@@ -3,7 +3,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use eframe::egui;
+use eframe::egui::{self, Color32, RichText, Stroke, vec2};
 use pencil_display::desktop::{self, Monitor};
 use pencil_display::host_runtime::{
     AppliedSettings, DEFAULT_HEARTBEAT_INTERVAL, HostSnapshot, RunningHost, build_http_client,
@@ -125,6 +125,77 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AddressSource {
+    Live,
+    Configured,
+    Detected,
+    Checking,
+    Unavailable,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DisplayAddress {
+    source: AddressSource,
+    ip: Option<std::net::Ipv4Addr>,
+    port: u16,
+}
+
+fn display_address(
+    live: Option<&str>,
+    running_or_starting: bool,
+    profile: &Profile,
+    detected: Option<std::net::Ipv4Addr>,
+) -> DisplayAddress {
+    if running_or_starting {
+        let parsed = live
+            .and_then(|address| address.parse::<std::net::SocketAddrV4>().ok())
+            .filter(|address| validate_listen_ip(&address.ip().to_string()).is_ok());
+        return match parsed {
+            Some(address) => DisplayAddress {
+                source: AddressSource::Live,
+                ip: Some(*address.ip()),
+                port: address.port(),
+            },
+            None => DisplayAddress {
+                source: AddressSource::Checking,
+                ip: None,
+                port: profile.listen_port,
+            },
+        };
+    }
+    let (source, ip) = match profile.listen_ip.as_deref() {
+        Some(ip) => (AddressSource::Configured, validate_listen_ip(ip).ok()),
+        None => (
+            AddressSource::Detected,
+            detected.filter(|ip| validate_listen_ip(&ip.to_string()).is_ok()),
+        ),
+    };
+    DisplayAddress {
+        source: if ip.is_some() {
+            source
+        } else {
+            AddressSource::Unavailable
+        },
+        ip,
+        port: profile.listen_port,
+    }
+}
+
+fn address_hint(ip: Option<std::net::Ipv4Addr>) -> &'static str {
+    match ip {
+        Some(ip) if ip.is_loopback() => "이 PC 전용 주소입니다. 다른 기기에서 접속할 수 없습니다.",
+        Some(ip) if ip.is_link_local() => "같은 링크에서만 사용할 수 있는 주소입니다.",
+        Some(ip) if ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]) => {
+            "공유 주소 대역입니다. 네트워크 구성을 확인하세요."
+        }
+        Some(_) => {
+            "공유기의 내부 대상 주소와 일치하는지 확인하세요. 공인 IP와 외부 포트는 공유기에서 확인하세요."
+        }
+        None => "내부 IPv4를 확인할 수 없습니다. 설정에서 재감지하거나 직접 입력하세요.",
+    }
+}
+
 #[derive(Default)]
 struct UsbPanel {
     probe: Option<Result<UsbProbe, String>>,
@@ -150,7 +221,8 @@ impl UsbPanel {
                 .selected
                 .clone()
                 .filter(|device| devices.contains(device)),
-            _ => None,
+            // A temporary discovery failure does not mean the selected device was unplugged.
+            _ => self.selected.clone(),
         };
         self.select(selected);
         self.probe = Some(result);
@@ -164,6 +236,15 @@ impl UsbPanel {
 }
 
 struct StrokeSpanApp {
+    settings_open: bool,
+    confirm_usb_switch: bool,
+    switch_device: Option<UsbDevice>,
+    confirm_settings_restart: bool,
+    saved_profile: Profile,
+    detected_ip: Option<std::net::Ipv4Addr>,
+    profile_load_failed: bool,
+    identity_load_failed: bool,
+    logo: Option<egui::TextureHandle>,
     usb: UsbPanel,
     rt: Arc<tokio::runtime::Runtime>,
     data_dir: PathBuf,
@@ -192,6 +273,7 @@ impl StrokeSpanApp {
         let data_dir = identity::default_dir()?;
 
         let mut error_notice = None;
+        let mut profile_load_failed = false;
         let mut profile = match Profile::load(&data_dir) {
             Ok(Some(p)) => p,
             Ok(None) => Profile {
@@ -199,6 +281,7 @@ impl StrokeSpanApp {
                 ..Default::default()
             },
             Err(err) => {
+                profile_load_failed = true;
                 error_notice = Some(format!(
                     "저장된 설정(profile.json)을 읽지 못했습니다. 원본 파일은 보존되었습니다: {err}"
                 ));
@@ -212,18 +295,19 @@ impl StrokeSpanApp {
             profile.device_name = default_device_name();
         }
 
-        let detected_ip = detect_lan_ipv4().map(|ip| ip.to_string());
+        let detected_ip = detect_lan_ipv4();
         let listen_ip_input = profile
             .listen_ip
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .or(detected_ip)
             .unwrap_or_default();
 
+        let mut identity_load_failed = false;
         let has_saved_identity = match Identity::load(&data_dir) {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(err) => {
+                identity_load_failed = true;
                 error_notice = Some(format!(
                     "저장된 기기 신원(identity.bin)을 읽지 못했습니다. 자동 삭제하지 않았습니다: {err}"
                 ));
@@ -249,6 +333,15 @@ impl StrokeSpanApp {
 
         let mut app = Self {
             usb: UsbPanel::default(),
+            settings_open: false,
+            confirm_usb_switch: false,
+            switch_device: None,
+            confirm_settings_restart: false,
+            saved_profile: profile.clone(),
+            detected_ip,
+            profile_load_failed,
+            identity_load_failed,
+            logo: None,
             rt,
             data_dir,
             profile,
@@ -280,9 +373,7 @@ impl StrokeSpanApp {
     }
 
     fn selected_monitor(&self) -> Option<&Monitor> {
-        self.monitors
-            .get(self.profile.monitor_index)
-            .or_else(|| self.monitors.first())
+        self.monitors.get(self.profile.monitor_index)
     }
 
     fn make_backend(&self) -> Arc<DesktopBackend> {
@@ -307,7 +398,20 @@ impl StrokeSpanApp {
     }
 
     fn start_saved_host(&mut self) {
-        if self.busy || self.running.is_some() {
+        if self.busy || self.running.is_some() || self.usb.worker.is_some() {
+            return;
+        }
+        if self.settings_open {
+            self.error_notice =
+                Some("설정을 저장하거나 기기 연결 화면으로 돌아간 뒤 호스트를 시작하세요.".into());
+            return;
+        }
+        if !matches!(self.setup, SetupView::None) {
+            self.error_notice = Some("먼저 계정 로그인과 PC 등록을 완료하세요.".into());
+            return;
+        }
+        if self.profile_load_failed {
+            self.error_notice = Some("기존 설정 파일을 읽을 수 없어 저장과 호스트 시작을 중단했습니다. 파일을 확인하세요.".into());
             return;
         }
         if let Err(err) = self.sync_profile_listen_ip() {
@@ -318,7 +422,11 @@ impl StrokeSpanApp {
             self.error_notice = Some("사용 가능한 모니터를 찾지 못했습니다.".into());
             return;
         };
-        let _ = self.profile.save(&self.data_dir);
+        if let Err(err) = self.profile.save(&self.data_dir) {
+            self.error_notice = Some(format!("설정 저장 실패: {err}"));
+            return;
+        }
+        self.saved_profile = self.profile.clone();
         self.busy = true;
         self.error_notice = None;
         self.status_notice = Some("호스트를 시작하는 중...".into());
@@ -356,6 +464,7 @@ impl StrokeSpanApp {
             return;
         };
         self.busy = true;
+        self.snapshot.phase = HostPhase::Preparing;
         self.status_notice = Some("호스트를 중지하는 중...".into());
         let tx = self.events_tx.clone();
         self.rt.spawn(async move {
@@ -365,14 +474,35 @@ impl StrokeSpanApp {
     }
 
     fn restart_with_settings(&mut self) {
+        if self.busy || self.usb.worker.is_some() {
+            return;
+        }
+        if self.profile_load_failed {
+            self.error_notice = Some(
+                "기존 설정 파일을 읽을 수 없어 덮어쓰지 않았습니다. 파일을 확인하세요.".into(),
+            );
+            return;
+        }
         if let Err(err) = self.sync_profile_listen_ip() {
             self.error_notice = Some(err.to_string());
+            return;
+        }
+        match desktop::monitors() {
+            Ok(monitors) => self.monitors = monitors,
+            Err(err) => {
+                self.error_notice = Some(format!("모니터 목록을 확인하지 못했습니다: {err}"));
+                return;
+            }
+        }
+        if self.selected_monitor().is_none() {
+            self.error_notice = Some("선택한 모니터를 찾을 수 없습니다.".into());
             return;
         }
         if let Err(err) = self.profile.save(&self.data_dir) {
             self.error_notice = Some(format!("설정 저장 실패: {err}"));
             return;
         }
+        self.saved_profile = self.profile.clone();
         if let Some(host) = self.running.take() {
             let Some(monitor) = self.selected_monitor().cloned() else {
                 self.error_notice = Some("사용 가능한 모니터를 찾지 못했습니다.".into());
@@ -452,6 +582,19 @@ impl StrokeSpanApp {
         if self.busy {
             return;
         }
+        if self.profile_load_failed {
+            self.error_notice = Some(
+                "기존 설정 파일을 읽을 수 없어 덮어쓰지 않았습니다. 파일을 확인하세요.".into(),
+            );
+            return;
+        }
+        if self.identity_load_failed {
+            self.error_notice = Some(
+                "기존 신원 파일을 읽을 수 없어 재등록을 중단했습니다. identity.bin을 확인하세요."
+                    .into(),
+            );
+            return;
+        }
         if let Err(err) = self.sync_profile_listen_ip() {
             self.error_notice = Some(err.to_string());
             return;
@@ -460,7 +603,11 @@ impl StrokeSpanApp {
             self.error_notice = Some("사용 가능한 모니터를 찾지 못했습니다.".into());
             return;
         };
-        let _ = self.profile.save(&self.data_dir);
+        if let Err(err) = self.profile.save(&self.data_dir) {
+            self.error_notice = Some(format!("설정 저장 실패: {err}"));
+            return;
+        }
+        self.saved_profile = self.profile.clone();
         let existing_running = self.running.take();
         let dir = self.data_dir.clone();
         let profile = self.profile.clone();
@@ -531,7 +678,7 @@ impl StrokeSpanApp {
         let Some(device) = self.usb.selected.clone() else {
             return;
         };
-        if self.busy || !valid_token(&self.usb.code) {
+        if self.busy || self.usb.worker.is_some() || !valid_token(&self.usb.code) {
             return;
         }
         let Some(display) = self.selected_monitor().map(|m| m.rect) else {
@@ -551,99 +698,192 @@ impl StrokeSpanApp {
         self.error_notice = None;
         self.snapshot = HostSnapshot::default();
         self.usb.worker = Some(self.rt.spawn(async move {
-            if let Some(host) = host {
-                host.stop().await;
-            }
-            let start = RunningUsbSession::start(
-                device.device_id,
-                device.serial,
-                token,
-                backend,
-                display,
-                interval,
-            );
-            let result = tokio::select! {
-                _ = &mut cancelled => Ok(()),
-                session = start => match session {
-                    Ok(session) => {
-                        let _ = tx.send(WorkerEvent::UsbStreaming(session.phase.clone()));
-                        session.wait_or_stop(cancelled).await
-                    }
-                    Err(err) => Err(err),
+            let failure_tx = tx.clone();
+            let worker = tokio::spawn(async move {
+                if let Some(host) = host {
+                    host.stop().await;
                 }
-            };
-            let _ = tx.send(WorkerEvent::UsbEnded(result.map_err(|e| e.to_string())));
+                if cancelled.try_recv().is_ok() {
+                    let _ = tx.send(WorkerEvent::UsbEnded(Ok(())));
+                    return;
+                }
+                let start = RunningUsbSession::start(
+                    device.device_id,
+                    device.serial,
+                    token,
+                    backend,
+                    display,
+                    interval,
+                );
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => Ok(()),
+                    session = start => match session {
+                        Ok(session) => {
+                            let _ = tx.send(WorkerEvent::UsbStreaming(session.phase.clone()));
+                            session.wait_or_stop(cancelled).await
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+                let _ = tx.send(WorkerEvent::UsbEnded(result.map_err(|e| e.to_string())));
+            });
+            if worker.await.is_err() {
+                let _ = failure_tx.send(WorkerEvent::UsbEnded(Err(
+                    "USB 작업이 예기치 않게 종료되었습니다.".into(),
+                )));
+            }
         }));
     }
 
     fn usb_card(&mut self, ui: &mut egui::Ui) {
-        ui.strong("유선(USB) 연결");
-        match &self.usb.phase {
-            UsbPhase::Connecting => {
-                ui.label("USB 연결 중…");
+        let active = self.usb.worker.is_some();
+        let count = match &self.usb.probe {
+            Some(Ok(UsbProbe::Ready(devices))) => devices.len(),
+            _ => 0,
+        };
+        let (label, color) = match &self.usb.phase {
+            _ if active && self.usb.cancel.is_none() => ("종료 중".into(), MUTED),
+            UsbPhase::Connecting => ("연결 중".into(), BLUE),
+            UsbPhase::Streaming { .. } => ("화면 공유 중".into(), GREEN),
+            _ if count > 0 => (format!("{count}대 감지"), GREEN),
+            _ if self.usb.probe.is_none() => ("검색 중".into(), MUTED),
+            _ => ("연결 대기".into(), MUTED),
+        };
+        section_title(ui, "USB 연결", &label, color);
+        if active {
+            if let UsbPhase::Streaming { serial } = &self.usb.phase {
+                ui.label(format!(
+                    "{}  ·  모니터 {}  ·  최대 {} FPS",
+                    short_device(serial),
+                    self.profile.monitor_index + 1,
+                    self.profile.fps
+                ));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("연결 상태를 확인하고 있습니다.");
+                });
             }
-            UsbPhase::Streaming { serial } => {
-                ui.label(format!("화면 공유 중 · {serial}"));
-            }
-            UsbPhase::Disconnected { reason } => {
-                ui.label(reason);
-            }
-            UsbPhase::Error { message } => {
-                ui.label(format!("USB 연결 종료 · {message}"));
-            }
-            UsbPhase::Idle => {}
-        }
-        if self.usb.worker.is_some() {
-            if self.usb.cancel.is_none() {
-                ui.label("연결을 정리하는 중…");
-            } else if ui.button("USB 연결 끊기").clicked() {
+            let action = if matches!(self.usb.phase, UsbPhase::Connecting) {
+                "연결 취소"
+            } else {
+                "USB 연결 끊기"
+            };
+            if self.usb.cancel.is_some() && ui.button(action).clicked() {
                 self.usb.cancel();
             }
             return;
         }
+        if let UsbPhase::Error { message } = &self.usb.phase {
+            ui.colored_label(
+                WARN,
+                "연결이 끊겼습니다. iPad의 USB 대기 상태와 코드를 확인하세요.",
+            );
+            ui.collapsing("오류 세부 정보", |ui| {
+                ui.label(message);
+            });
+        } else if let UsbPhase::Disconnected { reason } = &self.usb.phase {
+            ui.label(reason);
+        }
         match &self.usb.probe {
             None => {
-                ui.label("USB 기기를 확인하는 중…");
+                ui.spinner();
             }
-            Some(Err(error)) => {
-                ui.label(format!("Apple 기기 조회 실패 · {error}"));
+            Some(Err(err)) => {
+                ui.colored_label(
+                    WARN,
+                    "Apple 기기가 응답하지 않습니다. 자동으로 다시 확인합니다.",
+                )
+                .on_hover_text(err);
             }
             Some(Ok(UsbProbe::ServiceUnavailable)) => {
-                ui.label("Apple 기기 서비스에 연결할 수 없습니다. Microsoft Store에서 Apple Devices를 설치하거나 iTunes의 Apple Mobile Device Service를 확인하세요.");
+                ui.label("Apple 기기 서비스에 연결할 수 없습니다. Apple 기기 앱을 설치하거나 서비스를 시작하세요.");
             }
             Some(Ok(UsbProbe::Ready(devices))) if devices.is_empty() => {
-                ui.label("USB 기기가 없습니다. 데이터 케이블을 연결하고 iPad 잠금을 푼 뒤 ‘이 컴퓨터를 신뢰’를 허용하세요.");
+                ui.label("데이터 케이블로 iPad를 연결하고 잠금을 해제하세요.");
+                ui.weak("신뢰 창이 나타나면 ‘이 컴퓨터를 신뢰’를 선택하세요.");
             }
             Some(Ok(UsbProbe::Ready(devices))) => {
                 let mut selected = self.usb.selected.clone();
-                let label = |d: &UsbDevice| format!("USB #{} · {}", d.device_id, d.serial);
-                egui::ComboBox::from_id_salt("usb_select")
-                    .selected_text(
-                        selected
-                            .as_ref()
-                            .map(label)
-                            .unwrap_or_else(|| "기기 선택".into()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for device in devices {
-                            ui.selectable_value(&mut selected, Some(device.clone()), label(device));
-                        }
-                    });
-                self.usb.select(selected);
-                ui.label("iPad에서 Listen over USB를 누르고 32자리 코드를 입력하세요.");
-                ui.add(egui::TextEdit::singleline(&mut self.usb.code).password(true));
-                if self.running.is_some() {
-                    ui.label(
-                        "연결하면 무선 호스트가 중지됩니다. 해제 후 호스트 시작으로 복구하세요.",
+                for device in devices {
+                    let picked = selected.as_ref() == Some(device);
+                    let name = if device.serial.is_empty() {
+                        format!("USB 기기 #{}", device.device_id)
+                    } else {
+                        short_device(&device.serial)
+                    };
+                    let duplicate_suffix = devices
+                        .iter()
+                        .filter(|other| short_device(&other.serial) == name)
+                        .count()
+                        > 1;
+                    let name = if duplicate_suffix {
+                        format!("{name} · #{}", device.device_id)
+                    } else {
+                        name
+                    };
+                    let text = if picked {
+                        format!("{name}     ·     선택됨")
+                    } else {
+                        name
+                    };
+                    let response = ui.add_sized(
+                        [ui.available_width(), 68.0],
+                        egui::Button::new(RichText::new(text).strong().color(if picked {
+                            BLUE
+                        } else {
+                            INK
+                        }))
+                        .fill(if picked { TINT } else { BASE })
+                        .stroke(Stroke::new(1.0, if picked { BLUE } else { LINE }))
+                        .corner_radius(9),
                     );
+                    if response.clicked() {
+                        selected = Some(device.clone());
+                    }
+                    response.on_hover_text(format!("USB #{}", device.device_id));
                 }
-                let ready =
-                    !self.busy && self.usb.selected.is_some() && valid_token(&self.usb.code);
-                if ui
-                    .add_enabled(ready, egui::Button::new("USB로 연결"))
-                    .clicked()
-                {
-                    self.start_usb();
+                self.usb.select(selected);
+                if self.usb.selected.is_none() {
+                    ui.weak("연결할 기기를 선택하세요.");
+                    return;
+                }
+                ui.label("iPad에서 ‘Listen over USB’를 누르고 코드를 입력하세요.");
+                let mut submit = false;
+                ui.horizontal(|ui| {
+                    let width = ui.available_width() - 132.0;
+                    let input = ui.add_sized(
+                        [width, 38.0],
+                        egui::TextEdit::singleline(&mut self.usb.code)
+                            .hint_text("USB 코드 32자리")
+                            .password(true)
+                            .margin(egui::Margin::symmetric(10, 9)),
+                    );
+                    let ready = !self.busy && valid_token(&self.usb.code);
+                    submit = ui.add_enabled(ready, primary("USB로 연결")).clicked()
+                        || (ready
+                            && input.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                });
+                if !self.usb.code.is_empty() && !valid_token(&self.usb.code) {
+                    if self.usb.code.len() > 32
+                        || !self.usb.code.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        ui.colored_label(WARN, "0–9와 A–F로 구성된 32자리 코드를 확인하세요.");
+                    } else {
+                        ui.weak(format!("{} / 32자리 입력", self.usb.code.len()));
+                    }
+                } else if self.running.is_some() {
+                    ui.weak("USB 연결을 시작하면 무선 호스트가 중지됩니다.");
+                }
+                if submit {
+                    if self.running.is_some() {
+                        self.switch_device = self.usb.selected.clone();
+                        self.confirm_usb_switch = true;
+                    } else {
+                        self.start_usb();
+                    }
                 }
             }
         }
@@ -651,28 +891,29 @@ impl StrokeSpanApp {
 
     fn shutdown_and_quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         self.usb.cancel();
-        if let Some(worker) = self.usb.worker.take() {
-            let _ = self.rt.block_on(worker);
-        }
-        if let Some(host) = self.running.take() {
-            self.rt.block_on(host.stop());
-        }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.status_notice = Some("연결을 정리하고 종료하는 중입니다.".into());
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
                 WorkerEvent::UsbProbed(result) => self.usb.update(result),
-                WorkerEvent::UsbStreaming(phase) => self.usb.phase = phase,
+                WorkerEvent::UsbStreaming(phase) => {
+                    if self.usb.cancel.is_some() {
+                        self.usb.phase = phase;
+                    }
+                }
                 WorkerEvent::UsbEnded(result) => {
+                    let cancelled = self.usb.cancel.is_none();
                     self.busy = false;
                     self.usb.worker = None;
                     self.usb.cancel = None;
                     self.usb.phase = match result {
+                        _ if cancelled => UsbPhase::Idle,
                         Ok(()) => UsbPhase::Disconnected {
-                            reason: "USB 연결이 해제되었습니다.".into(),
+                            reason: "USB 연결이 끊겼습니다. 케이블과 iPad를 확인하세요.".into(),
                         },
                         Err(message) => UsbPhase::Error { message },
                     };
@@ -683,7 +924,7 @@ impl StrokeSpanApp {
                     self.running = Some(*host);
                     self.setup = SetupView::None;
                     self.error_notice = None;
-                    self.status_notice = Some("호스트가 실행 중입니다.".into());
+                    self.status_notice = None;
                 }
                 WorkerEvent::Stopped => {
                     self.busy = false;
@@ -717,6 +958,10 @@ impl StrokeSpanApp {
 
         if let Some(host) = &self.running {
             self.snapshot = host.snapshot();
+        }
+
+        if self.quitting {
+            return;
         }
 
         if let Some((id_show, id_toggle, id_quit)) = self
@@ -765,13 +1010,115 @@ fn phase_label_and_color(phase: &HostPhase) -> (&str, egui::Color32) {
     }
 }
 
+const BASE: Color32 = Color32::from_rgb(16, 21, 31);
+const CARD: Color32 = Color32::from_rgb(26, 33, 47);
+const LINE: Color32 = Color32::from_rgb(52, 64, 83);
+const INK: Color32 = Color32::from_rgb(239, 244, 255);
+const MUTED: Color32 = Color32::from_rgb(172, 186, 207);
+const BLUE: Color32 = Color32::from_rgb(138, 192, 255);
+const TINT: Color32 = Color32::from_rgb(32, 55, 83);
+const GREEN: Color32 = Color32::from_rgb(102, 224, 190);
+const WARN: Color32 = Color32::from_rgb(255, 181, 137);
+
+fn short_device(serial: &str) -> String {
+    let tail = serial
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<String>();
+    format!("Apple 기기  ·  {tail}")
+}
+
+fn primary(label: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+        .fill(Color32::from_rgb(36, 100, 214))
+        .min_size(vec2(120.0, 38.0))
+        .corner_radius(8)
+}
+
+fn card() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(15)
+        .inner_margin(18)
+}
+
+fn section_title(ui: &mut egui::Ui, title: &str, status: &str, color: Color32) {
+    ui.set_min_width(ui.available_width());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(18.0).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(status)
+                    .color(if color == MUTED { MUTED } else { INK })
+                    .size(13.0),
+            );
+            let (r, _) = ui.allocate_exact_size(vec2(9.0, 9.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 4.0, color);
+        });
+    });
+    ui.add_space(2.0);
+}
+
+fn theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.global_style_mut(|s| {
+        s.spacing.item_spacing = vec2(10.0, 9.0);
+        s.spacing.button_padding = vec2(12.0, 7.0);
+        s.spacing.interact_size.y = 31.0;
+        s.spacing.text_edit_width = 225.0;
+        s.spacing.slider_width = 185.0;
+        for (kind, font) in &mut s.text_styles {
+            font.size = match kind {
+                egui::TextStyle::Small => 12.5,
+                egui::TextStyle::Heading => 21.0,
+                _ => 14.5,
+            };
+        }
+        let v = &mut s.visuals;
+        v.panel_fill = BASE;
+        v.window_fill = CARD;
+        v.extreme_bg_color = BASE;
+        v.selection.bg_fill = TINT;
+        v.selection.stroke = Stroke::new(1.5, BLUE);
+        v.widgets.noninteractive.fg_stroke.color = INK;
+        v.widgets.noninteractive.bg_stroke.color = LINE;
+        v.widgets.inactive.weak_bg_fill = LINE;
+        v.widgets.inactive.fg_stroke.color = INK;
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(58, 80, 110);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, BLUE);
+        for w in [
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+        ] {
+            w.corner_radius = egui::CornerRadius::same(7);
+        }
+        v.weak_text_color = Some(MUTED);
+    });
+}
+
 impl eframe::App for StrokeSpanApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
         ctx.request_repaint_after(Duration::from_millis(250));
 
+        if self.quitting && !self.busy {
+            if self.running.is_some() {
+                self.stop_host();
+            } else if self.usb.worker.is_none() {
+                self.tray.take();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            if self.profile.minimize_to_tray && self.tray.is_some() {
+            if self.saved_profile.minimize_to_tray && self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
@@ -782,114 +1129,282 @@ impl eframe::App for StrokeSpanApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                // Header
-                ui.horizontal(|ui| {
-                    ui.heading("StrokeSpan Host");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (label, color) = match self.usb.phase {
-                            UsbPhase::Connecting => ("USB 연결 중", egui::Color32::BLUE),
-                            UsbPhase::Streaming { .. } => ("USB 연결됨", egui::Color32::DARK_GREEN),
-                            _ => phase_label_and_color(&self.snapshot.phase),
-                        };
-                        egui::Frame::NONE
-                            .fill(color)
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .color(egui::Color32::WHITE)
-                                        .strong(),
-                                );
-                            });
+        if self.quitting {
+            ui.disable();
+        }
+        if self.confirm_usb_switch {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.confirm_usb_switch = false;
+                self.switch_device = None;
+            }
+            egui::Modal::new(egui::Id::unique("confirm_usb_switch"))
+                .show(&ctx, |ui| {
+                    ui.heading("무선 연결 중단 확인");
+                    ui.label("무선 호스트를 중지하고 선택한 기기에 USB로 연결합니다.");
+                    ui.horizontal(|ui| {
+                        if ui.button("취소").clicked() {
+                            self.confirm_usb_switch = false;
+                            self.switch_device = None;
+                        }
+                        if ui.button("중지하고 USB 연결").clicked() {
+                            self.confirm_usb_switch = false;
+                            if self.switch_device.take().is_some_and(|device| {
+                                self.usb.selected.as_ref() == Some(&device)
+                                    && matches!(&self.usb.probe, Some(Ok(UsbProbe::Ready(devices))) if devices.contains(&device))
+                            }) {
+                                self.start_usb();
+                            } else {
+                                self.error_notice = Some("선택한 USB 기기를 다시 확인하세요.".into());
+                            }
+                        }
                     });
                 });
-                if let Some(addr) = &self.snapshot.listen_addr {
+        }
+        if self.confirm_settings_restart {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.confirm_settings_restart = false;
+            }
+            egui::Modal::new(egui::Id::unique("confirm_settings_restart")).show(&ctx, |ui| {
+                ui.heading("설정 적용 확인");
+                ui.label("저장 후 무선 호스트가 재시작되며 현재 연결이 끊어집니다.");
+                ui.horizontal(|ui| {
+                    if ui.button("취소").clicked() {
+                        self.confirm_settings_restart = false;
+                    }
+                    if ui.button("저장하고 재시작").clicked() {
+                        self.confirm_settings_restart = false;
+                        self.restart_with_settings();
+                    }
+                });
+            });
+        }
+        let compact = ui.available_width() < 520.0;
+        egui::Frame::central_panel(ui.style())
+            .inner_margin(if compact { 16 } else { 22 })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let logo = self.logo.get_or_insert_with(|| {
+                        ctx.load_texture(
+                            "StrokeSpan",
+                            egui::ColorImage::from_rgba_unmultiplied(
+                                [64, 64],
+                                include_bytes!("../assets/tray-icon-64.rgba"),
+                            ),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                    ui.image((logo.id(), vec2(40.0, 40.0)));
+                    ui.label(RichText::new("StrokeSpan").size(23.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("종료").clicked() {
+                            self.shutdown_and_quit(&ctx);
+                        }
+                        if self.tray.is_some()
+                            && ui
+                                .button(if compact {
+                                    "숨기기"
+                                } else {
+                                    "트레이로 숨기기"
+                                })
+                                .on_hover_text("트레이로 숨기기")
+                                .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        }
+                    });
+                });
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                    for (settings, label) in [(false, "기기 연결"), (true, "화면 및 네트워크")]
+                    {
+                        let selected = self.settings_open == settings;
+                        let button =
+                            egui::Button::new(RichText::new(label).strong().color(if selected {
+                                BLUE
+                            } else {
+                                MUTED
+                            }))
+                            .fill(if selected { TINT } else { CARD });
+                        if ui
+                            .add_enabled(
+                                !settings || self.usb.worker.is_none(),
+                                button.min_size(vec2(width, 36.0)),
+                            )
+                            .clicked()
+                        {
+                            if self.settings_open && !settings {
+                                self.profile = self.saved_profile.clone();
+                                self.listen_ip_input =
+                                    self.profile.listen_ip.clone().unwrap_or_default();
+                            }
+                            self.settings_open = settings;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(self.settings_open)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(err) = &self.error_notice {
+                            ui.colored_label(WARN, err);
+                        } else if let Some(notice) = &self.status_notice {
+                            ui.colored_label(MUTED, notice);
+                        }
+                        if self.settings_open {
+                            self.settings(ui);
+                            return;
+                        }
+                        card().show(ui, |ui| self.usb_card(ui));
+                        ui.add_space(3.0);
+                        card().show(ui, |ui| self.network(ui));
+                        if self.usb.worker.is_some() {
+                            return;
+                        }
+                        self.account(ui);
+                    });
+            });
+    }
+}
+
+impl StrokeSpanApp {
+    fn network(&mut self, ui: &mut egui::Ui) {
+        let (label, color) = phase_label_and_color(&self.snapshot.phase);
+        section_title(ui, "무선 연결", label, color);
+        let address = display_address(
+            self.running
+                .as_ref()
+                .and(self.snapshot.listen_addr.as_deref()),
+            self.running.is_some() || (self.busy && self.usb.worker.is_none()),
+            &self.saved_profile,
+            self.detected_ip,
+        );
+        let ip = address.ip;
+        let port = address.port;
+        egui::Frame::NONE
+            .fill(BASE)
+            .inner_margin(12)
+            .corner_radius(9)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.weak(match address.source {
+                            AddressSource::Live => "내부 IPv4 · 사용 중",
+                            AddressSource::Configured => "내부 IPv4 · 설정값",
+                            AddressSource::Detected => "내부 IPv4 · 자동 감지",
+                            AddressSource::Checking => "내부 IPv4 · 확인 중",
+                            AddressSource::Unavailable => "내부 IPv4 · 미설정",
+                        });
+                        ui.label(
+                            RichText::new(ip.map_or_else(|| "미설정".into(), |a| a.to_string()))
+                                .monospace()
+                                .size(17.0),
+                        );
+                    });
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.weak("TCP 포트");
+                        ui.label(RichText::new(port.to_string()).monospace().size(17.0));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(ip.is_some(), egui::Button::new("주소 복사"))
+                            .on_hover_text("IPv4:포트 복사")
+                            .clicked()
+                            && let Some(ip) = ip
+                        {
+                            ui.ctx().copy_text(format!("{ip}:{port}"));
+                            self.status_notice = Some(format!("{ip}:{port} 복사 완료"));
+                        }
+                    });
+                });
+            });
+        ui.weak(address_hint(ip));
+        if self.usb.worker.is_some() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.running.is_some() {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("무선 호스트 중지"))
+                    .clicked()
+                {
+                    self.stop_host();
+                }
+            } else if matches!(self.setup, SetupView::None)
+                && ui
+                    .add_enabled(!self.busy, primary("무선 호스트 시작"))
+                    .clicked()
+            {
+                self.start_saved_host();
+            }
+            if matches!(self.setup, SetupView::None)
+                && ui
+                    .add_enabled(!self.busy, egui::Button::new("계정 변경"))
+                    .clicked()
+            {
+                self.setup = SetupView::Credentials;
+            }
+        });
+    }
+
+    fn account(&mut self, ui: &mut egui::Ui) {
+        // Pending Approval Card
+        if let HostPhase::PendingApproval {
+            code,
+            expires_at_unix,
+        } = self.snapshot.phase.clone()
+        {
+            card().show(ui, |ui| {
+                ui.label(egui::RichText::new("최초 기기 승인 필요").strong());
+                ui.label("iPad 앱의 계정 화면에서 아래 6자리 코드를 입력해 이 PC를 승인하세요.");
+                ui.add_space(6.0);
+                if code.is_empty() {
+                    ui.label("승인 코드를 가져오려면 아래 버튼을 누르세요.");
+                } else {
+                    let remaining = expires_at_unix.saturating_sub(unix_now());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&code).size(28.0).monospace().strong());
+                        if ui
+                            .add_enabled(remaining > 0, egui::Button::new("복사"))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(code.clone());
+                            self.status_notice =
+                                Some("승인 코드를 클립보드에 복사했습니다.".into());
+                        }
+                    });
                     ui.label(
-                        egui::RichText::new(format!("호스트 주소: {addr}"))
+                        egui::RichText::new(format!("남은 시간: {remaining}초"))
                             .small()
                             .weak(),
                     );
-                }
-                ui.separator();
-
-                if let Some(err) = &self.error_notice {
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(69, 26, 26))
-                        .corner_radius(6.0)
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(254, 202, 202)));
-                        });
-                    ui.add_space(6.0);
-                } else if let Some(notice) = &self.status_notice {
-                    ui.label(egui::RichText::new(notice).small());
-                    ui.add_space(4.0);
-                }
-
-                egui::Frame::group(ui.style()).show(ui, |ui| self.usb_card(ui));
-                if self.usb.worker.is_some() {
-                    if ui.button("완전 종료").clicked() {
-                        self.shutdown_and_quit(&ctx);
+                    if remaining == 0 {
+                        ui.colored_label(WARN, "승인 코드가 만료되었습니다. 새 코드를 요청하세요.");
                     }
-                    return;
                 }
-                ui.add_space(8.0);
-
-                // Pending Approval Card
-                if let HostPhase::PendingApproval {
-                    code,
-                    expires_at_unix,
-                } = self.snapshot.phase.clone()
+                ui.add_space(6.0);
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("새 승인 코드 받기"))
+                    .clicked()
                 {
-                    egui::Frame::group(ui.style())
-                        .inner_margin(12.0)
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new("최초 기기 승인 필요").strong());
-                            ui.label("iPad 앱의 계정 화면에서 아래 6자리 코드를 입력해 이 PC를 승인하세요.");
-                            ui.add_space(6.0);
-                            if code.is_empty() {
-                                ui.label("승인 코드를 가져오려면 아래 버튼을 누르세요.");
-                            } else {
-                                let remaining = expires_at_unix.saturating_sub(unix_now());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&code)
-                                            .size(28.0)
-                                            .monospace()
-                                            .strong(),
-                                    );
-                                    if ui.button("복사").clicked() {
-                                        ctx.copy_text(code.clone());
-                                        self.status_notice = Some("승인 코드를 클립보드에 복사했습니다.".into());
-                                    }
-                                });
-                                ui.label(
-                                    egui::RichText::new(format!("남은 시간: {remaining}초"))
-                                        .small()
-                                        .weak(),
-                                );
-                            }
-                            ui.add_space(6.0);
-                            if ui
-                                .add_enabled(!self.busy, egui::Button::new("새 승인 코드 받기"))
-                                .clicked()
-                            {
-                                self.renew_approval_code();
-                            }
-                        });
-                    ui.add_space(8.0);
+                    self.renew_approval_code();
                 }
+            });
+            ui.add_space(8.0);
+        }
 
-                // Setup / Login or Device Selection
-                let mut take_session_to_register: Option<AccountSession> = None;
-                let mut take_session_to_cancel: Option<AccountSession> = None;
-                match &self.setup {
-                    SetupView::Credentials => {
-                        egui::Frame::group(ui.style())
-                            .inner_margin(12.0)
+        // Setup / Login or Device Selection
+        let mut take_session_to_register: Option<AccountSession> = None;
+        let mut take_session_to_cancel: Option<AccountSession> = None;
+        match &self.setup {
+            SetupView::Credentials => {
+                card()
+
                             .show(ui, |ui| {
                                 ui.label(egui::RichText::new("센터 계정 로그인 및 PC 등록").strong());
                                 ui.label(
@@ -939,17 +1454,17 @@ impl eframe::App for StrokeSpanApp {
                                     });
                                 ui.add_space(8.0);
                                 if ui
-                                    .add_enabled(!self.busy, egui::Button::new("로그인하여 기기 확인"))
+                                    .add_enabled(!self.busy, primary("로그인하여 기기 확인"))
                                     .clicked()
                                 {
                                     self.begin_login();
                                 }
                             });
-                        ui.add_space(8.0);
-                    }
-                    SetupView::SelectDevice(session) => {
-                        egui::Frame::group(ui.style())
-                            .inner_margin(12.0)
+                ui.add_space(8.0);
+            }
+            SetupView::SelectDevice(session) => {
+                card()
+
                             .show(ui, |ui| {
                                 ui.label(egui::RichText::new("등록 방식 선택").strong());
                                 ui.label("기존 등록을 이어받거나 새 PC로 등록할 수 있습니다. 이름·IP만으로 자동 병합하지 않습니다.");
@@ -976,7 +1491,7 @@ impl eframe::App for StrokeSpanApp {
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .add_enabled(!self.busy, egui::Button::new("등록하고 시작"))
+                                        .add_enabled(!self.busy, primary("등록하고 시작"))
                                         .clicked()
                                     {
                                         take_session_to_register = Some(session.clone());
@@ -986,179 +1501,146 @@ impl eframe::App for StrokeSpanApp {
                                     }
                                 });
                             });
-                        ui.add_space(8.0);
-                    }
-                    SetupView::None => {}
-                }
-                if let Some(session) = take_session_to_register {
-                    self.complete_registration(session);
-                } else if let Some(session) = take_session_to_cancel {
-                    self.cancel_device_selection(session);
-                }
-
-                // Connected Account Banner (shown when already linked to an account)
-                if matches!(self.setup, SetupView::None) {
-                    egui::Frame::group(ui.style())
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    let acct = if self.profile.account.trim().is_empty() {
-                                        "저장된 기기 신원으로 연결됨"
-                                    } else {
-                                        self.profile.account.trim()
-                                    };
-                                    ui.label(egui::RichText::new(format!("연결된 계정: {acct}")).strong());
-                                    ui.label(
-                                        egui::RichText::new(format!("센터: {}", self.profile.center_origin))
-                                            .small()
-                                            .weak(),
-                                    );
-                                });
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui
-                                        .add_enabled(!self.busy, egui::Button::new("계정 변경 / 다시 로그인"))
-                                        .clicked()
-                                    {
-                                        self.setup = SetupView::Credentials;
-                                    }
-                                });
-                            });
-                        });
-                    ui.add_space(8.0);
-                }
-
-                // Controls & Display Settings (hidden on initial clean login screen until connected)
-                let show_controls = matches!(self.setup, SetupView::None) || self.running.is_some();
-                if show_controls {
-                egui::Frame::group(ui.style())
-                    .inner_margin(12.0)
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new("PC 및 화면 설정").strong());
-                        ui.add_space(4.0);
-                        egui::Grid::new("settings_grid")
-                            .num_columns(2)
-                            .spacing([10.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.label("PC 이름");
-                                ui.text_edit_singleline(&mut self.profile.device_name);
-                                ui.end_row();
-
-                                ui.label("모니터");
-                                let current_label = self
-                                    .monitors
-                                    .get(self.profile.monitor_index)
-                                    .map(|m| {
-                                        let (w, h) = m.rect.size();
-                                        let p = if m.primary { " (주 모니터)" } else { "" };
-                                        format!("모니터 {}: {}×{}{}", self.profile.monitor_index + 1, w, h, p)
-                                    })
-                                    .unwrap_or_else(|| "기본 모니터".into());
-                                egui::ComboBox::from_id_salt("monitor_select")
-                                    .selected_text(current_label)
-                                    .show_ui(ui, |ui| {
-                                        for (idx, m) in self.monitors.iter().enumerate() {
-                                            let (w, h) = m.rect.size();
-                                            let p = if m.primary { " (주 모니터)" } else { "" };
-                                            ui.selectable_value(
-                                                &mut self.profile.monitor_index,
-                                                idx,
-                                                format!("모니터 {}: {}×{}{}", idx + 1, w, h, p),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label("LAN IPv4");
-                                ui.horizontal(|ui| {
-                                    ui.text_edit_singleline(&mut self.listen_ip_input);
-                                    if ui.button("재감지").clicked()
-                                        && let Some(ip) = detect_lan_ipv4()
-                                    {
-                                        self.listen_ip_input = ip.to_string();
-                                    }
-                                });
-                                ui.end_row();
-
-                                ui.label("FPS");
-                                ui.add(egui::Slider::new(&mut self.profile.fps, MIN_FPS..=MAX_FPS));
-                                ui.end_row();
-
-                                ui.label("최대 해상도 변");
-                                ui.add(
-                                    egui::Slider::new(&mut self.profile.max_dim, MIN_MAX_DIM..=MAX_MAX_DIM)
-                                        .step_by(64.0),
-                                );
-                                ui.end_row();
-
-                                ui.label("JPEG 품질");
-                                ui.add(egui::Slider::new(
-                                    &mut self.profile.jpeg_quality,
-                                    MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY,
-                                ));
-                                ui.end_row();
-
-                                ui.label("창 닫기 동작");
-                                ui.checkbox(&mut self.profile.minimize_to_tray, "닫기 시 트레이로 숨기기");
-                                ui.end_row();
-                            });
-
-                        let desired = AppliedSettings {
-                            monitor_index: self.profile.monitor_index,
-                            fps: self.profile.fps,
-                            max_dim: self.profile.max_dim,
-                            jpeg_quality: self.profile.jpeg_quality,
-                        };
-                        let applied_matches = self.snapshot.applied_settings.as_ref() == Some(&desired);
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(!self.busy, egui::Button::new("설정 저장 및 적용"))
-                                .clicked()
-                            {
-                                self.restart_with_settings();
-                            }
-                            if self.running.is_some() {
-                                if applied_matches {
-                                    ui.label(egui::RichText::new("현재 엔진에 적용됨").small().weak());
-                                } else {
-                                    ui.label(egui::RichText::new("변경됨 — 적용 시 호스트가 재시작됩니다").small());
-                                }
-                            }
-                        });
-                    });
-
                 ui.add_space(8.0);
-                // Bottom Action Bar
-                ui.horizontal(|ui| {
-                    if self.running.is_some() {
-                        if ui.add_enabled(!self.busy, egui::Button::new("호스트 중지")).clicked() {
-                            self.stop_host();
+            }
+            SetupView::None => {}
+        }
+        if let Some(session) = take_session_to_register {
+            self.complete_registration(session);
+        } else if let Some(session) = take_session_to_cancel {
+            self.cancel_device_selection(session);
+        }
+    }
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("PC 및 화면 설정").size(18.0).strong());
+            ui.add_space(4.0);
+            egui::Grid::new("settings_grid")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("PC 이름");
+                    ui.text_edit_singleline(&mut self.profile.device_name);
+                    ui.end_row();
+
+                    ui.label("모니터");
+                    let current_label = self
+                        .monitors
+                        .get(self.profile.monitor_index)
+                        .map(|m| {
+                            let (w, h) = m.rect.size();
+                            let p = if m.primary { " (주 모니터)" } else { "" };
+                            format!(
+                                "모니터 {}: {}×{}{}",
+                                self.profile.monitor_index + 1,
+                                w,
+                                h,
+                                p
+                            )
+                        })
+                        .unwrap_or_else(|| "기본 모니터".into());
+                    egui::ComboBox::from_id_salt("monitor_select")
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            for (idx, m) in self.monitors.iter().enumerate() {
+                                let (w, h) = m.rect.size();
+                                let p = if m.primary { " (주 모니터)" } else { "" };
+                                ui.selectable_value(
+                                    &mut self.profile.monitor_index,
+                                    idx,
+                                    format!("모니터 {}: {}×{}{}", idx + 1, w, h, p),
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("내부 IPv4");
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut self.listen_ip_input);
+                        if ui.button("재감지").clicked()
+                            && let Some(ip) = detect_lan_ipv4()
+                        {
+                            self.detected_ip = Some(ip);
+                            self.listen_ip_input = ip.to_string();
                         }
-                    } else if matches!(self.setup, SetupView::None)
-                        && ui.add_enabled(!self.busy, egui::Button::new("호스트 시작")).clicked()
-                    {
-                        self.start_saved_host();
-                    }
+                    });
+                    ui.end_row();
 
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("다시 로그인 / 기기 재등록"))
-                        .clicked()
-                    {
-                        self.setup = SetupView::Credentials;
-                    }
+                    ui.label("TCP 포트");
+                    ui.add(egui::DragValue::new(&mut self.profile.listen_port).range(1..=65535));
+                    ui.end_row();
+                    ui.label("최대 FPS");
+                    ui.add(egui::Slider::new(&mut self.profile.fps, MIN_FPS..=MAX_FPS));
+                    ui.end_row();
 
-                    if self.tray.is_some() && ui.button("트레이로 숨기기").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    }
+                    ui.label("긴 변 (px)");
+                    ui.add(
+                        egui::Slider::new(&mut self.profile.max_dim, MIN_MAX_DIM..=MAX_MAX_DIM)
+                            .step_by(64.0),
+                    );
+                    ui.end_row();
 
-                    if ui.button("완전 종료").clicked() {
-                        self.shutdown_and_quit(&ctx);
-                    }
+                    ui.label("JPEG 품질");
+                    ui.add(egui::Slider::new(
+                        &mut self.profile.jpeg_quality,
+                        MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY,
+                    ));
+                    ui.end_row();
+
+                    ui.label("창 닫기 동작");
+                    ui.checkbox(
+                        &mut self.profile.minimize_to_tray,
+                        "닫기 시 트레이로 숨기기",
+                    );
+                    ui.end_row();
                 });
-                } // end if show_controls
+
+            let desired = AppliedSettings {
+                monitor_index: self.profile.monitor_index,
+                fps: self.profile.fps,
+                max_dim: self.profile.max_dim,
+                jpeg_quality: self.profile.jpeg_quality,
+            };
+            let applied_matches = self.snapshot.applied_settings.as_ref() == Some(&desired);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.busy, primary("저장 및 적용"))
+                    .clicked()
+                {
+                    if self.running.is_some() {
+                        self.confirm_settings_restart = true;
+                    } else {
+                        self.restart_with_settings();
+                    }
+                }
+                if self.running.is_some() {
+                    if applied_matches {
+                        ui.label(egui::RichText::new("화면 설정 적용됨").small().weak());
+                    } else {
+                        ui.label(egui::RichText::new("저장하면 호스트를 재시작합니다").small());
+                    }
+                }
             });
         });
+
+        ui.add_space(8.0);
+
+        if matches!(self.setup, SetupView::None) {
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.strong(format!("연결 계정  ·  {}", self.profile.account));
+                ui.weak(&self.profile.center_origin);
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("다시 로그인 / 기기 재등록"))
+                    .clicked()
+                {
+                    self.setup = SetupView::Credentials;
+                    self.settings_open = false;
+                }
+            });
+        }
     }
 }
 
@@ -1186,8 +1668,8 @@ pub fn run() -> Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 560.0])
-            .with_min_inner_size([420.0, 440.0])
+            .with_inner_size([560.0, 680.0])
+            .with_min_inner_size([480.0, 440.0])
             .with_icon(Arc::new(window_icon)),
         ..Default::default()
     };
@@ -1196,7 +1678,109 @@ pub fn run() -> Result<()> {
     eframe::run_native(
         "StrokeSpan Host",
         options,
-        Box::new(|_cc| Ok(Box::new(app))),
+        Box::new(|cc| {
+            theme(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|err| anyhow::anyhow!("GUI exited with error: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn device(id: u64) -> UsbDevice {
+        UsbDevice {
+            device_id: id,
+            serial: format!("serial-{id}"),
+            product_id: None,
+        }
+    }
+
+    #[test]
+    fn usb_selection_keeps_code_on_reorder_and_clears_it_on_change() {
+        let (a, b) = (device(1), device(2));
+        let mut panel = UsbPanel::default();
+        panel.update(Ok(UsbProbe::Ready(vec![a.clone()])));
+        panel.code = "a".repeat(32);
+        panel.update(Ok(UsbProbe::Ready(vec![b.clone(), a.clone()])));
+        assert_eq!(panel.selected, Some(a.clone()));
+        assert_eq!(panel.code.len(), 32);
+        panel.update(Err("temporary failure".into()));
+        assert_eq!(panel.selected, Some(a));
+        assert_eq!(panel.code.len(), 32);
+        panel.select(Some(b));
+        assert!(panel.code.is_empty());
+        panel.update(Ok(UsbProbe::Ready(vec![])));
+        assert!(panel.selected.is_none());
+    }
+
+    #[test]
+    fn usb_multiple_initial_devices_require_explicit_selection() {
+        let mut panel = UsbPanel::default();
+        panel.update(Ok(UsbProbe::Ready(vec![device(1), device(2)])));
+        assert!(panel.selected.is_none());
+    }
+
+    #[test]
+    fn usb_code_requires_exact_ascii_hex() {
+        assert!(valid_token(&"aB01".repeat(8)));
+        for value in [
+            "a".repeat(31),
+            "a".repeat(33),
+            format!("{}G", "a".repeat(31)),
+            format!("{} ", "a".repeat(31)),
+            "１".repeat(32),
+        ] {
+            assert!(!valid_token(&value));
+        }
+    }
+
+    #[test]
+    fn address_uses_live_pair_or_saved_pair_without_mixing() {
+        let profile = Profile {
+            listen_ip: Some("192.168.0.90".into()),
+            listen_port: 51000,
+            ..Default::default()
+        };
+        let live = display_address(Some("192.168.0.24:45902"), true, &profile, None);
+        assert_eq!(
+            live,
+            DisplayAddress {
+                source: AddressSource::Live,
+                ip: Some(Ipv4Addr::new(192, 168, 0, 24)),
+                port: 45902
+            }
+        );
+        let saved = display_address(None, false, &profile, None);
+        assert_eq!(saved.ip, Some(Ipv4Addr::new(192, 168, 0, 90)));
+        assert_eq!(saved.port, 51000);
+        for bad in [
+            None,
+            Some("invalid"),
+            Some("0.0.0.0:45902"),
+            Some("[::1]:45902"),
+        ] {
+            assert_eq!(display_address(bad, true, &profile, None).ip, None);
+        }
+    }
+
+    #[test]
+    fn address_auto_detection_and_special_ranges_are_distinguished() {
+        let profile = Profile::default();
+        let detected = Ipv4Addr::new(192, 168, 1, 7);
+        assert_eq!(
+            display_address(None, false, &profile, Some(detected)).source,
+            AddressSource::Detected
+        );
+        assert_eq!(
+            display_address(None, false, &profile, None).source,
+            AddressSource::Unavailable
+        );
+        assert!(address_hint(Some(Ipv4Addr::LOCALHOST)).contains("이 PC"));
+        assert!(address_hint(Some(Ipv4Addr::new(169, 254, 1, 2))).contains("링크"));
+        assert!(address_hint(Some(Ipv4Addr::new(100, 64, 1, 2))).contains("공유 주소"));
+    }
 }
