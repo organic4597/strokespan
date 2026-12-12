@@ -39,24 +39,49 @@ pub fn decode_pcm16_header(packet: &[u8]) -> Option<(u32, u16, &[u8])> {
     Some((sample_rate, channels, &packet[AUDIO_HEADER_LEN..]))
 }
 
-#[cfg(windows)]
+/// `Send + Sync` guard that cleanly stops the dedicated audio capture thread on drop.
 pub struct AudioCaptureGuard {
-    _stream: cpal::Stream,
+    #[cfg(windows)]
+    stop_tx: Option<std::sync::mpsc::Sender<()>>,
 }
 
-#[cfg(not(windows))]
-pub struct AudioCaptureGuard;
+#[cfg(windows)]
+impl Drop for AudioCaptureGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
 
-/// Spawns Windows WASAPI loopback capture on the default output device.
+/// Spawns Windows WASAPI loopback capture on a dedicated OS thread (`cpal::Stream` is `!Send`).
 /// Returns `None` gracefully if no audio device is available (e.g. headless CI).
 #[cfg(windows)]
 pub fn spawn_loopback_capture(tx: mpsc::Sender<Bytes>) -> Option<AudioCaptureGuard> {
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("strokespan-audio-loopback".into())
+        .spawn(move || {
+            run_wasapi_loopback(tx, stop_rx);
+        })
+        .ok()?;
+    Some(AudioCaptureGuard {
+        stop_tx: Some(stop_tx),
+    })
+}
+
+#[cfg(windows)]
+fn run_wasapi_loopback(tx: mpsc::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiver<()>) {
     use cpal::SampleFormat;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let host = cpal::default_host();
-    let device = host.default_output_device()?;
-    let supported = device.default_output_config().ok()?;
+    let Some(device) = host.default_output_device() else {
+        return;
+    };
+    let Ok(supported) = device.default_output_config() else {
+        return;
+    };
     let sample_rate = supported.sample_rate().0;
     let channels = supported.channels();
     let sample_format = supported.sample_format();
@@ -126,12 +151,15 @@ pub fn spawn_loopback_capture(tx: mpsc::Sender<Bytes>) -> Option<AudioCaptureGua
                 None,
             )
         }
-        _ => return None,
-    }
-    .ok()?;
+        _ => return,
+    };
 
-    stream.play().ok()?;
-    Some(AudioCaptureGuard { _stream: stream })
+    let Ok(stream) = stream else { return };
+    if stream.play().is_err() {
+        return;
+    }
+    let _ = stop_rx.recv();
+    drop(stream);
 }
 
 #[cfg(not(windows))]

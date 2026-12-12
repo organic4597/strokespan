@@ -97,7 +97,7 @@ private struct DisplayScreen: View {
                     } label: {
                         Image(systemName: settings.micMuted ? "mic.slash.fill" : "mic.fill")
                             .font(.body)
-                            .foregroundStyle(settings.micMuted ? .secondary : .blue)
+                            .foregroundStyle(settings.micMuted ? Color.secondary : Color.blue)
                             .frame(width: 38, height: 44)
                     }
                     .accessibilityLabel(settings.micMuted ? "Unmute microphone" : "Mute microphone")
