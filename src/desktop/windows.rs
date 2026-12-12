@@ -440,20 +440,17 @@ fn click(x: i32, y: i32, button: ClickButton, phase: PenPhase, scroll_y: i32) ->
         (ClickButton::Drag | ClickButton::Smart, PenPhase::Up) => {
             &[position, position | MOUSEEVENTF_LEFTUP]
         }
-        (ClickButton::Scroll, _) => &[position, position | MOUSEEVENTF_WHEEL],
+        (ClickButton::Scroll, _) => &[position, MOUSEEVENTF_WHEEL],
     };
     for &flags in sequence {
-        let wheel_data = if flags & MOUSEEVENTF_WHEEL != 0 {
-            scroll_y as u32
-        } else {
-            0
-        };
+        let is_wheel = flags & MOUSEEVENTF_WHEEL != 0;
+        let wheel_data = if is_wheel { scroll_y as u32 } else { 0 };
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    dx: absolute_x,
-                    dy: absolute_y,
+                    dx: if is_wheel { 0 } else { absolute_x },
+                    dy: if is_wheel { 0 } else { absolute_y },
                     mouseData: wheel_data,
                     dwFlags: flags,
                     time: 0,

@@ -126,7 +126,9 @@ final class USBConnection: ObservableObject {
         code = issued
         codeExpiresAt = pairingServer.expiresAt
         do {
-            let parameters = NWParameters.tcp
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let parameters = NWParameters(tls: nil, tcp: tcpOptions)
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: 45903)
             parameters.allowLocalEndpointReuse = true
             let options = NWProtocolWebSocket.Options()
@@ -307,27 +309,65 @@ final class USBConnection: ObservableObject {
 
     private func receive(_ connection: NWConnection) {
         connection.receiveMessage { [weak self] data, context, _, error in
-            Task { @MainActor in
-                guard let self, self.peer === connection else { return }
-                if let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata,
-                   metadata.opcode == .ping || metadata.opcode == .pong {
-                    self.receive(connection)
-                    return
-                }
-                guard error == nil, let data, data.count <= 8 * 1024 * 1024,
-                      let image = UIImage(data: data) else { connection.cancel(); return }
-                self.frame = image
+            guard let self else { return }
+            if let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata,
+               metadata.opcode == .ping || metadata.opcode == .pong {
                 self.receive(connection)
+                return
+            }
+            guard error == nil, let data, data.count <= 8 * 1024 * 1024 else {
+                Task { @MainActor in
+                    if self.peer === connection { connection.cancel() }
+                }
+                return
+            }
+            // Decode JPEG on the USB background queue so the main UI thread never stalls.
+            let decoded = UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
+            self.receive(connection)
+            guard let image = decoded else {
+                Task { @MainActor in
+                    if self.peer === connection { connection.cancel() }
+                }
+                return
+            }
+            Task { @MainActor in
+                guard self.peer === connection else { return }
+                self.frame = image
             }
         }
     }
 
     func send(_ sample: PenSample) {
         guard active, let peer else { return }
-        if sample.phase == .move, pending.last?.phase == .move {
-            pending[pending.count - 1] = sample
+        if sample.click == .scroll {
+            if pending.last?.click == .scroll,
+               let prev = pending.last?.scroll_y,
+               let cur = sample.scroll_y
+            {
+                let merged = max(-18.0, min(18.0, prev + cur))
+                pending[pending.count - 1] = PenSample(
+                    phase: .move,
+                    x: sample.x,
+                    y: sample.y,
+                    pressure: 0,
+                    tilt_x: 0,
+                    tilt_y: 0,
+                    click: .scroll,
+                    scroll_y: merged
+                )
+            } else if pending.count < 128 {
+                pending.append(sample)
+            }
+        } else if (sample.click == nil || sample.click == .drag || sample.click == .smart),
+                  sample.phase == .move
+        {
+            if pending.last?.phase == .move && pending.last?.click == sample.click {
+                pending[pending.count - 1] = sample
+            } else if pending.count < 128 {
+                pending.append(sample)
+            }
         } else {
-            guard pending.count < 64 else { peer.cancel(); return }
+            guard pending.count < 128 else { peer.cancel(); return }
             pending.append(sample)
         }
         drain(peer)

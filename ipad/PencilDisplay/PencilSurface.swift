@@ -151,11 +151,14 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard touch.type == .direct else { return false }
         if activePencil != nil { return false }
+        let isTwoFingerScroll = (gestureRecognizer === scrollGesture)
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastPencilActivity < writingGuardSeconds {
+        let guardWindow = isTwoFingerScroll ? 0.25 : writingGuardSeconds
+        if now - lastPencilActivity < guardWindow {
             return false
         }
-        if touch.majorRadius > maxFingerRadius {
+        let radiusLimit: CGFloat = isTwoFingerScroll ? 45.0 : maxFingerRadius
+        if touch.majorRadius > radiusLimit {
             return false
         }
         return true
@@ -316,7 +319,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         case .changed:
             let translationY = gesture.translation(in: self).y
             let deltaPt = translationY - lastScrollTranslationY
-            guard abs(deltaPt) >= 6 else { return }
+            guard abs(deltaPt) >= 3 else { return }
             lastScrollTranslationY = translationY
             // Natural-feeling scroll: dragging two fingers down scrolls page up (+wheel)
             let notches = max(-10.0, min(10.0, Double(deltaPt) / 28.0))
