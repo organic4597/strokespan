@@ -899,6 +899,7 @@ impl StrokeSpanApp {
     }
 
     fn usb_card(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette();
         let active = self.usb.worker.is_some();
         let count = match &self.usb.probe {
             Some(Ok(UsbProbe::Ready(devices))) => devices.len(),
@@ -994,8 +995,8 @@ impl StrokeSpanApp {
                     short_device(&cred.device_hint)
                 };
                 egui::Frame::new()
-                    .fill(BASE)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(p.inset)
+                    .stroke(Stroke::new(1.0, p.line))
                     .corner_radius(8)
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
@@ -1102,12 +1103,12 @@ impl StrokeSpanApp {
                     let response = ui.add_sized(
                         [ui.available_width(), 40.0],
                         egui::Button::new(RichText::new(text).strong().color(if picked {
-                            BLUE
+                            p.accent
                         } else {
-                            INK
+                            p.ink
                         }))
-                        .fill(if picked { TINT } else { BASE })
-                        .stroke(Stroke::new(1.0, if picked { BLUE } else { LINE }))
+                        .fill(if picked { p.selected_bg } else { p.inset })
+                        .stroke(Stroke::new(1.0, if picked { p.accent } else { p.line }))
                         .corner_radius(6),
                     );
                     if response.clicked() {
@@ -1388,12 +1389,8 @@ impl Palette {
 }
 
 // Semantic aliases kept for inline widgets (resolved dynamically via Palette in UI).
-const BASE: Color32 = Color32::from_rgb(243, 241, 236);
-const LINE: Color32 = Color32::from_rgb(224, 220, 212);
-const INK: Color32 = Color32::from_rgb(24, 24, 27);
 const MUTED: Color32 = Color32::from_rgb(107, 106, 102);
 const BLUE: Color32 = Color32::from_rgb(37, 99, 235);
-const TINT: Color32 = Color32::from_rgb(232, 238, 252);
 const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 const WARN: Color32 = Color32::from_rgb(217, 119, 6);
 
@@ -1577,79 +1574,85 @@ impl eframe::App for StrokeSpanApp {
                 });
             });
         }
-        let p = if self.dark_mode {
-            Palette::dark()
-        } else {
-            Palette::light()
-        };
+        let p = self.palette();
         self.settings_open = self.active_tab == NavTab::Settings;
 
-        egui::Frame::NONE.fill(p.canvas).show(ui, |ui| {
-            let total = ui.available_size();
-            ui.set_min_size(total);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
+        egui::Frame::central_panel(ui.style())
+            .fill(p.canvas)
+            .inner_margin(egui::Margin::symmetric(20, 18))
+            .show(ui, |ui| {
+                // Clean single-row header
+                ui.horizontal(|ui| {
+                    let logo = self.logo.get_or_insert_with(|| {
+                        ctx.load_texture(
+                            "StrokeSpan",
+                            egui::ColorImage::from_rgba_unmultiplied(
+                                [64, 64],
+                                include_bytes!("../assets/tray-icon-64.rgba"),
+                            ),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                    ui.image((logo.id(), vec2(28.0, 28.0)));
+                    ui.label(RichText::new("StrokeSpan").size(18.0).strong().color(p.ink));
+                    ui.label(RichText::new("v0.3").size(12.0).color(p.muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("종료").clicked() {
+                            self.shutdown_and_quit(&ctx);
+                        }
+                        if self.tray.is_some() && ui.button("트레이").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        }
+                        let theme_btn = if self.dark_mode {
+                            "라이트"
+                        } else {
+                            "다크"
+                        };
+                        if ui.button(theme_btn).clicked() {
+                            self.dark_mode = !self.dark_mode;
+                            apply_theme(&ctx, self.dark_mode);
+                        }
+                    });
+                });
 
-                // Left Navigation Sidebar
-                let sidebar_w = 176.0;
+                ui.add_space(10.0);
+
+                // Pixel-exact 3-tab segmented control using egui::Ui::columns(3)
                 egui::Frame::NONE
                     .fill(p.sidebar)
-                    .inner_margin(egui::Margin::symmetric(14, 18))
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(8)
+                    .inner_margin(4)
                     .show(ui, |ui| {
-                        ui.set_min_size(vec2(sidebar_w - 28.0, total.y - 36.0));
-                        ui.set_max_width(sidebar_w - 28.0);
-                        ui.vertical(|ui| {
-                            // Brand header
-                            ui.horizontal(|ui| {
-                                let logo = self.logo.get_or_insert_with(|| {
-                                    ctx.load_texture(
-                                        "StrokeSpan",
-                                        egui::ColorImage::from_rgba_unmultiplied(
-                                            [64, 64],
-                                            include_bytes!("../assets/tray-icon-64.rgba"),
-                                        ),
-                                        egui::TextureOptions::LINEAR,
-                                    )
-                                });
-                                ui.image((logo.id(), vec2(26.0, 26.0)));
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.label(
-                                        RichText::new("StrokeSpan")
-                                            .size(15.0)
-                                            .strong()
-                                            .color(p.ink),
-                                    );
-                                    ui.label(RichText::new("Host v0.3").size(11.0).color(p.muted));
-                                });
-                            });
-                            ui.add_space(18.0);
-
-                            let usb_live = self.usb.worker.is_some();
-                            let wifi_live = self.running.is_some();
-                            let nav_items = [
-                                (NavTab::Usb, "USB 유선", usb_live),
-                                (NavTab::Wireless, "무선 (Wi-Fi)", wifi_live),
-                                (NavTab::Settings, "설정", false),
-                            ];
-                            for (tab, label, active_dot) in nav_items {
-                                let selected = self.active_tab == tab;
-                                let enabled = tab != NavTab::Settings || self.usb.worker.is_none();
-                                let btn_text = if active_dot {
-                                    format!("●  {label}")
+                        let usb_live = self.usb.worker.is_some();
+                        let wifi_live = self.running.is_some();
+                        let tabs = [
+                            (
+                                NavTab::Usb,
+                                if usb_live {
+                                    "● USB 유선"
                                 } else {
-                                    label.to_string()
-                                };
+                                    "USB 유선"
+                                },
+                                true,
+                            ),
+                            (
+                                NavTab::Wireless,
+                                if wifi_live {
+                                    "● 무선 (Wi-Fi)"
+                                } else {
+                                    "무선 (Wi-Fi)"
+                                },
+                                true,
+                            ),
+                            (NavTab::Settings, "설정", self.usb.worker.is_none()),
+                        ];
+                        ui.columns(3, |cols| {
+                            for (idx, (tab, label, enabled)) in tabs.into_iter().enumerate() {
+                                let selected = self.active_tab == tab;
+                                let text_color = if selected { p.accent } else { p.ink };
                                 let btn = egui::Button::new(
-                                    RichText::new(btn_text).size(13.5).strong().color(
-                                        if selected {
-                                            p.accent
-                                        } else if active_dot {
-                                            p.green
-                                        } else {
-                                            p.ink
-                                        },
-                                    ),
+                                    RichText::new(label).size(13.5).strong().color(text_color),
                                 )
                                 .fill(if selected {
                                     p.surface
@@ -1661,9 +1664,9 @@ impl eframe::App for StrokeSpanApp {
                                 } else {
                                     Stroke::NONE
                                 })
-                                .corner_radius(7)
-                                .min_size(vec2(ui.available_width(), 36.0));
-                                if ui.add_enabled(enabled, btn).clicked() {
+                                .corner_radius(6)
+                                .min_size(vec2(cols[idx].available_width(), 32.0));
+                                if cols[idx].add_enabled(enabled, btn).clicked() {
                                     if self.active_tab == NavTab::Settings
                                         && tab != NavTab::Settings
                                     {
@@ -1675,117 +1678,49 @@ impl eframe::App for StrokeSpanApp {
                                     self.settings_open = tab == NavTab::Settings;
                                 }
                             }
-
-                            // Bottom-aligned utility actions
-                            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("종료").size(12.5).color(p.muted),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::new(1.0, p.line))
-                                        .min_size(vec2(ui.available_width(), 30.0))
-                                        .corner_radius(6),
-                                    )
-                                    .clicked()
-                                {
-                                    self.shutdown_and_quit(&ctx);
-                                }
-                                if self.tray.is_some()
-                                    && ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("트레이로 숨기기")
-                                                    .size(12.5)
-                                                    .color(p.muted),
-                                            )
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::new(1.0, p.line))
-                                            .min_size(vec2(ui.available_width(), 30.0))
-                                            .corner_radius(6),
-                                        )
-                                        .clicked()
-                                {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                                }
-                                let mode_label = if self.dark_mode {
-                                    "라이트 모드"
-                                } else {
-                                    "다크 모드"
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(mode_label).size(12.5).color(p.ink),
-                                        )
-                                        .fill(p.surface)
-                                        .stroke(Stroke::new(1.0, p.line))
-                                        .min_size(vec2(ui.available_width(), 30.0))
-                                        .corner_radius(6),
-                                    )
-                                    .clicked()
-                                {
-                                    self.dark_mode = !self.dark_mode;
-                                    apply_theme(&ctx, self.dark_mode);
-                                }
-                            });
                         });
                     });
 
-                // 1px vertical divider between rail and workspace
-                let (div_rect, _) =
-                    ui.allocate_exact_size(vec2(1.0, total.y), egui::Sense::hover());
-                ui.painter().rect_filled(div_rect, 0.0, p.line);
+                ui.add_space(12.0);
 
-                // Right Main Workspace
-                egui::Frame::NONE
-                    .fill(p.canvas)
-                    .inner_margin(egui::Margin::symmetric(24, 20))
+                // Main scrollable workspace (single focused view, zero clipping)
+                egui::ScrollArea::vertical()
+                    .id_salt(self.active_tab as u8)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_min_size(vec2(
-                            (total.x - sidebar_w - 49.0).max(260.0),
-                            total.y - 40.0,
-                        ));
-                        egui::ScrollArea::vertical()
-                            .id_salt(self.active_tab as u8)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if let Some(err) = &self.error_notice {
-                                    egui::Frame::NONE
-                                        .fill(p.inset)
-                                        .stroke(Stroke::new(1.0, p.warn))
-                                        .corner_radius(8)
-                                        .inner_margin(10)
-                                        .show(ui, |ui| {
-                                            ui.colored_label(p.warn, err);
-                                        });
-                                    ui.add_space(10.0);
-                                } else if let Some(notice) = &self.status_notice {
-                                    ui.label(RichText::new(notice).size(12.5).color(p.muted));
-                                    ui.add_space(6.0);
-                                }
+                        if let Some(err) = &self.error_notice {
+                            egui::Frame::NONE
+                                .fill(p.inset)
+                                .stroke(Stroke::new(1.0, p.warn))
+                                .corner_radius(8)
+                                .inner_margin(10)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.colored_label(p.warn, err);
+                                });
+                            ui.add_space(10.0);
+                        } else if let Some(notice) = &self.status_notice {
+                            ui.label(RichText::new(notice).size(12.5).color(p.muted));
+                            ui.add_space(6.0);
+                        }
 
-                                match self.active_tab {
-                                    NavTab::Usb => {
-                                        card_with(p).show(ui, |ui| self.usb_card(ui));
-                                    }
-                                    NavTab::Wireless => {
-                                        card_with(p).show(ui, |ui| self.network(ui));
-                                        if self.usb.worker.is_none() {
-                                            ui.add_space(12.0);
-                                            self.account(ui);
-                                        }
-                                    }
-                                    NavTab::Settings => {
-                                        self.settings(ui);
-                                    }
+                        match self.active_tab {
+                            NavTab::Usb => {
+                                card_with(p).show(ui, |ui| self.usb_card(ui));
+                            }
+                            NavTab::Wireless => {
+                                card_with(p).show(ui, |ui| self.network(ui));
+                                if self.usb.worker.is_none() {
+                                    ui.add_space(12.0);
+                                    self.account(ui);
                                 }
-                            });
+                            }
+                            NavTab::Settings => {
+                                self.settings(ui);
+                            }
+                        }
                     });
             });
-        });
     }
 }
 
@@ -1799,6 +1734,7 @@ impl StrokeSpanApp {
     }
 
     fn network(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette();
         let (label, color) = phase_label_and_color(&self.snapshot.phase);
         section_title(ui, "무선 연결", label, color);
         let address = display_address(
@@ -1812,7 +1748,8 @@ impl StrokeSpanApp {
         let ip = address.ip;
         let port = address.port;
         egui::Frame::NONE
-            .fill(BASE)
+            .fill(p.inset)
+            .stroke(Stroke::new(1.0, p.line))
             .inner_margin(12)
             .corner_radius(9)
             .show(ui, |ui| {
@@ -2205,8 +2142,8 @@ pub fn run() -> Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([700.0, 560.0])
-            .with_min_inner_size([540.0, 440.0])
+            .with_inner_size([560.0, 620.0])
+            .with_min_inner_size([480.0, 440.0])
             .with_icon(Arc::new(window_icon)),
         ..Default::default()
     };
