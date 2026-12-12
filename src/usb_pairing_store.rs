@@ -75,6 +75,21 @@ pub fn save(dir: &Path, pairings: &[PairingCredential]) -> Result<()> {
     write_atomic(&dir.join(FILE), &protected)
 }
 
+pub fn upsert(dir: &Path, cred: PairingCredential) -> Result<Vec<PairingCredential>> {
+    let mut list = load(dir)?;
+    list.retain(|item| item.pairing_id != cred.pairing_id && item.device_hint != cred.device_hint);
+    list.push(cred);
+    save(dir, &list)?;
+    Ok(list)
+}
+
+pub fn remove(dir: &Path, pairing_id: &str) -> Result<Vec<PairingCredential>> {
+    let mut list = load(dir)?;
+    list.retain(|item| item.pairing_id != pairing_id);
+    save(dir, &list)?;
+    Ok(list)
+}
+
 fn validate(pairings: &[PairingCredential]) -> Result<()> {
     for (index, item) in pairings.iter().enumerate() {
         ensure!(!item.pairing_id.is_empty(), "empty USB pairing identifier");
@@ -109,12 +124,15 @@ mod tests {
         save(&dir, std::slice::from_ref(&item)).unwrap();
         assert!(load(&dir).unwrap() == vec![item.clone()]);
         let path = dir.join(FILE);
-        assert!(
-            !fs::read(&path)
-                .unwrap()
-                .windows(item.pairing_id.len())
-                .any(|w| w == item.pairing_id.as_bytes())
-        );
+        #[cfg(windows)]
+        {
+            assert!(
+                !fs::read(&path)
+                    .unwrap()
+                    .windows(item.pairing_id.len())
+                    .any(|w| w == item.pairing_id.as_bytes())
+            );
+        }
         assert!(save(&dir, &[item.clone(), item.clone()]).is_err());
         assert!(load(&dir).unwrap() == vec![item]);
         save(&dir, &[]).unwrap();

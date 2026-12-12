@@ -123,3 +123,304 @@ async fn cable_loss_releases_pen() -> Result<()> {
 async fn manual_stop_releases_mouse_drag() -> Result<()> {
     timeout(Duration::from_secs(8), exercise(CODE, true)).await?
 }
+
+mod v2_pairing_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use pencil_display::usb_auth::{
+        PROTOCOL_VERSION, WireMsg, derive_pair_keys, from_hex, pair_proof, resume_proof, to_hex,
+    };
+    use pencil_display::usb_pairing_store;
+    use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
+    use ring::rand::{SecureRandom, SystemRandom};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    fn v2_backend() -> Arc<Backend> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        Arc::new(Backend {
+            opens: AtomicUsize::new(0),
+            events: tx,
+        })
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("strokespan-usb-v2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn mock_ipad_pair_server(
+        expected_code: &'static str,
+        pairing_id: &'static str,
+        fail_ipad_storage: bool,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<Option<[u8; 32]>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            let Some(Ok(Message::Text(txt))) = ws.next().await else {
+                return None;
+            };
+            let WireMsg::PairHello {
+                v: 2,
+                c_pub,
+                c_nonce,
+            } = serde_json::from_str(&txt).unwrap()
+            else {
+                return None;
+            };
+            let c_pub = from_hex::<32>(&c_pub).unwrap();
+            let c_nonce = from_hex::<16>(&c_nonce).unwrap();
+
+            let rng = SystemRandom::new();
+            let s_priv = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
+            let s_pub: [u8; 32] = s_priv
+                .compute_public_key()
+                .unwrap()
+                .as_ref()
+                .try_into()
+                .unwrap();
+            let mut s_nonce = [0u8; 16];
+            rng.fill(&mut s_nonce).unwrap();
+
+            let shared: [u8; 32] = agreement::agree_ephemeral(
+                s_priv,
+                &UnparsedPublicKey::new(&X25519, &c_pub),
+                |r| -> Result<[u8; 32], ()> { Ok(r.try_into().unwrap()) },
+            )
+            .unwrap()
+            .unwrap();
+            let (auth_key, secret) =
+                derive_pair_keys(&shared, &c_pub, &s_pub, &c_nonce, &s_nonce, expected_code);
+            let s_proof = pair_proof(
+                &auth_key,
+                b"server-proof:",
+                &c_pub,
+                &s_pub,
+                &c_nonce,
+                &s_nonce,
+            );
+
+            let challenge = serde_json::to_string(&WireMsg::PairChallenge {
+                v: PROTOCOL_VERSION,
+                s_pub: to_hex(&s_pub),
+                s_nonce: to_hex(&s_nonce),
+                s_proof: to_hex(&s_proof),
+                pairing_id: pairing_id.into(),
+            })
+            .unwrap();
+            ws.send(Message::Text(challenge.into())).await.unwrap();
+
+            let Some(Ok(Message::Text(fin))) = ws.next().await else {
+                return None;
+            };
+            match serde_json::from_str::<WireMsg>(&fin).unwrap() {
+                WireMsg::PairFinish { v: 2, c_proof } => {
+                    let expected_c = pair_proof(
+                        &auth_key,
+                        b"client-proof:",
+                        &c_pub,
+                        &s_pub,
+                        &c_nonce,
+                        &s_nonce,
+                    );
+                    assert_eq!(from_hex::<32>(&c_proof).unwrap(), expected_c);
+                }
+                _ => return None,
+            }
+
+            if fail_ipad_storage {
+                let err = serde_json::to_string(&WireMsg::Error {
+                    v: PROTOCOL_VERSION,
+                    code: "ipad_storage_failed".into(),
+                })
+                .unwrap();
+                ws.send(Message::Text(err.into())).await.unwrap();
+                return None;
+            }
+
+            let ready = serde_json::to_string(&WireMsg::Ready {
+                v: PROTOCOL_VERSION,
+                paired: true,
+                pairing_id: pairing_id.into(),
+            })
+            .unwrap();
+            ws.send(Message::Text(ready.into())).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+            Some(secret)
+        });
+        (addr, handle)
+    }
+
+    async fn mock_ipad_resume_server(
+        stored: Option<(&'static str, [u8; 32])>,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            let Some(Ok(Message::Text(txt))) = ws.next().await else {
+                return;
+            };
+            let WireMsg::ResumeHello {
+                v: 2,
+                pairing_id,
+                c_nonce,
+            } = serde_json::from_str(&txt).unwrap()
+            else {
+                return;
+            };
+            let c_nonce = from_hex::<16>(&c_nonce).unwrap();
+            let Some((expected_id, secret)) = stored else {
+                let err = serde_json::to_string(&WireMsg::Error {
+                    v: PROTOCOL_VERSION,
+                    code: "unknown_pairing".into(),
+                })
+                .unwrap();
+                let _ = ws.send(Message::Text(err.into())).await;
+                return;
+            };
+            assert_eq!(pairing_id, expected_id);
+            let s_nonce = [0x77u8; 16];
+            let s_proof = resume_proof(&secret, b"resume-server:", &pairing_id, &c_nonce, &s_nonce);
+            let ch = serde_json::to_string(&WireMsg::ResumeChallenge {
+                v: PROTOCOL_VERSION,
+                s_nonce: to_hex(&s_nonce),
+                s_proof: to_hex(&s_proof),
+            })
+            .unwrap();
+            ws.send(Message::Text(ch.into())).await.unwrap();
+            let Some(Ok(Message::Text(fin))) = ws.next().await else {
+                return;
+            };
+            let WireMsg::ResumeFinish { v: 2, c_proof } = serde_json::from_str(&fin).unwrap()
+            else {
+                return;
+            };
+            let expected_c =
+                resume_proof(&secret, b"resume-client:", &pairing_id, &c_nonce, &s_nonce);
+            assert_eq!(from_hex::<32>(&c_proof).unwrap(), expected_c);
+            let ready = serde_json::to_string(&WireMsg::Ready {
+                v: PROTOCOL_VERSION,
+                paired: true,
+                pairing_id,
+            })
+            .unwrap();
+            ws.send(Message::Text(ready.into())).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn v2_pair_leading_zero_persists_and_resumes_cleanly() {
+        let dir = temp_dir();
+        let (addr, server_handle) = mock_ipad_pair_server("004219", "pair-uuid-1", false).await;
+        let stream = Box::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let (session, cred) = RunningUsbSession::pair_v2_from_stream(
+            stream,
+            "ipad-serial-1".into(),
+            "004219".into(),
+            &dir,
+            v2_backend(),
+            DisplayRect::new(0, 0, 100, 100).unwrap(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        session.stop().await.unwrap();
+        let server_secret = server_handle.await.unwrap().unwrap();
+        assert_eq!(cred.pairing_id, "pair-uuid-1");
+        assert_eq!(cred.secret, server_secret);
+        assert!(usb_pairing_store::load(&dir).unwrap() == vec![cred.clone()]);
+
+        // Now resume with persisted credential without any 6-digit code
+        let resume_addr = mock_ipad_resume_server(Some(("pair-uuid-1", server_secret))).await;
+        let stream2 = Box::new(tokio::net::TcpStream::connect(resume_addr).await.unwrap());
+        let resumed = RunningUsbSession::resume_v2_from_stream(
+            stream2,
+            "ipad-serial-1".into(),
+            &cred,
+            v2_backend(),
+            DisplayRect::new(0, 0, 100, 100).unwrap(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        resumed.stop().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v2_pair_ipad_storage_failure_rolls_back_host_store() {
+        let dir = temp_dir();
+        let (addr, _server_handle) = mock_ipad_pair_server("012345", "pair-uuid-2", true).await;
+        let stream = Box::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let err = RunningUsbSession::pair_v2_from_stream(
+            stream,
+            "ipad-serial-2".into(),
+            "012345".into(),
+            &dir,
+            v2_backend(),
+            DisplayRect::new(0, 0, 100, 100).unwrap(),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(usb_pairing_store::load(&dir).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v2_pair_wrong_code_and_revoked_resume_fail_without_downgrade() {
+        let dir = temp_dir();
+        let (addr, _) = mock_ipad_pair_server("012345", "pair-uuid-3", false).await;
+        let stream = Box::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let err = RunningUsbSession::pair_v2_from_stream(
+            stream,
+            "ipad-serial-3".into(),
+            "999999".into(),
+            &dir,
+            v2_backend(),
+            DisplayRect::new(0, 0, 100, 100).unwrap(),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(usb_pairing_store::load(&dir).unwrap().is_empty());
+
+        let resume_addr = mock_ipad_resume_server(None).await;
+        let stream2 = Box::new(tokio::net::TcpStream::connect(resume_addr).await.unwrap());
+        let fake_cred = usb_pairing_store::PairingCredential {
+            pairing_id: "revoked-1".into(),
+            device_hint: "ipad-serial-3".into(),
+            secret: [9u8; 32],
+        };
+        let err2 = RunningUsbSession::resume_v2_from_stream(
+            stream2,
+            "ipad-serial-3".into(),
+            &fake_cred,
+            v2_backend(),
+            DisplayRect::new(0, 0, 100, 100).unwrap(),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(err2.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

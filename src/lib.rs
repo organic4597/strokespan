@@ -9,6 +9,6 @@ pub mod protocol;
 pub mod registration;
 pub mod session;
 pub mod usb;
-#[cfg(windows)]
+pub mod usb_auth;
 pub mod usb_pairing_store;
 pub mod usb_runtime;

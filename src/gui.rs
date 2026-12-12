@@ -16,7 +16,9 @@ use pencil_display::profile::{
 };
 use pencil_display::registration::{self, AccountSession};
 use pencil_display::usb::{self, UsbDevice, UsbProbe};
-use pencil_display::usb_runtime::{RunningUsbSession, UsbPhase, valid_token};
+use pencil_display::usb_auth::{UsbAuthFailure, valid_pair_code};
+use pencil_display::usb_pairing_store::{self, PairingCredential};
+use pencil_display::usb_runtime::{RunningUsbSession, UsbPhase};
 use tokio::sync::oneshot;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -60,6 +62,8 @@ fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>> {
 
 enum WorkerEvent {
     UsbProbed(Result<UsbProbe, String>),
+    UsbPaired(PairingCredential),
+    UsbPairingRevoked(String),
     UsbStreaming(UsbPhase),
     UsbEnded(Result<(), String>),
     Started(Box<RunningHost>),
@@ -196,6 +200,26 @@ fn address_hint(ip: Option<std::net::Ipv4Addr>) -> &'static str {
     }
 }
 
+#[derive(Clone)]
+enum UsbConnectAction {
+    Pair {
+        device: UsbDevice,
+        code6: String,
+    },
+    Resume {
+        device: UsbDevice,
+        credential: PairingCredential,
+    },
+}
+
+impl UsbConnectAction {
+    fn device(&self) -> &UsbDevice {
+        match self {
+            Self::Pair { device, .. } | Self::Resume { device, .. } => device,
+        }
+    }
+}
+
 #[derive(Default)]
 struct UsbPanel {
     probe: Option<Result<UsbProbe, String>>,
@@ -204,6 +228,11 @@ struct UsbPanel {
     phase: UsbPhase,
     cancel: Option<oneshot::Sender<()>>,
     worker: Option<tokio::task::JoinHandle<()>>,
+    pairings: Vec<PairingCredential>,
+    pairings_corrupt: Option<String>,
+    last_connected_hint: Option<String>,
+    manual_disconnect_suppressed: bool,
+    auto_attempted_serial: Option<String>,
 }
 
 impl UsbPanel {
@@ -224,6 +253,11 @@ impl UsbPanel {
             // A temporary discovery failure does not mean the selected device was unplugged.
             _ => self.selected.clone(),
         };
+        if let Ok(UsbProbe::Ready(devices)) = &result {
+            if devices.is_empty() {
+                self.auto_attempted_serial = None;
+            }
+        }
         self.select(selected);
         self.probe = Some(result);
     }
@@ -233,12 +267,27 @@ impl UsbPanel {
             let _ = cancel.send(());
         }
     }
+
+    fn unique_pairing_for_serial(&self, serial: &str) -> Option<&PairingCredential> {
+        if serial.is_empty() {
+            return None;
+        }
+        let mut matches = self
+            .pairings
+            .iter()
+            .filter(|cred| !cred.device_hint.is_empty() && cred.device_hint == serial);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
 }
 
 struct StrokeSpanApp {
     settings_open: bool,
     confirm_usb_switch: bool,
-    switch_device: Option<UsbDevice>,
+    switch_action: Option<UsbConnectAction>,
     confirm_settings_restart: bool,
     saved_profile: Profile,
     detected_ip: Option<std::net::Ipv4Addr>,
@@ -331,11 +380,22 @@ impl StrokeSpanApp {
             }
         });
 
+        let mut usb = UsbPanel::default();
+        match usb_pairing_store::load(&data_dir) {
+            Ok(pairings) => {
+                usb.last_connected_hint = pairings.last().map(|p| p.device_hint.clone());
+                usb.pairings = pairings;
+            }
+            Err(err) => {
+                usb.pairings_corrupt = Some(err.to_string());
+            }
+        }
+
         let mut app = Self {
-            usb: UsbPanel::default(),
+            usb,
             settings_open: false,
             confirm_usb_switch: false,
-            switch_device: None,
+            switch_action: None,
             confirm_settings_restart: false,
             saved_profile: profile.clone(),
             detected_ip,
@@ -674,20 +734,44 @@ impl StrokeSpanApp {
         });
     }
 
-    fn start_usb(&mut self) {
-        let Some(device) = self.usb.selected.clone() else {
+    fn queue_usb_action(&mut self, action: UsbConnectAction) {
+        if self.running.is_some() {
+            self.switch_action = Some(action);
+            self.confirm_usb_switch = true;
+        } else {
+            self.start_usb_action(action, false);
+        }
+    }
+
+    fn start_usb_action(&mut self, action: UsbConnectAction, is_auto: bool) {
+        if self.busy || self.usb.worker.is_some() {
             return;
-        };
-        if self.busy || self.usb.worker.is_some() || !valid_token(&self.usb.code) {
-            return;
+        }
+        if let UsbConnectAction::Pair { code6, .. } = &action {
+            if !valid_pair_code(code6) {
+                return;
+            }
+            if self.usb.pairings_corrupt.is_some() {
+                self.error_notice = Some(
+                    "USB 등록 저장소가 손상되어 새 등록을 저장할 수 없습니다. 아래에서 저장소를 확인하세요.".into(),
+                );
+                return;
+            }
         }
         let Some(display) = self.selected_monitor().map(|m| m.rect) else {
             self.error_notice = Some("사용 가능한 모니터가 없습니다.".into());
             return;
         };
+        if !is_auto {
+            self.usb.manual_disconnect_suppressed = false;
+            self.usb.auto_attempted_serial = None;
+        }
+        if matches!(action, UsbConnectAction::Pair { .. }) {
+            self.usb.code.clear();
+        }
         let backend = self.make_backend();
         let interval = Duration::from_secs(1) / self.profile.fps.max(1);
-        let token = std::mem::take(&mut self.usb.code);
+        let data_dir = self.data_dir.clone();
         let host = self.running.take();
         let tx = self.events_tx.clone();
         let (cancel, mut cancelled) = oneshot::channel();
@@ -707,23 +791,58 @@ impl StrokeSpanApp {
                     let _ = tx.send(WorkerEvent::UsbEnded(Ok(())));
                     return;
                 }
-                let start = RunningUsbSession::start(
-                    device.device_id,
-                    device.serial,
-                    token,
-                    backend,
-                    display,
-                    interval,
-                );
-                let result = tokio::select! {
-                    biased;
-                    _ = &mut cancelled => Ok(()),
-                    session = start => match session {
-                        Ok(session) => {
-                            let _ = tx.send(WorkerEvent::UsbStreaming(session.phase.clone()));
-                            session.wait_or_stop(cancelled).await
+                let result = match action {
+                    UsbConnectAction::Pair { device, code6 } => {
+                        let start = RunningUsbSession::start_pair_v2(
+                            device.device_id,
+                            device.serial,
+                            code6,
+                            &data_dir,
+                            backend,
+                            display,
+                            interval,
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = &mut cancelled => Ok(()),
+                            res = start => match res {
+                                Ok((session, cred)) => {
+                                    let _ = tx.send(WorkerEvent::UsbPaired(cred));
+                                    let _ = tx.send(WorkerEvent::UsbStreaming(session.phase.clone()));
+                                    session.wait_or_stop(cancelled).await
+                                }
+                                Err(err) => Err(err),
+                            }
                         }
-                        Err(err) => Err(err),
+                    }
+                    UsbConnectAction::Resume { device, credential } => {
+                        let pairing_id = credential.pairing_id.clone();
+                        let start = RunningUsbSession::start_resume_v2(
+                            device.device_id,
+                            device.serial,
+                            &credential,
+                            backend,
+                            display,
+                            interval,
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = &mut cancelled => Ok(()),
+                            res = start => match res {
+                                Ok(session) => {
+                                    let _ = tx.send(WorkerEvent::UsbStreaming(session.phase.clone()));
+                                    session.wait_or_stop(cancelled).await
+                                }
+                                Err(err) => {
+                                    if err.downcast_ref::<UsbAuthFailure>()
+                                        == Some(&UsbAuthFailure::UnknownPairing)
+                                    {
+                                        let _ = tx.send(WorkerEvent::UsbPairingRevoked(pairing_id));
+                                    }
+                                    Err(err)
+                                }
+                            }
+                        }
                     }
                 };
                 let _ = tx.send(WorkerEvent::UsbEnded(result.map_err(|e| e.to_string())));
@@ -734,6 +853,39 @@ impl StrokeSpanApp {
                 )));
             }
         }));
+    }
+
+    fn maybe_auto_connect_usb(&mut self) {
+        if self.quitting
+            || self.busy
+            || self.running.is_some()
+            || self.usb.worker.is_some()
+            || self.confirm_usb_switch
+            || self.confirm_settings_restart
+            || self.usb.pairings_corrupt.is_some()
+        {
+            return;
+        }
+        let Some(Ok(UsbProbe::Ready(devices))) = &self.usb.probe else {
+            return;
+        };
+        let Some(device) = usb_pairing_store::automatic_candidate(
+            devices,
+            self.usb.last_connected_hint.as_deref(),
+            self.usb.manual_disconnect_suppressed,
+            false,
+        )
+        .cloned() else {
+            return;
+        };
+        if self.usb.auto_attempted_serial.as_deref() == Some(device.serial.as_str()) {
+            return;
+        }
+        let Some(credential) = self.usb.unique_pairing_for_serial(&device.serial).cloned() else {
+            return;
+        };
+        self.usb.auto_attempted_serial = Some(device.serial.clone());
+        self.start_usb_action(UsbConnectAction::Resume { device, credential }, true);
     }
 
     fn usb_card(&mut self, ui: &mut egui::Ui) {
@@ -762,7 +914,7 @@ impl StrokeSpanApp {
             } else {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("연결 상태를 확인하고 있습니다.");
+                    ui.label("USB 상호 인증 및 연결을 진행하고 있습니다.");
                 });
             }
             let action = if matches!(self.usb.phase, UsbPhase::Connecting) {
@@ -771,14 +923,36 @@ impl StrokeSpanApp {
                 "USB 연결 끊기"
             };
             if self.usb.cancel.is_some() && ui.button(action).clicked() {
+                self.usb.manual_disconnect_suppressed = true;
                 self.usb.cancel();
             }
             return;
         }
+        if let Some(corrupt) = self.usb.pairings_corrupt.clone() {
+            ui.colored_label(
+                WARN,
+                "저장된 USB 기기 자격(usb_pairings.bin)을 읽지 못했습니다. 자동 덮어쓰기를 중단했습니다.",
+            );
+            ui.collapsing("저장소 오류 세부 정보", |ui| {
+                ui.label(corrupt);
+            });
+            if ui.button("손상된 USB 저장소 초기화").clicked() {
+                match usb_pairing_store::save(&self.data_dir, &[]) {
+                    Ok(()) => {
+                        self.usb.pairings.clear();
+                        self.usb.pairings_corrupt = None;
+                        self.status_notice = Some("USB 등록 저장소를 초기화했습니다.".into());
+                    }
+                    Err(err) => {
+                        self.error_notice = Some(format!("USB 저장소 초기화 실패: {err}"));
+                    }
+                }
+            }
+        }
         if let UsbPhase::Error { message } = &self.usb.phase {
             ui.colored_label(
                 WARN,
-                "연결이 끊겼습니다. iPad의 USB 대기 상태와 코드를 확인하세요.",
+                "USB 인증 또는 연결에 실패했습니다. iPad의 USB 대기 상태와 코드를 확인하세요.",
             );
             ui.collapsing("오류 세부 정보", |ui| {
                 ui.label(message);
@@ -786,6 +960,87 @@ impl StrokeSpanApp {
         } else if let UsbPhase::Disconnected { reason } = &self.usb.phase {
             ui.label(reason);
         }
+
+        let detected_devices: Vec<UsbDevice> = match &self.usb.probe {
+            Some(Ok(UsbProbe::Ready(devices))) => devices.clone(),
+            _ => Vec::new(),
+        };
+
+        // Registered USB device cards (always visible, supports offline deletion and 1-click resume)
+        if !self.usb.pairings.is_empty() {
+            ui.add_space(4.0);
+            ui.strong("등록된 USB 기기");
+            let pairings_snapshot = self.usb.pairings.clone();
+            let mut remove_id: Option<String> = None;
+            let mut resume_req: Option<UsbConnectAction> = None;
+            for cred in &pairings_snapshot {
+                let matched_device = detected_devices
+                    .iter()
+                    .find(|d| !cred.device_hint.is_empty() && d.serial == cred.device_hint)
+                    .cloned();
+                let hint_label = if cred.device_hint.is_empty() {
+                    short_device(&cred.pairing_id)
+                } else {
+                    short_device(&cred.device_hint)
+                };
+                egui::Frame::new()
+                    .fill(BASE)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.strong(hint_label);
+                                if matched_device.is_some() {
+                                    ui.colored_label(
+                                        GREEN,
+                                        "감지됨 · 등록 자격으로 바로 연결 가능",
+                                    );
+                                } else {
+                                    ui.weak("오프라인 · 케이블 연결 시 자동/원클릭 재연결");
+                                }
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("삭제").clicked() {
+                                        remove_id = Some(cred.pairing_id.clone());
+                                    }
+                                    if let Some(dev) = matched_device {
+                                        if ui
+                                            .add_enabled(!self.busy, primary("바로 연결"))
+                                            .clicked()
+                                        {
+                                            resume_req = Some(UsbConnectAction::Resume {
+                                                device: dev,
+                                                credential: cred.clone(),
+                                            });
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+            if let Some(id) = remove_id {
+                match usb_pairing_store::remove(&self.data_dir, &id) {
+                    Ok(updated) => {
+                        self.usb.pairings = updated;
+                        self.status_notice = Some("등록된 USB 기기를 삭제했습니다.".into());
+                    }
+                    Err(err) => {
+                        self.error_notice = Some(format!("USB 기기 삭제 실패: {err}"));
+                    }
+                }
+            }
+            if let Some(action) = resume_req {
+                self.queue_usb_action(action);
+                return;
+            }
+            ui.add_space(6.0);
+        }
+
         match &self.usb.probe {
             None => {
                 ui.spinner();
@@ -805,8 +1060,9 @@ impl StrokeSpanApp {
                 ui.weak("신뢰 창이 나타나면 ‘이 컴퓨터를 신뢰’를 선택하세요.");
             }
             Some(Ok(UsbProbe::Ready(devices))) => {
+                let devices = devices.clone();
                 let mut selected = self.usb.selected.clone();
-                for device in devices {
+                for device in &devices {
                     let picked = selected.as_ref() == Some(device);
                     let name = if device.serial.is_empty() {
                         format!("USB 기기 #{}", device.device_id)
@@ -823,13 +1079,19 @@ impl StrokeSpanApp {
                     } else {
                         name
                     };
-                    let text = if picked {
-                        format!("{name}     ·     선택됨")
+                    let paired_tag = if self.usb.unique_pairing_for_serial(&device.serial).is_some()
+                    {
+                        "  ·  등록됨"
                     } else {
-                        name
+                        ""
+                    };
+                    let text = if picked {
+                        format!("{name}{paired_tag}     ·     선택됨")
+                    } else {
+                        format!("{name}{paired_tag}")
                     };
                     let response = ui.add_sized(
-                        [ui.available_width(), 68.0],
+                        [ui.available_width(), 56.0],
                         egui::Button::new(RichText::new(text).strong().color(if picked {
                             BLUE
                         } else {
@@ -845,45 +1107,69 @@ impl StrokeSpanApp {
                     response.on_hover_text(format!("USB #{}", device.device_id));
                 }
                 self.usb.select(selected);
-                if self.usb.selected.is_none() {
+                let Some(selected_device) = self.usb.selected.clone() else {
                     ui.weak("연결할 기기를 선택하세요.");
                     return;
+                };
+                if let Some(cred) = self
+                    .usb
+                    .unique_pairing_for_serial(&selected_device.serial)
+                    .cloned()
+                {
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 38.0],
+                            primary("등록된 기기로 바로 연결"),
+                        )
+                        .clicked()
+                    {
+                        self.queue_usb_action(UsbConnectAction::Resume {
+                            device: selected_device,
+                            credential: cred,
+                        });
+                        return;
+                    }
+                    ui.weak("또는 iPad에서 새 6자리 코드를 발급해 다시 등록할 수 있습니다.");
+                } else {
+                    ui.label("iPad의 ‘USB 대기’ 화면에 표시된 6자리 숫자 코드를 입력하세요.");
+                    ui.weak("무선 PC 승인용 6자리 코드와 다른 USB 전용 코드입니다. 앞자리 0을 유지해 입력하세요.");
                 }
-                ui.label("iPad에서 ‘Listen over USB’를 누르고 코드를 입력하세요.");
                 let mut submit = false;
                 ui.horizontal(|ui| {
                     let width = ui.available_width() - 132.0;
                     let input = ui.add_sized(
                         [width, 38.0],
                         egui::TextEdit::singleline(&mut self.usb.code)
-                            .hint_text("USB 코드 32자리")
-                            .password(true)
+                            .hint_text("USB 6자리 숫자 (예: 004219)")
+                            .char_limit(6)
                             .margin(egui::Margin::symmetric(10, 9)),
                     );
-                    let ready = !self.busy && valid_token(&self.usb.code);
-                    submit = ui.add_enabled(ready, primary("USB로 연결")).clicked()
+                    let ready = !self.busy
+                        && self.usb.pairings_corrupt.is_none()
+                        && valid_pair_code(&self.usb.code);
+                    submit = ui
+                        .add_enabled(ready, primary("6자리로 등록·연결"))
+                        .clicked()
                         || (ready
                             && input.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 });
-                if !self.usb.code.is_empty() && !valid_token(&self.usb.code) {
-                    if self.usb.code.len() > 32
-                        || !self.usb.code.bytes().all(|b| b.is_ascii_hexdigit())
+                if !self.usb.code.is_empty() && !valid_pair_code(&self.usb.code) {
+                    if self.usb.code.len() > 6 || !self.usb.code.bytes().all(|b| b.is_ascii_digit())
                     {
-                        ui.colored_label(WARN, "0–9와 A–F로 구성된 32자리 코드를 확인하세요.");
+                        ui.colored_label(WARN, "숫자 6자리(0–9)만 입력하세요.");
                     } else {
-                        ui.weak(format!("{} / 32자리 입력", self.usb.code.len()));
+                        ui.weak(format!("{} / 6자리 입력", self.usb.code.len()));
                     }
                 } else if self.running.is_some() {
                     ui.weak("USB 연결을 시작하면 무선 호스트가 중지됩니다.");
                 }
                 if submit {
-                    if self.running.is_some() {
-                        self.switch_device = self.usb.selected.clone();
-                        self.confirm_usb_switch = true;
-                    } else {
-                        self.start_usb();
-                    }
+                    let action = UsbConnectAction::Pair {
+                        device: selected_device,
+                        code6: self.usb.code.clone(),
+                    };
+                    self.queue_usb_action(action);
                 }
             }
         }
@@ -899,9 +1185,32 @@ impl StrokeSpanApp {
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
-                WorkerEvent::UsbProbed(result) => self.usb.update(result),
+                WorkerEvent::UsbProbed(result) => {
+                    self.usb.update(result);
+                    self.maybe_auto_connect_usb();
+                }
+                WorkerEvent::UsbPaired(cred) => {
+                    self.usb.last_connected_hint = Some(cred.device_hint.clone());
+                    self.usb
+                        .pairings
+                        .retain(|existing| existing.pairing_id != cred.pairing_id);
+                    self.usb.pairings.push(cred);
+                }
+                WorkerEvent::UsbPairingRevoked(pairing_id) => {
+                    if self.usb.pairings_corrupt.is_none() {
+                        if let Ok(updated) = usb_pairing_store::remove(&self.data_dir, &pairing_id)
+                        {
+                            self.usb.pairings = updated;
+                        }
+                    }
+                }
                 WorkerEvent::UsbStreaming(phase) => {
                     if self.usb.cancel.is_some() {
+                        if let UsbPhase::Streaming { serial } = &phase {
+                            if !serial.is_empty() {
+                                self.usb.last_connected_hint = Some(serial.clone());
+                            }
+                        }
                         self.usb.phase = phase;
                     }
                 }
@@ -1135,7 +1444,7 @@ impl eframe::App for StrokeSpanApp {
         if self.confirm_usb_switch {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.confirm_usb_switch = false;
-                self.switch_device = None;
+                self.switch_action = None;
             }
             egui::Modal::new(egui::Id::unique("confirm_usb_switch"))
                 .show(&ctx, |ui| {
@@ -1144,15 +1453,20 @@ impl eframe::App for StrokeSpanApp {
                     ui.horizontal(|ui| {
                         if ui.button("취소").clicked() {
                             self.confirm_usb_switch = false;
-                            self.switch_device = None;
+                            self.switch_action = None;
                         }
                         if ui.button("중지하고 USB 연결").clicked() {
                             self.confirm_usb_switch = false;
-                            if self.switch_device.take().is_some_and(|device| {
-                                self.usb.selected.as_ref() == Some(&device)
-                                    && matches!(&self.usb.probe, Some(Ok(UsbProbe::Ready(devices))) if devices.contains(&device))
-                            }) {
-                                self.start_usb();
+                            if let Some(action) = self.switch_action.take() {
+                                let still_present = matches!(
+                                    &self.usb.probe,
+                                    Some(Ok(UsbProbe::Ready(devices))) if devices.contains(action.device())
+                                );
+                                if still_present {
+                                    self.start_usb_action(action, false);
+                                } else {
+                                    self.error_notice = Some("선택한 USB 기기를 다시 확인하세요.".into());
+                                }
                             } else {
                                 self.error_notice = Some("선택한 USB 기기를 다시 확인하세요.".into());
                             }
@@ -1725,16 +2039,12 @@ mod tests {
     }
 
     #[test]
-    fn usb_code_requires_exact_ascii_hex() {
-        assert!(valid_token(&"aB01".repeat(8)));
-        for value in [
-            "a".repeat(31),
-            "a".repeat(33),
-            format!("{}G", "a".repeat(31)),
-            format!("{} ", "a".repeat(31)),
-            "１".repeat(32),
-        ] {
-            assert!(!valid_token(&value));
+    fn usb_v2_pair_code_requires_six_ascii_digits_and_keeps_leading_zeros() {
+        assert!(valid_pair_code("000000"));
+        assert!(valid_pair_code("004219"));
+        assert!(valid_pair_code("987654"));
+        for value in ["00421", "0042190", "00421a", "00421 ", "００４２１９"] {
+            assert!(!valid_pair_code(value));
         }
     }
 

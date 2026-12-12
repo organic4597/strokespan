@@ -34,6 +34,8 @@ jobs:
         run: |
           swiftc -parse-as-library ipad/PencilDisplay/CenterSession.swift ipad/tests/CenterSessionChecks.swift -o "$RUNNER_TEMP/center-session-checks"
           "$RUNNER_TEMP/center-session-checks"
+          swiftc -parse-as-library ipad/PencilDisplay/USBPairingProtocol.swift ipad/tests/USBPairingChecks.swift -o "$RUNNER_TEMP/usb-pairing-checks"
+          "$RUNNER_TEMP/usb-pairing-checks"
 
   ipad:
     name: iPad IPA (manual test build)
@@ -68,7 +70,7 @@ jobs:
           info = plistlib.loads((app / "Info.plist").read_bytes())
           assert info["CFBundleIdentifier"] == "dev.pencildisplay.ios"
           assert info["CFBundleShortVersionString"] == "0.3.0"
-          assert info["CFBundleVersion"] == "7"
+          assert info["CFBundleVersion"] == "8"
           assert (app / info["CFBundleExecutable"]).stat().st_size > 0
           PY
           ditto -c -k --keepParent ipa-dist/Payload ipa-dist/StrokeSpan-iPad.ipa

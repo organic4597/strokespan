@@ -4,19 +4,12 @@ import Network
 import Security
 import UIKit
 
-/// Persisted independently of the centre account. The ID is a lookup hint;
-/// the pairing protocol must verify possession of the associated secret.
-struct USBPairingCredential: Codable, Equatable {
-    let pairingID: String
-    let secret: Data
-}
-
 enum USBPairingStoreError: Error {
     case keychain(OSStatus)
     case invalidCredential
 }
 
-final class USBPairingStore {
+final class USBPairingStore: USBPairingStorage {
     private let service = "online.pyochang.strokespan.usb-pairing.v1"
 
     func load(pairingID: String) throws -> USBPairingCredential? {
@@ -60,6 +53,21 @@ final class USBPairingStore {
         }
     }
 
+    func listIDs() throws -> [String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess else { throw USBPairingStoreError.keychain(status) }
+        guard let rows = result as? [[String: Any]] else { return [] }
+        return rows.compactMap { $0[kSecAttrAccount as String] as? String }.sorted()
+    }
+
     private func baseQuery(pairingID: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
@@ -71,20 +79,52 @@ final class USBPairingStore {
 @MainActor
 final class USBConnection: ObservableObject {
     @Published private(set) var code = ""
+    @Published private(set) var codeExpiresAt: Date?
+    @Published private(set) var listening = false
+    @Published private(set) var pairedIDs: [String] = []
     @Published private(set) var status = "USB is off."
     @Published private(set) var frame: UIImage?
     @Published private(set) var active = false
+
+    private let store = USBPairingStore()
+    private let pairingServer = USBPairingServer()
     private var listener: NWListener?
     private var peer: NWConnection?
     private var pendingPeer: NWConnection?
     private var authenticationTimer: Task<Void, Never>?
+    private var expiryTimer: Task<Void, Never>?
     private let queue = DispatchQueue(label: "StrokeSpan.usb")
     private var pending: [PenSample] = []
     private var writing = false
 
+    init() {
+        refreshPairings()
+    }
+
+    func refreshPairings() {
+        pairedIDs = (try? store.listIDs()) ?? []
+    }
+
+    func revokePairing(_ pairingID: String) {
+        try? store.delete(pairingID: pairingID)
+        refreshPairings()
+    }
+
+    func reissueCode() {
+        guard listening else { return }
+        let issued = pairingServer.issueNewCode()
+        code = issued
+        codeExpiresAt = pairingServer.expiresAt
+        status = "Waiting for Windows. Enter this 6-digit USB code or reconnect a registered PC."
+        startExpiryWatcher()
+    }
+
     func start() {
         stop()
-        code = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        refreshPairings()
+        let issued = pairingServer.issueNewCode()
+        code = issued
+        codeExpiresAt = pairingServer.expiresAt
         do {
             let parameters = NWParameters.tcp
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: 45903)
@@ -95,6 +135,7 @@ final class USBConnection: ObservableObject {
             parameters.defaultProtocolStack.applicationProtocols.insert(options, at: 0)
             let listener = try NWListener(using: parameters)
             self.listener = listener
+            self.listening = true
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 Task { @MainActor in
                     guard let self, let listener, self.listener === listener else { return }
@@ -110,28 +151,51 @@ final class USBConnection: ObservableObject {
                     }
                 }
             }
-            listener.newConnectionHandler = { [weak self, weak listener] connection in
-                Task { @MainActor in
-                    guard let self, let listener, self.listener === listener else { connection.cancel(); return }
-                    self.accept(connection)
+            listener.newConnectionHandler = { [weak self] connection in
+                Task { @MainActor in self?.accept(connection) }
+            }
+            listener.start(queue: queue)
+            startExpiryWatcher()
+        } catch {
+            listening = false
+            code = ""
+            codeExpiresAt = nil
+            status = "Cannot start the USB listener."
+        }
+    }
+
+    private func startExpiryWatcher() {
+        expiryTimer?.cancel()
+        expiryTimer = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.listening else { return }
+                if let exp = self.codeExpiresAt, Date() > exp {
+                    self.pairingServer.clearCode()
+                    self.code = ""
+                    self.codeExpiresAt = nil
+                    if !self.active {
+                        self.status = "6-digit USB code expired. Registered PCs can still reconnect, or tap New Code."
+                    }
+                    return
                 }
             }
-            status = "Starting USB listener…"
-            listener.start(queue: queue)
-        } catch {
-            stop()
-            status = "Cannot start USB: \(error.localizedDescription)"
         }
     }
 
     private func accept(_ connection: NWConnection) {
-        guard listener != nil, peer == nil, pendingPeer == nil else { connection.cancel(); return }
+        if active || pendingPeer != nil {
+            connection.cancel()
+            return
+        }
         pendingPeer = connection
-        status = "Checking the USB code…"
-        authenticationTimer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
-            guard !Task.isCancelled, let self, self.pendingPeer === connection else { return }
+        status = "Authenticating Windows PC over USB…"
+        authenticationTimer?.cancel()
+        authenticationTimer = Task { @MainActor [weak self, weak connection] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, let connection, self.pendingPeer === connection else { return }
             self.pendingPeer = nil
+            self.pairingServer.resetPending()
             self.status = "USB authentication timed out. Connect again from Windows."
             connection.cancel()
         }
@@ -143,12 +207,15 @@ final class USBConnection: ObservableObject {
                     if self.pendingPeer === connection {
                         self.pendingPeer = nil
                         self.authenticationTimer?.cancel()
-                        self.status = "USB connection interrupted. Waiting for Windows."
+                        self.pairingServer.resetPending()
+                        if self.listening {
+                            self.status = "USB handshake interrupted. Waiting for Windows."
+                        }
                     }
                     if self.peer === connection {
                         self.peer = nil; self.frame = nil; self.active = false
                         self.pending.removeAll(); self.writing = false
-                        self.status = "USB disconnected. Reconnect the cable and choose USB로 연결 in Windows."
+                        self.status = "USB disconnected. Reconnect the cable or choose 바로 연결 in Windows."
                         UIApplication.shared.isIdleTimerDisabled = false
                     }
                 default: break
@@ -159,23 +226,82 @@ final class USBConnection: ObservableObject {
         connection.receiveMessage { [weak self] data, _, _, error in
             Task { @MainActor in
                 guard let self, self.pendingPeer === connection else { connection.cancel(); return }
-                self.pendingPeer = nil
-                self.authenticationTimer?.cancel()
-                guard error == nil, let data, data.count <= 128,
-                      let body = try? JSONDecoder().decode([String: String].self, from: data),
-                      body["usb_token"] == self.code
-                else {
-                    self.status = "USB authentication failed. Check the code and try again."
-                    connection.cancel()
+                guard error == nil, let data else {
+                    self.failPending(connection, reply: nil, message: "USB connection closed during handshake.")
                     return
                 }
-                self.peer = connection; self.active = true; self.status = "USB direct connection"
-                self.write(Data("ready".utf8), on: connection) { error in
-                    if error != nil { connection.cancel() }
+                let outcome = self.pairingServer.handleFirstMessage(data, store: self.store)
+                switch outcome {
+                case .sendAndContinue(let challenge):
+                    self.write(challenge, on: connection) { [weak self] sendErr in
+                        Task { @MainActor in
+                            guard let self, self.pendingPeer === connection else { return }
+                            if sendErr != nil {
+                                self.failPending(connection, reply: nil, message: "Failed to send USB challenge.")
+                                return
+                            }
+                            self.receiveSecondHandshakeMessage(connection)
+                        }
+                    }
+                case .authenticated(let reply, _, _):
+                    self.completeHandshake(connection, reply: reply)
+                case .failed(let reply, _, let message):
+                    self.failPending(connection, reply: reply, message: message)
                 }
-                self.receive(connection)
-                UIApplication.shared.isIdleTimerDisabled = true
             }
+        }
+    }
+
+    private func receiveSecondHandshakeMessage(_ connection: NWConnection) {
+        connection.receiveMessage { [weak self] data, _, _, error in
+            Task { @MainActor in
+                guard let self, self.pendingPeer === connection else { connection.cancel(); return }
+                guard error == nil, let data else {
+                    self.failPending(connection, reply: nil, message: "Windows closed the USB handshake.")
+                    return
+                }
+                let outcome = self.pairingServer.handleSecondMessage(data, store: self.store)
+                switch outcome {
+                case .authenticated(let reply, _, _):
+                    self.completeHandshake(connection, reply: reply)
+                case .failed(let reply, _, let message):
+                    self.failPending(connection, reply: reply, message: message)
+                case .sendAndContinue:
+                    self.failPending(connection, reply: nil, message: "Unexpected USB handshake state.")
+                }
+            }
+        }
+    }
+
+    private func completeHandshake(_ connection: NWConnection, reply: Data) {
+        pendingPeer = nil
+        authenticationTimer?.cancel()
+        code = pairingServer.activeCode ?? ""
+        codeExpiresAt = pairingServer.expiresAt
+        refreshPairings()
+        peer = connection
+        active = true
+        status = "USB direct connection"
+        write(reply, on: connection) { error in
+            if error != nil { connection.cancel() }
+        }
+        receive(connection)
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    private func failPending(_ connection: NWConnection, reply: Data?, message: String) {
+        pendingPeer = nil
+        authenticationTimer?.cancel()
+        pairingServer.resetPending()
+        code = pairingServer.activeCode ?? ""
+        codeExpiresAt = pairingServer.expiresAt
+        status = message
+        if let reply, !reply.isEmpty {
+            write(reply, on: connection) { _ in
+                connection.cancel()
+            }
+        } else {
+            connection.cancel()
         }
     }
 
@@ -230,13 +356,17 @@ final class USBConnection: ObservableObject {
     func stop() {
         stopListener()
         peer?.cancel(); peer = nil; frame = nil; active = false
-        pending.removeAll(); writing = false; code = ""; status = "USB is off."
+        pending.removeAll(); writing = false
+        pairingServer.clearCode()
+        code = ""; codeExpiresAt = nil; listening = false
+        status = "USB is off."
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
     private func stopListener() {
         listener?.cancel(); listener = nil
         authenticationTimer?.cancel()
+        expiryTimer?.cancel()
         pendingPeer?.cancel(); pendingPeer = nil
     }
 }

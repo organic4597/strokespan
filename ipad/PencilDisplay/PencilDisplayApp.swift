@@ -225,22 +225,70 @@ private struct DisplayScreen: View {
                     .padding(.top, 12)
                 }
 
-                DisclosureGroup("USB cable · experimental", isExpanded: $showUSB) {
+                DisclosureGroup("USB cable · direct V2", isExpanded: $showUSB) {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Connect a data cable and trust this computer if prompted. Tap Listen over USB, then enter the code in Windows StrokeSpan Host → 유선(USB) 연결 → USB로 연결. No account required.")
+                        Text("Connect a data cable and trust this computer if prompted. Tap Listen over USB, then enter the 6-digit USB code in Windows StrokeSpan Host. Registered PCs can reconnect directly without a new code.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         Text(usb.status).font(.footnote)
-                        if !usb.code.isEmpty {
-                            Text(usb.code).font(.callout.monospaced()).textSelection(.enabled)
-                            Button("Stop USB listener") { usb.stop() }.frame(minHeight: 44)
+                        if usb.listening {
+                            if !usb.code.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("USB 6-digit pairing code (separate from wireless PC approval)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Text(usb.code)
+                                        .font(.title2.monospacedDigit().bold())
+                                        .textSelection(.enabled)
+                                    if let expiresAt = usb.codeExpiresAt {
+                                        Text("Expires at \(expiresAt.formatted(date: .omitted, time: .shortened)) · single-use")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                            } else {
+                                Text("No active 6-digit code. Already-registered PCs can still reconnect, or issue a fresh code for a new PC.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 12) {
+                                Button("New 6-digit code") { usb.reissueCode() }
+                                    .buttonStyle(.bordered)
+                                    .frame(minHeight: 44)
+                                Button("Stop USB listener") { usb.stop() }
+                                    .buttonStyle(.bordered)
+                                    .frame(minHeight: 44)
+                            }
                         } else {
                             Button("Listen over USB") {
                                 connection.disconnect()
                                 heldFrame = nil
                                 didAutoConnect = true
                                 usb.start()
-                            }.frame(minHeight: 44)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .frame(minHeight: 44)
+                        }
+
+                        if !usb.pairedIDs.isEmpty {
+                            Divider()
+                            Text("Registered USB PCs (\(usb.pairedIDs.count))")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                            ForEach(usb.pairedIDs, id: \.self) { pairingID in
+                                HStack {
+                                    Text(String(pairingID.prefix(12)) + "…")
+                                        .font(.caption.monospaced())
+                                    Spacer()
+                                    Button("Revoke", role: .destructive) {
+                                        usb.revokePairing(pairingID)
+                                    }
+                                    .font(.caption)
+                                }
+                            }
                         }
                     }
                     .padding(.top, 12)
@@ -274,7 +322,7 @@ private struct DisplayScreen: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = false
             Task { await center.restore(); await center.checkForUpdates() }
-            if !didAutoConnect, usb.code.isEmpty, !center.signedIn, connection.hasSavedLink, connection.status == .idle {
+            if !didAutoConnect, !usb.listening, !center.signedIn, connection.hasSavedLink, connection.status == .idle {
                 didAutoConnect = true
             }
         }

@@ -12,6 +12,8 @@ use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 use crate::protocol::{DisplayRect, PenSample};
 use crate::session::{SessionBackend, capture_frames, inject_samples, queue_sample};
 use crate::usb::{self, UsbStream};
+use crate::usb_auth;
+use crate::usb_pairing_store::{self, PairingCredential};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum UsbPhase {
@@ -64,6 +66,102 @@ impl RunningUsbSession {
         let socket = timeout(Duration::from_secs(5), authenticate(stream, token))
             .await
             .context("USB authentication timed out")??;
+        let (stop, cancel) = oneshot::channel();
+        let task = tokio::spawn(run(socket, backend, display, interval, cancel));
+        Ok(Self {
+            stop,
+            task,
+            phase: UsbPhase::Streaming { serial },
+        })
+    }
+
+    pub async fn start_pair_v2(
+        device_id: u64,
+        serial: String,
+        code6: String,
+        store_dir: &std::path::Path,
+        backend: Arc<dyn SessionBackend>,
+        display: DisplayRect,
+        interval: Duration,
+    ) -> Result<(Self, PairingCredential)> {
+        let stream = timeout(Duration::from_secs(10), usb::connect_device(device_id)).await??;
+        Self::pair_v2_from_stream(stream, serial, code6, store_dir, backend, display, interval)
+            .await
+    }
+
+    pub async fn pair_v2_from_stream(
+        stream: Box<dyn UsbStream>,
+        serial: String,
+        code6: String,
+        store_dir: &std::path::Path,
+        backend: Arc<dyn SessionBackend>,
+        display: DisplayRect,
+        interval: Duration,
+    ) -> Result<(Self, PairingCredential)> {
+        let (mut socket, _) = tokio_tungstenite::client_async_with_config(
+            "ws://localhost/usb",
+            stream,
+            Some(WebSocketConfig::default().max_message_size(Some(4096))),
+        )
+        .await?;
+        let cred = timeout(
+            Duration::from_secs(10),
+            usb_auth::pair_client(
+                &mut socket,
+                &code6,
+                &serial,
+                |c| usb_pairing_store::upsert(store_dir, c.clone()).map(|_| ()),
+                |id| {
+                    let _ = usb_pairing_store::remove(store_dir, id);
+                },
+            ),
+        )
+        .await
+        .context("USB V2 pairing timed out")??;
+        let (stop, cancel) = oneshot::channel();
+        let task = tokio::spawn(run(socket, backend, display, interval, cancel));
+        Ok((
+            Self {
+                stop,
+                task,
+                phase: UsbPhase::Streaming { serial },
+            },
+            cred,
+        ))
+    }
+
+    pub async fn start_resume_v2(
+        device_id: u64,
+        serial: String,
+        cred: &PairingCredential,
+        backend: Arc<dyn SessionBackend>,
+        display: DisplayRect,
+        interval: Duration,
+    ) -> Result<Self> {
+        let stream = timeout(Duration::from_secs(10), usb::connect_device(device_id)).await??;
+        Self::resume_v2_from_stream(stream, serial, cred, backend, display, interval).await
+    }
+
+    pub async fn resume_v2_from_stream(
+        stream: Box<dyn UsbStream>,
+        serial: String,
+        cred: &PairingCredential,
+        backend: Arc<dyn SessionBackend>,
+        display: DisplayRect,
+        interval: Duration,
+    ) -> Result<Self> {
+        let (mut socket, _) = tokio_tungstenite::client_async_with_config(
+            "ws://localhost/usb",
+            stream,
+            Some(WebSocketConfig::default().max_message_size(Some(4096))),
+        )
+        .await?;
+        timeout(
+            Duration::from_secs(10),
+            usb_auth::resume_client(&mut socket, cred),
+        )
+        .await
+        .context("USB V2 resume timed out")??;
         let (stop, cancel) = oneshot::channel();
         let task = tokio::spawn(run(socket, backend, display, interval, cancel));
         Ok(Self {

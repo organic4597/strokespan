@@ -175,12 +175,12 @@ pub(crate) fn unseal(cipher: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-fn seal(plain: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn seal(plain: &[u8]) -> Result<Vec<u8>> {
     Ok(plain.to_vec())
 }
 
 #[cfg(not(windows))]
-fn unseal(cipher: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unseal(cipher: &[u8]) -> Result<Vec<u8>> {
     Ok(cipher.to_vec())
 }
 
