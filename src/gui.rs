@@ -1888,11 +1888,6 @@ impl StrokeSpanApp {
             expires_at_unix,
         } = self.snapshot.phase.clone()
         {
-            let p = if self.dark_mode {
-                Palette::dark()
-            } else {
-                Palette::light()
-            };
             card_with(self.palette()).show(ui, |ui| {
                 ui.label(egui::RichText::new("최초 기기 승인 필요").strong());
                 ui.label("iPad 앱의 계정 화면에서 아래 6자리 코드를 입력해 이 PC를 승인하세요.");
