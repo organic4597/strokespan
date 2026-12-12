@@ -1425,10 +1425,6 @@ fn card_with(p: Palette) -> egui::Frame {
         .inner_margin(18)
 }
 
-fn card() -> egui::Frame {
-    card_with(Palette::light())
-}
-
 fn section_title(ui: &mut egui::Ui, title: &str, status: &str, color: Color32) {
     ui.set_min_width(ui.available_width());
     ui.horizontal(|ui| {
@@ -1794,6 +1790,14 @@ impl eframe::App for StrokeSpanApp {
 }
 
 impl StrokeSpanApp {
+    fn palette(&self) -> Palette {
+        if self.dark_mode {
+            Palette::dark()
+        } else {
+            Palette::light()
+        }
+    }
+
     fn network(&mut self, ui: &mut egui::Ui) {
         let (label, color) = phase_label_and_color(&self.snapshot.phase);
         section_title(ui, "무선 연결", label, color);
@@ -1889,7 +1893,7 @@ impl StrokeSpanApp {
             } else {
                 Palette::light()
             };
-            card_with(p).show(ui, |ui| {
+            card_with(self.palette()).show(ui, |ui| {
                 ui.label(egui::RichText::new("최초 기기 승인 필요").strong());
                 ui.label("iPad 앱의 계정 화면에서 아래 6자리 코드를 입력해 이 PC를 승인하세요.");
                 ui.add_space(6.0);
@@ -2165,7 +2169,7 @@ impl StrokeSpanApp {
         ui.add_space(8.0);
 
         if matches!(self.setup, SetupView::None) {
-            card_with(p).show(ui, |ui| {
+            card_with(self.palette()).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.strong(format!("연결 계정  ·  {}", self.profile.account));
                 ui.weak(&self.profile.center_origin);
