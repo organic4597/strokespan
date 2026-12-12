@@ -54,6 +54,13 @@
 
 ---
 
+- **Task A-3 (구현 예정): `Smart` 앱 자동 감지 입력 + 두 손가락 휠 스크롤 + 이중 손바닥 방지**
+  - **Windows 활성 앱 감지 (`Smart` 기본 모드):** 커서/포커스 창 프로세스명을 조회해 일반 앱(Chrome·Edge·VS Code·탐색기 등)에서는 Apple Pencil을 실제 마우스 좌클릭 드래그(텍스트 선택·창 이동)로, 드로잉 앱(Photoshop·Krita·Clip Studio·OneNote·그림판 등, GUI에서 목록 편집 가능)에서는 `WM_POINTER` 필압·기울기 펜으로 자동 전환(수동 `Pen`/`Mouse` 고정 토글 유지).
+  - **두 손가락 위/아래 드래그 → 마우스 휠 스크롤:** 프로토콜에 휠 이벤트(`scroll_y`) 추가, Windows `SendInput(MOUSEEVENTF_WHEEL)` 및 macOS `CGEventCreateScrollWheelEvent`로 웹·코드·문서 부드러운 스크롤 지원.
+  - **이중 손바닥 방지:** `Smart`/`Pen` 모드 1손가락 무시, 두 손가락 스크롤·마우스 모드에 `touch.majorRadius > 28pt` 필터 + 펜 사용 직후 1.2초 Writing Guard + iPadOS 4면 시스템 제스처 지연 + 상단 바 접기/펼치기 적용.
+
+---
+
 ### Stage B · `v0.3.0` Windows USB 유선 연결 GUI 통합 & 상주 고도화
 
 **목표:** 터미널 명령 없이 Windows GUI 안에서 USB 케이블 연결까지 원클릭으로 처리하고, PC 부팅 시 무인 상주 환경을 완성한다.

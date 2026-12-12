@@ -25,6 +25,7 @@
 | 버전 / 단계 | 핵심 목표 | 주요 산출물 | 출시(승격) 기준 |
 | --- | --- | --- | --- |
 | **Stage A · `v0.2.0` 정식** | Windows GUI + 영속 신원 + iPad 세션 유지 정식 확정 | `v0.2.0-beta.3` 실기기 검증 피드백 패치, `develop` → `main` 승격 | Windows 재시작 무코드 재접속, PC 이름 변경, 연속 필압 드로잉 무끊김, Mac CLI 기본 확인 완료 |
+| **Stage A+ · `v0.2.x` / `v0.3.0`** | **Smart 입력 모드 & 두 손가락 스크롤 + 손바닥 방지** | 활성 앱 자동 감지 `Smart` 모드(일반 앱=마우스 텍스트 드래그, 드로잉 앱=필압 펜), 두 손가락 마우스 휠 스크롤(`MOUSEEVENTF_WHEEL`/macOS `ScrollWheel`), 손바닥 반경 필터(`majorRadius`)·Writing Guard·상단 바 접기 | 웹 텍스트 드래그·두 손가락 스크롤·포토샵/Krita 자동 필압 전환 및 손바닥 오작동 차단 확인 |
 | **Stage B · `v0.3.0`** | **Windows USB 유선 연결 GUI 통합 & 상주 완성도** | Windows `usbmuxd` 자동 감지·원클릭 USB 연결, 드라이버 안내, Windows 자동 시작(`HKCU\...\Run`), 인앱 업데이트 알림 | Wi-Fi 끈 상태에서 단일 USB 케이블 화면·필압·분리 복구 실기기 통과, 부팅 시 트레이 자동 시작 확인 |
 | **Stage C · `v0.4.0`** | **macOS 네이티브 메뉴바 앱 & Keychain 영속화** | macOS Keychain 신원 암호화, macOS `eframe`+`tray-icon` 메뉴바 GUI, 화면 기록·손쉬운 사용 권한 온보딩, `StrokeSpan.app` 번들 | MacBook(Apple Silicon/Intel) 명령어 없는 `.app` 실행, 무선·USB 연결 및 펜/클릭 주입 실기기 통과 |
 | **Stage D · `v0.5.0`** | **초저지연 전송 엔진 & 크리에이터 드로잉 도구** | Dirty-Rect 타일 전송, 하드웨어 커서 분리, 선택적 H.264/HEVC 스트림, iPad 접이식 퀵 단축키 HUD(`Undo`/`Redo`/수식키), 필압 곡선 보정, Pencil 더블탭/Hover | 기존 전체 JPEG 대비 대역폭·p95 지연 개선 실측, Krita/Photoshop 필압 곡선·단축키 검증 |
