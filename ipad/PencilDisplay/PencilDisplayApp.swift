@@ -674,10 +674,20 @@ private struct DisplayScreen: View {
     }
 
     private func connectGrant(_ grant: AuthorizedSession) {
+        let wasUsb = usb.active || usb.listening
         heldFrame = nil
         usb.stop()
-        connection.connectAuthorized(grant) {
-            try await center.grant(grant.host_id).link
+        if wasUsb {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(450))
+                connection.connectAuthorized(grant) {
+                    try await center.grant(grant.host_id).link
+                }
+            }
+        } else {
+            connection.connectAuthorized(grant) {
+                try await center.grant(grant.host_id).link
+            }
         }
     }
 

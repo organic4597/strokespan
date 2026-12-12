@@ -220,7 +220,15 @@ final class DisplayConnection: ObservableObject {
                 while !Task.isCancelled {
                     let message = try await socket.receive()
                     guard let self, self.socket === socket else { return }
-                    guard case let .data(data) = message, let image = UIImage(data: data) else {
+                    guard case let .data(data) = message else {
+                        self.fail("The PC sent an image this iPad cannot read.")
+                        return
+                    }
+                    let image = await Task.detached(priority: .userInitiated) {
+                        UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
+                    }.value
+                    guard !Task.isCancelled, self.socket === socket else { return }
+                    guard let image else {
                         self.fail("The PC sent an image this iPad cannot read.")
                         return
                     }

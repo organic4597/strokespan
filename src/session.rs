@@ -414,14 +414,22 @@ async fn stream_until(
             true
         }
         _ = async {
-            while frames.changed().await.is_ok() {
-                let frame = frames.borrow_and_update().clone();
-                if let Some(frame) = frame
-                    && !matches!(
-                        timeout(write_timeout, writer.send(Message::Binary(frame))).await,
-                        Ok(Ok(()))
-                    )
-                {
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+            heartbeat.tick().await;
+            loop {
+                let msg = tokio::select! {
+                    changed = frames.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let Some(frame) = frames.borrow_and_update().clone() else {
+                            continue;
+                        };
+                        Message::Binary(frame)
+                    }
+                    _ = heartbeat.tick() => Message::Ping(Bytes::new()),
+                };
+                if !matches!(timeout(write_timeout, writer.send(msg)).await, Ok(Ok(()))) {
                     break;
                 }
             }

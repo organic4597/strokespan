@@ -288,6 +288,7 @@ struct StrokeSpanApp {
     settings_open: bool,
     confirm_usb_switch: bool,
     switch_action: Option<UsbConnectAction>,
+    resume_wireless_after_usb: bool,
     confirm_settings_restart: bool,
     saved_profile: Profile,
     detected_ip: Option<std::net::Ipv4Addr>,
@@ -396,6 +397,7 @@ impl StrokeSpanApp {
             settings_open: false,
             confirm_usb_switch: false,
             switch_action: None,
+            resume_wireless_after_usb: false,
             confirm_settings_restart: false,
             saved_profile: profile.clone(),
             detected_ip,
@@ -773,6 +775,9 @@ impl StrokeSpanApp {
         let interval = Duration::from_secs(1) / self.profile.fps.max(1);
         let data_dir = self.data_dir.clone();
         let host = self.running.take();
+        if host.is_some() {
+            self.resume_wireless_after_usb = true;
+        }
         let tx = self.events_tx.clone();
         let (cancel, mut cancelled) = oneshot::channel();
         self.usb.cancel = Some(cancel);
@@ -1224,6 +1229,10 @@ impl StrokeSpanApp {
                         },
                         Err(message) => UsbPhase::Error { message },
                     };
+                    if !self.quitting && self.resume_wireless_after_usb {
+                        self.resume_wireless_after_usb = false;
+                        self.start_saved_host();
+                    }
                 }
                 WorkerEvent::Started(host) => {
                     self.busy = false;
