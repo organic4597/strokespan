@@ -1,7 +1,7 @@
 # StrokeSpan 통합 개발 로드맵 (v0.1.x → v1.0)
 
 > 기준일: 2026-12-12 · 정식 기준선(`main`): `v0.1.2` · 베타 운영 배포(`develop`): `v0.2.0-beta.3`
-> 관련 문서: [제품 정의](PRODUCT.md) · [브랜치·릴리스 정책](RELEASE-POLICY.md) · [후속 단계별 상세 아키텍처·실행 계획](superpowers/plans/2026-12-12-post-beta-roadmap-and-plan.md) · [운영 서버 구성](server-deployment.md)
+> 관련 문서: [제품 정의](PRODUCT.md) · [브랜치·릴리스 정책](RELEASE-POLICY.md) · [후속 단계별 상세 아키텍처·실행 계획](superpowers/plans/2026-12-12-post-beta-roadmap-and-plan.md) · [Windows USB 유선 개발 계획서](superpowers/plans/2026-12-12-windows-usb-wired-plan.md) · [macOS 네이티브 호스트 개발 계획서](superpowers/plans/2026-12-12-macos-native-host-plan.md) · [운영 서버 구성](server-deployment.md)
 
 ---
 
