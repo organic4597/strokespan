@@ -224,6 +224,10 @@ final class DisplayConnection: ObservableObject {
                         self.fail("The PC sent an image this iPad cannot read.")
                         return
                     }
+                    if AudioMirrorPlayer.isAudioPacket(data) {
+                        AudioMirrorPlayer.shared.enqueue(packet: data)
+                        continue
+                    }
                     let image = await Task.detached(priority: .userInitiated) {
                         UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
                     }.value
@@ -292,6 +296,7 @@ final class DisplayConnection: ObservableObject {
         session = nil
         pending.removeAll(keepingCapacity: true)
         frame = nil
+        AudioMirrorPlayer.shared.stop()
     }
 
     private func fail(_ message: String, retry: Bool = true) {

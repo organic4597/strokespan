@@ -443,6 +443,7 @@ impl StrokeSpanApp {
             max_edge: self.profile.max_dim as u16,
             quality: self.profile.jpeg_quality,
             layered: false,
+            audio_mirror: self.profile.audio_mirror,
         })
     }
 
@@ -1095,7 +1096,7 @@ impl StrokeSpanApp {
                         format!("{name}{paired_tag}")
                     };
                     let response = ui.add_sized(
-                        [ui.available_width(), 56.0],
+                        [ui.available_width(), 40.0],
                         egui::Button::new(RichText::new(text).strong().color(if picked {
                             BLUE
                         } else {
@@ -1103,7 +1104,7 @@ impl StrokeSpanApp {
                         }))
                         .fill(if picked { TINT } else { BASE })
                         .stroke(Stroke::new(1.0, if picked { BLUE } else { LINE }))
-                        .corner_radius(9),
+                        .corner_radius(6),
                     );
                     if response.clicked() {
                         selected = Some(device.clone());
@@ -1326,15 +1327,17 @@ fn phase_label_and_color(phase: &HostPhase) -> (&str, egui::Color32) {
     }
 }
 
-const BASE: Color32 = Color32::from_rgb(16, 21, 31);
-const CARD: Color32 = Color32::from_rgb(26, 33, 47);
-const LINE: Color32 = Color32::from_rgb(52, 64, 83);
-const INK: Color32 = Color32::from_rgb(239, 244, 255);
-const MUTED: Color32 = Color32::from_rgb(172, 186, 207);
-const BLUE: Color32 = Color32::from_rgb(138, 192, 255);
-const TINT: Color32 = Color32::from_rgb(32, 55, 83);
-const GREEN: Color32 = Color32::from_rgb(102, 224, 190);
-const WARN: Color32 = Color32::from_rgb(255, 181, 137);
+// Neutral graphite desktop palette (Windows 11 / Linear craft, zero navy/neon slop).
+const BASE: Color32 = Color32::from_rgb(24, 24, 27);
+const SUB: Color32 = Color32::from_rgb(19, 19, 22);
+const CARD: Color32 = Color32::from_rgb(32, 32, 36);
+const LINE: Color32 = Color32::from_rgb(46, 46, 52);
+const INK: Color32 = Color32::from_rgb(244, 244, 245);
+const MUTED: Color32 = Color32::from_rgb(158, 158, 168);
+const BLUE: Color32 = Color32::from_rgb(59, 130, 246);
+const TINT: Color32 = Color32::from_rgb(39, 39, 46);
+const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 
 fn short_device(serial: &str) -> String {
     let tail = serial
@@ -1345,74 +1348,84 @@ fn short_device(serial: &str) -> String {
         .into_iter()
         .rev()
         .collect::<String>();
-    format!("Apple 기기  ·  {tail}")
+    format!("iPad · {tail}")
 }
 
 fn primary(label: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
-        .fill(Color32::from_rgb(36, 100, 214))
-        .min_size(vec2(120.0, 38.0))
-        .corner_radius(8)
+        .fill(BLUE)
+        .stroke(Stroke::NONE)
+        .min_size(vec2(108.0, 34.0))
+        .corner_radius(6)
+}
+
+fn ghost_button(label: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).color(MUTED).size(13.0))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(6)
 }
 
 fn card() -> egui::Frame {
     egui::Frame::NONE
         .fill(CARD)
         .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(15)
-        .inner_margin(18)
+        .corner_radius(10)
+        .inner_margin(16)
 }
 
 fn section_title(ui: &mut egui::Ui, title: &str, status: &str, color: Color32) {
     ui.set_min_width(ui.available_width());
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(18.0).strong());
+        ui.label(RichText::new(title).size(15.5).strong().color(INK));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(status)
                     .color(if color == MUTED { MUTED } else { INK })
-                    .size(13.0),
+                    .size(12.5),
             );
-            let (r, _) = ui.allocate_exact_size(vec2(9.0, 9.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 4.0, color);
+            let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 3.5, color);
         });
     });
-    ui.add_space(2.0);
+    ui.add_space(4.0);
 }
 
 fn theme(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = vec2(10.0, 9.0);
-        s.spacing.button_padding = vec2(12.0, 7.0);
-        s.spacing.interact_size.y = 31.0;
-        s.spacing.text_edit_width = 225.0;
-        s.spacing.slider_width = 185.0;
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.spacing.button_padding = vec2(11.0, 6.0);
+        s.spacing.interact_size.y = 30.0;
+        s.spacing.text_edit_width = 220.0;
+        s.spacing.slider_width = 180.0;
         for (kind, font) in &mut s.text_styles {
             font.size = match kind {
-                egui::TextStyle::Small => 12.5,
-                egui::TextStyle::Heading => 21.0,
-                _ => 14.5,
+                egui::TextStyle::Small => 12.0,
+                egui::TextStyle::Heading => 18.0,
+                _ => 13.5,
             };
         }
         let v = &mut s.visuals;
         v.panel_fill = BASE;
         v.window_fill = CARD;
-        v.extreme_bg_color = BASE;
+        v.extreme_bg_color = SUB;
         v.selection.bg_fill = TINT;
-        v.selection.stroke = Stroke::new(1.5, BLUE);
+        v.selection.stroke = Stroke::new(1.0, BLUE);
         v.widgets.noninteractive.fg_stroke.color = INK;
         v.widgets.noninteractive.bg_stroke.color = LINE;
-        v.widgets.inactive.weak_bg_fill = LINE;
+        v.widgets.inactive.weak_bg_fill = TINT;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
         v.widgets.inactive.fg_stroke.color = INK;
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(58, 80, 110);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, BLUE);
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(52, 52, 60);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(82, 82, 91));
+        v.widgets.active.weak_bg_fill = Color32::from_rgb(63, 63, 70);
         for w in [
             &mut v.widgets.inactive,
             &mut v.widgets.hovered,
             &mut v.widgets.active,
         ] {
-            w.corner_radius = egui::CornerRadius::same(7);
+            w.corner_radius = egui::CornerRadius::same(6);
         }
         v.weak_text_color = Some(MUTED);
     });
@@ -1514,19 +1527,20 @@ impl eframe::App for StrokeSpanApp {
                             egui::TextureOptions::LINEAR,
                         )
                     });
-                    ui.image((logo.id(), vec2(40.0, 40.0)));
-                    ui.label(RichText::new("StrokeSpan").size(23.0).strong());
+                    ui.image((logo.id(), vec2(28.0, 28.0)));
+                    ui.label(RichText::new("StrokeSpan").size(17.0).strong().color(INK));
+                    ui.label(RichText::new("v0.3").size(11.5).color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("종료").clicked() {
+                        if ui.add(ghost_button("종료")).clicked() {
                             self.shutdown_and_quit(&ctx);
                         }
                         if self.tray.is_some()
                             && ui
-                                .button(if compact {
+                                .add(ghost_button(if compact {
                                     "숨기기"
                                 } else {
-                                    "트레이로 숨기기"
-                                })
+                                    "트레이"
+                                }))
                                 .on_hover_text("트레이로 숨기기")
                                 .clicked()
                         {
@@ -1534,35 +1548,49 @@ impl eframe::App for StrokeSpanApp {
                         }
                     });
                 });
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-                    for (settings, label) in [(false, "기기 연결"), (true, "화면 및 네트워크")]
-                    {
-                        let selected = self.settings_open == settings;
-                        let button =
-                            egui::Button::new(RichText::new(label).strong().color(if selected {
-                                BLUE
-                            } else {
-                                MUTED
-                            }))
-                            .fill(if selected { TINT } else { CARD });
-                        if ui
-                            .add_enabled(
-                                !settings || self.usb.worker.is_none(),
-                                button.min_size(vec2(width, 36.0)),
-                            )
-                            .clicked()
-                        {
-                            if self.settings_open && !settings {
-                                self.profile = self.saved_profile.clone();
-                                self.listen_ip_input =
-                                    self.profile.listen_ip.clone().unwrap_or_default();
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(SUB)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(8)
+                    .inner_margin(3)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let width = (ui.available_width() - 4.0) / 2.0;
+                            for (settings, label) in [(false, "연결"), (true, "설정")] {
+                                let selected = self.settings_open == settings;
+                                let button = egui::Button::new(
+                                    RichText::new(label).strong().size(13.0).color(if selected {
+                                        INK
+                                    } else {
+                                        MUTED
+                                    }),
+                                )
+                                .fill(if selected { CARD } else { Color32::TRANSPARENT })
+                                .stroke(if selected {
+                                    Stroke::new(1.0, LINE)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .corner_radius(6);
+                                if ui
+                                    .add_enabled(
+                                        !settings || self.usb.worker.is_none(),
+                                        button.min_size(vec2(width, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    if self.settings_open && !settings {
+                                        self.profile = self.saved_profile.clone();
+                                        self.listen_ip_input =
+                                            self.profile.listen_ip.clone().unwrap_or_default();
+                                    }
+                                    self.settings_open = settings;
+                                }
                             }
-                            self.settings_open = settings;
-                        }
-                    }
-                });
+                        });
+                    });
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt(self.settings_open)
@@ -1907,6 +1935,13 @@ impl StrokeSpanApp {
                         &mut self.profile.jpeg_quality,
                         MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY,
                     ));
+                    ui.end_row();
+
+                    ui.label("오디오 미러링");
+                    ui.checkbox(
+                        &mut self.profile.audio_mirror,
+                        "PC 시스템 소리를 iPad로 실시간 전달 (WASAPI)",
+                    );
                     ui.end_row();
 
                     ui.label("창 닫기 동작");

@@ -59,6 +59,7 @@ pub(crate) struct DesktopBackend {
     pub(crate) max_edge: u16,
     pub(crate) quality: u8,
     pub(crate) layered: bool,
+    pub(crate) audio_mirror: bool,
 }
 
 impl SessionBackend for DesktopBackend {
@@ -74,6 +75,10 @@ impl SessionBackend for DesktopBackend {
 
     fn open_pen(&self) -> Result<Box<dyn PenSink>> {
         Ok(Box::new(DesktopPen(PenDevice::new()?)))
+    }
+
+    fn audio_enabled(&self) -> bool {
+        self.audio_mirror
     }
 }
 
@@ -129,6 +134,7 @@ pub async fn run() -> Result<()> {
         max_edge: options.max_edge,
         quality: options.quality,
         layered: options.capture_layered,
+        audio_mirror: true,
     });
     if options.usb {
         return crate::usb_host::run(

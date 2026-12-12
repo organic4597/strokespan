@@ -42,6 +42,9 @@ pub trait PenSink {
 pub trait SessionBackend: Send + Sync + 'static {
     fn open_capture(&self, display: DisplayRect) -> Result<Box<dyn FrameSource>>;
     fn open_pen(&self) -> Result<Box<dyn PenSink>>;
+    fn audio_enabled(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -390,6 +393,12 @@ async fn stream_until(
     let _ = config.connected.send(true);
     let _connected_guard = ConnectionGuard(Arc::clone(&config.connected));
     let (frame_tx, mut frames) = watch::channel(None);
+    let (audio_tx, mut audio_rx) = mpsc::channel(8);
+    let _audio_guard = if config.backend.audio_enabled() {
+        crate::audio::spawn_loopback_capture(audio_tx)
+    } else {
+        None
+    };
     let (input, input_rx) = mpsc::channel(256);
     let display = config.display;
     let client_timeout = config.client_timeout;
@@ -427,6 +436,7 @@ async fn stream_until(
                         };
                         Message::Binary(frame)
                     }
+                    Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
                     _ = heartbeat.tick() => Message::Ping(Bytes::new()),
                 };
                 if !matches!(timeout(write_timeout, writer.send(msg)).await, Ok(Ok(()))) {

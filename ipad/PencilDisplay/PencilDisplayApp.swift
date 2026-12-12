@@ -16,6 +16,8 @@ private struct DisplayScreen: View {
     @StateObject private var connection = DisplayConnection()
     @StateObject private var center = LoginCenter()
     @StateObject private var usb = USBConnection()
+    @StateObject private var settings = AppSettings.shared
+    @State private var showSettings = false
     @AppStorage("inputMode") private var mode: InputMode = .smart
     @State private var barCollapsed = false
     @State private var heldFrame: UIImage?
@@ -45,6 +47,9 @@ private struct DisplayScreen: View {
         }
         .onChange(of: connection.status) { status in
             UIApplication.shared.isIdleTimerDisabled = status == .streaming || usb.active
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet(settings: settings, mode: $mode)
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
@@ -79,11 +84,37 @@ private struct DisplayScreen: View {
                     .controlSize(.large)
                     .frame(width: 220)
                     Button {
+                        settings.audioMuted.toggle()
+                    } label: {
+                        Image(systemName: (settings.audioMuted || !settings.audioEnabled) ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.body)
+                            .foregroundStyle((settings.audioMuted || !settings.audioEnabled) ? .secondary : .primary)
+                            .frame(width: 38, height: 44)
+                    }
+                    .accessibilityLabel(settings.audioMuted ? "Unmute PC audio" : "Mute PC audio")
+                    Button {
+                        settings.micMuted.toggle()
+                    } label: {
+                        Image(systemName: settings.micMuted ? "mic.slash.fill" : "mic.fill")
+                            .font(.body)
+                            .foregroundStyle(settings.micMuted ? .secondary : .blue)
+                            .frame(width: 38, height: 44)
+                    }
+                    .accessibilityLabel(settings.micMuted ? "Unmute microphone" : "Mute microphone")
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.body)
+                            .frame(width: 38, height: 44)
+                    }
+                    .accessibilityLabel("Settings")
+                    Button {
                         withAnimation(.easeInOut(duration: 0.18)) { barCollapsed = true }
                     } label: {
                         Image(systemName: "chevron.up.circle")
                             .font(.title3)
-                            .frame(width: 44, height: 44)
+                            .frame(width: 40, height: 44)
                     }
                     .accessibilityLabel("Hide toolbar")
                     Button {
@@ -174,12 +205,23 @@ private struct DisplayScreen: View {
     private var setup: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("StrokeSpan")
-                        .font(.largeTitle.bold())
-                    Text("Draw in Windows apps with your Apple Pencil.")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("StrokeSpan")
+                            .font(.largeTitle.bold())
+                        Text("Draw in Windows apps with your Apple Pencil.")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Label("Settings", systemImage: "gearshape")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: 40)
                 }
 
                 statusRow
@@ -703,5 +745,63 @@ private struct DisplayScreen: View {
         heldFrame = nil
         usb.stop()
         connection.connectSaved()
+    }
+}
+
+
+private struct SettingsSheet: View {
+    @ObservedObject var settings: AppSettings
+    @Binding var mode: InputMode
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Audio Mirroring") {
+                    Toggle("Play PC Audio on iPad", isOn: $settings.audioEnabled)
+                    Toggle("Mute Speaker", isOn: $settings.audioMuted)
+                        .disabled(!settings.audioEnabled)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Volume")
+                            Spacer()
+                            Text("\(Int((settings.audioVolume * 100).rounded()))%")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(value: $settings.audioVolume, in: 0...1)
+                            .disabled(!settings.audioEnabled || settings.audioMuted)
+                    }
+                    Toggle("Mute iPad Microphone", isOn: $settings.micMuted)
+                    Text("PC system sound streams over USB and Wi-Fi via WASAPI loopback. Bundled virtual microphone driver for iPad mic → PC is designed for the next milestone.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Input & Gestures") {
+                    Picker("Input Mode", selection: $mode) {
+                        ForEach(InputMode.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    Toggle("Natural 2-Finger Scroll", isOn: $settings.naturalScroll)
+                }
+
+                Section("About") {
+                    HStack {
+                        Text("Version")
+                        Spacer()
+                        Text("0.3.0 (Build 12)")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Settings")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
     }
 }

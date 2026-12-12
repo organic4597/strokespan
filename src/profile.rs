@@ -34,6 +34,12 @@ pub struct Profile {
     pub max_dim: u32,
     pub jpeg_quality: u8,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub audio_mirror: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Profile {
@@ -49,6 +55,7 @@ impl Default for Profile {
             max_dim: 1600,
             jpeg_quality: 75,
             minimize_to_tray: true,
+            audio_mirror: true,
         }
     }
 }

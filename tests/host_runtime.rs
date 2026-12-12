@@ -170,6 +170,7 @@ fn test_profile(origin: &str) -> Profile {
         max_dim: 1280,
         jpeg_quality: 75,
         minimize_to_tray: true,
+        audio_mirror: true,
     }
 }
 

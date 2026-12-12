@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod authorization;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod desktop;

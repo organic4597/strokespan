@@ -221,6 +221,12 @@ async fn run(
     cancel: oneshot::Receiver<()>,
 ) -> Result<()> {
     let (frames, mut rx) = watch::channel(None);
+    let (audio_tx, mut audio_rx) = mpsc::channel(8);
+    let _audio_guard = if backend.audio_enabled() {
+        crate::audio::spawn_loopback_capture(audio_tx)
+    } else {
+        None
+    };
     let capture_backend = backend.clone();
     let capture = tokio::task::spawn_blocking(move || {
         capture_frames(capture_backend, display, interval, frames)
@@ -242,6 +248,7 @@ async fn run(
                         let Some(bytes) = frame else { continue };
                         Message::Binary(bytes)
                     }
+                    Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
                     _ = heartbeat.tick() => Message::Ping(Default::default()),
                 };
                 timeout(Duration::from_secs(4), writer.send(message)).await??;

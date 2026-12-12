@@ -321,6 +321,11 @@ final class USBConnection: ObservableObject {
                 }
                 return
             }
+            if AudioMirrorPlayer.isAudioPacket(data) {
+                AudioMirrorPlayer.shared.enqueue(packet: data)
+                self.receive(connection)
+                return
+            }
             // Decode JPEG on the USB background queue so the main UI thread never stalls.
             let decoded = UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
             self.receive(connection)
@@ -401,6 +406,7 @@ final class USBConnection: ObservableObject {
         code = ""; codeExpiresAt = nil; listening = false
         status = "USB is off."
         UIApplication.shared.isIdleTimerDisabled = false
+        AudioMirrorPlayer.shared.stop()
     }
 
     private func stopListener() {

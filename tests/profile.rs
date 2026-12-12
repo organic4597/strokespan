@@ -59,6 +59,7 @@ fn profile_json_roundtrip_and_contains_no_secrets() {
         max_dim: 1600,
         jpeg_quality: 80,
         minimize_to_tray: false,
+        audio_mirror: true,
     };
     profile.save(&dir.0).unwrap();
 

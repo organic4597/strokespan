@@ -1,0 +1,156 @@
+//! Low-latency PC-to-iPad audio mirroring packets (`AUD1`) and Windows WASAPI loopback capture.
+
+use axum::body::Bytes;
+use tokio::sync::mpsc;
+
+/// 4-byte magic prefix distinguishing audio PCM packets from JPEG frames (`0xFF 0xD8`).
+pub const AUDIO_MAGIC: &[u8; 4] = b"AUD1";
+pub const AUDIO_HEADER_LEN: usize = 12;
+
+/// Encodes interleaved signed 16-bit little-endian PCM samples into an `AUD1` binary packet.
+/// Header layout (12 bytes):
+/// - `[0..4]`: `"AUD1"`
+/// - `[4..8]`: `sample_rate` (u32 LE)
+/// - `[8..10]`: `channels` (u16 LE)
+/// - `[10..12]`: `format` (`1` = PCM16 LE)
+pub fn encode_pcm16_packet(sample_rate: u32, channels: u16, samples: &[i16]) -> Bytes {
+    let mut out = Vec::with_capacity(AUDIO_HEADER_LEN + samples.len() * 2);
+    out.extend_from_slice(AUDIO_MAGIC);
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    for &sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    Bytes::from(out)
+}
+
+/// Parses an `AUD1` packet header, returning `(sample_rate, channels, pcm_payload)`.
+pub fn decode_pcm16_header(packet: &[u8]) -> Option<(u32, u16, &[u8])> {
+    if packet.len() < AUDIO_HEADER_LEN || &packet[0..4] != AUDIO_MAGIC {
+        return None;
+    }
+    let sample_rate = u32::from_le_bytes(packet[4..8].try_into().ok()?);
+    let channels = u16::from_le_bytes(packet[8..10].try_into().ok()?);
+    let format = u16::from_le_bytes(packet[10..12].try_into().ok()?);
+    if format != 1 || sample_rate == 0 || channels == 0 {
+        return None;
+    }
+    Some((sample_rate, channels, &packet[AUDIO_HEADER_LEN..]))
+}
+
+#[cfg(windows)]
+pub struct AudioCaptureGuard {
+    _stream: cpal::Stream,
+}
+
+#[cfg(not(windows))]
+pub struct AudioCaptureGuard;
+
+/// Spawns Windows WASAPI loopback capture on the default output device.
+/// Returns `None` gracefully if no audio device is available (e.g. headless CI).
+#[cfg(windows)]
+pub fn spawn_loopback_capture(tx: mpsc::Sender<Bytes>) -> Option<AudioCaptureGuard> {
+    use cpal::SampleFormat;
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+    let host = cpal::default_host();
+    let device = host.default_output_device()?;
+    let supported = device.default_output_config().ok()?;
+    let sample_rate = supported.sample_rate().0;
+    let channels = supported.channels();
+    let sample_format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+
+    // Target ~20ms chunks per packet for low latency.
+    let chunk_samples =
+        ((sample_rate as usize / 50) * usize::from(channels)).max(usize::from(channels) * 64);
+
+    let err_fn = |err| {
+        eprintln!("Audio loopback capture error: {err}");
+    };
+
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            let mut acc: Vec<i16> = Vec::with_capacity(chunk_samples);
+            device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    for &s in data {
+                        let clamped = s.clamp(-1.0, 1.0);
+                        acc.push((clamped * 32767.0) as i16);
+                        if acc.len() >= chunk_samples {
+                            let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
+                            let _ = tx.try_send(pkt);
+                            acc.clear();
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let mut acc: Vec<i16> = Vec::with_capacity(chunk_samples);
+            device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    for &s in data {
+                        acc.push(s);
+                        if acc.len() >= chunk_samples {
+                            let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
+                            let _ = tx.try_send(pkt);
+                            acc.clear();
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let mut acc: Vec<i16> = Vec::with_capacity(chunk_samples);
+            device.build_input_stream(
+                &config,
+                move |data: &[u16], _| {
+                    for &s in data {
+                        acc.push((i32::from(s) - 32768) as i16);
+                        if acc.len() >= chunk_samples {
+                            let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
+                            let _ = tx.try_send(pkt);
+                            acc.clear();
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        _ => return None,
+    }
+    .ok()?;
+
+    stream.play().ok()?;
+    Some(AudioCaptureGuard { _stream: stream })
+}
+
+#[cfg(not(windows))]
+pub fn spawn_loopback_capture(_tx: mpsc::Sender<Bytes>) -> Option<AudioCaptureGuard> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcm16_packet_roundtrip_and_rejects_jpeg() {
+        let samples = [0i16, 1234, -1234, i16::MAX, i16::MIN];
+        let pkt = encode_pcm16_packet(48_000, 2, &samples);
+        let (rate, ch, payload) = decode_pcm16_header(&pkt).expect("valid AUD1 header");
+        assert_eq!(rate, 48_000);
+        assert_eq!(ch, 2);
+        assert_eq!(payload.len(), samples.len() * 2);
+        assert!(decode_pcm16_header(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3, 4, 5, 6, 7]).is_none());
+    }
+}
