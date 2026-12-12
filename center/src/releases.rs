@@ -81,20 +81,11 @@ const CLIENT_ARTIFACTS: &[KnownArtifact] = &[
     },
     KnownArtifact {
         id: "macos-arm64",
-        filename: "strokespan-macos-arm64.tar.gz",
+        filename: "strokespan-macos-arm64.dmg",
         title: "macOS 호스트 (Apple Silicon)",
-        badge: "macOS · Apple Silicon (M1–M4)",
-        description: "Apple Silicon(arm64) Mac용 pencil-display 호스트 바이너리 압축본입니다.",
-        content_type: "application/gzip",
-        is_ipad_ipa: false,
-    },
-    KnownArtifact {
-        id: "macos-x64",
-        filename: "strokespan-macos-x64.tar.gz",
-        title: "macOS 호스트 (Intel)",
-        badge: "macOS · Intel (x86_64)",
-        description: "Intel(x86_64) 기반 Mac용 pencil-display 호스트 바이너리 압축본입니다.",
-        content_type: "application/gzip",
+        badge: "macOS · Apple Silicon (M1–M4) · DMG",
+        description: "Apple Silicon(arm64) Mac용 StrokeSpan.app 디스크 이미지(.dmg)입니다. 응용 프로그램 폴더로 끌어다 설치하세요.",
+        content_type: "application/x-apple-diskimage",
         is_ipad_ipa: false,
     },
 ];
@@ -647,9 +638,8 @@ async fn release_page(
           <pre>.\pencil-display.exe --listen 192.168.1.50:45902 --monitor 1 --center {origin} --email &lt;계정ID&gt; --name "작업실 PC"</pre>
         </li>
         <li>
-          <strong>macOS 호스트 실행</strong> — 압축 해제 후 터미널에서 실행합니다.
-          <pre>tar -xzf strokespan-macos-arm64.tar.gz
-./pencil-display --listen 192.168.1.50:45902 --monitor 1 --center {origin} --email &lt;계정ID&gt; --name "MacBook"</pre>
+          <strong>macOS 호스트 설치 및 실행 (Apple Silicon)</strong> — <code>strokespan-macos-arm64.dmg</code>를 열어 <code>StrokeSpan.app</code>을 응용 프로그램 폴더로 복사한 뒤 실행합니다.
+          <pre>/Applications/StrokeSpan.app/Contents/MacOS/pencil-display --listen 192.168.1.50:45902 --monitor 1 --center {origin} --email &lt;계정ID&gt; --name "MacBook"</pre>
         </li>
         <li>
           <strong>iPad 앱 승인 및 직접 연결</strong> — TrollStore로 <code>StrokeSpan-iPad.ipa</code> 설치 후 <em>Account login · direct local connection</em>에서 센터 주소 <code>{origin}</code>으로 로그인하고, 데스크톱에 표시된 <strong>6자리 코드</strong>를 입력하면 즉시 직접 연결됩니다.

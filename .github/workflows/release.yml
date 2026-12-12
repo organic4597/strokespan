@@ -27,11 +27,7 @@ jobs:
           - name: macos-arm64
             os: macos-latest
             package: pencil-display
-            archive: strokespan-macos-arm64.tar.gz
-          - name: macos-x64
-            os: macos-15-intel
-            package: pencil-display
-            archive: strokespan-macos-x64.tar.gz
+            archive: strokespan-macos-arm64.dmg
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -44,9 +40,47 @@ jobs:
         if: runner.os == 'Windows'
         run: Compress-Archive -Path target\release\pencil-display.exe -DestinationPath ${{ matrix.archive }}
         shell: pwsh
-      - name: Package (macOS)
+      - name: Package (macOS DMG)
         if: runner.os == 'macOS'
-        run: tar -czf ${{ matrix.archive }} -C target/release pencil-display
+        run: |
+          set -euo pipefail
+          APP="dmg-root/StrokeSpan.app"
+          rm -rf dmg-root "${{ matrix.archive }}"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/pencil-display "$APP/Contents/MacOS/pencil-display"
+          chmod +x "$APP/Contents/MacOS/pencil-display"
+          if [ -f assets/StrokeSpan.icns ]; then
+            cp assets/StrokeSpan.icns "$APP/Contents/Resources/StrokeSpan.icns"
+          fi
+          cat > "$APP/Contents/MacOS/StrokeSpan" <<'LAUNCH'
+          #!/bin/sh
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          if [ "$#" -gt 0 ]; then
+            exec "$DIR/pencil-display" "$@"
+          fi
+          exec osascript -e "tell application \"Terminal\" to do script \"'$DIR/pencil-display' --help; echo; echo '예시: $DIR/pencil-display --usb'\"" -e 'tell application "Terminal" to activate'
+          LAUNCH
+          chmod +x "$APP/Contents/MacOS/StrokeSpan"
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>StrokeSpan</string>
+            <key>CFBundleDisplayName</key><string>StrokeSpan</string>
+            <key>CFBundleIdentifier</key><string>online.pyochang.strokespan.macos</string>
+            <key>CFBundleVersion</key><string>0.3.0</string>
+            <key>CFBundleShortVersionString</key><string>0.3.0</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleExecutable</key><string>StrokeSpan</string>
+            <key>CFBundleIconFile</key><string>StrokeSpan</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          codesign --force --deep --sign - "$APP"
+          ln -s /Applications dmg-root/Applications
+          hdiutil create -volname "StrokeSpan" -srcfolder dmg-root -ov -format UDZO "${{ matrix.archive }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}

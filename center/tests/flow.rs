@@ -1006,7 +1006,7 @@ async fn release_page_lists_all_platform_downloads() {
     assert!(html.contains("/downloads/StrokeSpan-iPad.ipa"));
     assert!(html.contains("/downloads/strokespan-windows-x64.zip"));
     assert!(html.contains("apple-magnifier://install?url=https://strokespan.example.test/downloads/StrokeSpan-iPad.ipa"));
-    assert!(html.contains("strokespan-macos-arm64.tar.gz"));
+    assert!(html.contains("strokespan-macos-arm64.dmg"));
     assert!(html.contains("준비 중"));
     let manifest_res = center
         .router()
@@ -1017,7 +1017,7 @@ async fn release_page_lists_all_platform_downloads() {
     let manifest: Value =
         serde_json::from_slice(&manifest_res.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert_eq!(manifest["assets"].as_array().unwrap().len(), 4);
+    assert_eq!(manifest["assets"].as_array().unwrap().len(), 3);
     assert_eq!(manifest["assets"][0]["available"], true);
     assert_eq!(manifest["assets"][2]["available"], false);
     let response = center
@@ -1032,7 +1032,7 @@ async fn release_page_lists_all_platform_downloads() {
     );
     for bad in [
         "/downloads/..%2Fcenter.key",
-        "/downloads/strokespan-macos-x64.tar.gz",
+        "/downloads/strokespan-macos-arm64.dmg",
         "/downloads/other.bin",
     ] {
         let response = center.router().oneshot(get(bad)).await.unwrap();
