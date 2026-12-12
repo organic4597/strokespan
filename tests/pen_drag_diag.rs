@@ -149,6 +149,7 @@ fn pen_drag_moves_the_contact_across_the_window() {
         tilt_x: 0,
         tilt_y: 0,
         click: None,
+        scroll_y: 0,
     };
 
     pen.inject(at(PenPhase::Down, start)).expect("pen down");

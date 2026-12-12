@@ -149,6 +149,7 @@ fn synthetic_pen_reaches_a_window_with_pressure_and_tilt() {
         tilt_x,
         tilt_y,
         click: None,
+        scroll_y: 0,
     };
 
     pen.inject(at(PenPhase::Down, 512, 20, -15))

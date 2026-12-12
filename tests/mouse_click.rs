@@ -118,6 +118,7 @@ fn click_commands_become_mouse_buttons_in_a_window() {
         tilt_x: 0,
         tilt_y: 0,
         click: Some(button),
+        scroll_y: 0,
     };
 
     device
