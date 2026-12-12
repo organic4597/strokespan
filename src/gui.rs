@@ -253,10 +253,10 @@ impl UsbPanel {
             // A temporary discovery failure does not mean the selected device was unplugged.
             _ => self.selected.clone(),
         };
-        if let Ok(UsbProbe::Ready(devices)) = &result {
-            if devices.is_empty() {
-                self.auto_attempted_serial = None;
-            }
+        if let Ok(UsbProbe::Ready(devices)) = &result
+            && devices.is_empty()
+        {
+            self.auto_attempted_serial = None;
         }
         self.select(selected);
         self.probe = Some(result);
@@ -1007,16 +1007,15 @@ impl StrokeSpanApp {
                                     if ui.button("삭제").clicked() {
                                         remove_id = Some(cred.pairing_id.clone());
                                     }
-                                    if let Some(dev) = matched_device {
-                                        if ui
+                                    if let Some(dev) = matched_device
+                                        && ui
                                             .add_enabled(!self.busy, primary("바로 연결"))
                                             .clicked()
-                                        {
-                                            resume_req = Some(UsbConnectAction::Resume {
-                                                device: dev,
-                                                credential: cred.clone(),
-                                            });
-                                        }
+                                    {
+                                        resume_req = Some(UsbConnectAction::Resume {
+                                            device: dev,
+                                            credential: cred.clone(),
+                                        });
                                     }
                                 },
                             );
@@ -1197,19 +1196,18 @@ impl StrokeSpanApp {
                     self.usb.pairings.push(cred);
                 }
                 WorkerEvent::UsbPairingRevoked(pairing_id) => {
-                    if self.usb.pairings_corrupt.is_none() {
-                        if let Ok(updated) = usb_pairing_store::remove(&self.data_dir, &pairing_id)
-                        {
-                            self.usb.pairings = updated;
-                        }
+                    if self.usb.pairings_corrupt.is_none()
+                        && let Ok(updated) = usb_pairing_store::remove(&self.data_dir, &pairing_id)
+                    {
+                        self.usb.pairings = updated;
                     }
                 }
                 WorkerEvent::UsbStreaming(phase) => {
                     if self.usb.cancel.is_some() {
-                        if let UsbPhase::Streaming { serial } = &phase {
-                            if !serial.is_empty() {
-                                self.usb.last_connected_hint = Some(serial.clone());
-                            }
+                        if let UsbPhase::Streaming { serial } = &phase
+                            && !serial.is_empty()
+                        {
+                            self.usb.last_connected_hint = Some(serial.clone());
                         }
                         self.usb.phase = phase;
                     }
