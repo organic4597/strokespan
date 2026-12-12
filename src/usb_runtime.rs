@@ -1,0 +1,172 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
+
+use crate::protocol::{DisplayRect, PenSample};
+use crate::session::{SessionBackend, capture_frames, inject_samples, queue_sample};
+use crate::usb::{self, UsbStream};
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum UsbPhase {
+    #[default]
+    Idle,
+    Connecting,
+    Streaming {
+        serial: String,
+    },
+    Disconnected {
+        reason: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+pub fn valid_token(token: &str) -> bool {
+    token.len() == 32 && token.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+pub struct RunningUsbSession {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<Result<()>>,
+    pub phase: UsbPhase,
+}
+
+impl RunningUsbSession {
+    pub async fn start(
+        device_id: u64,
+        serial: String,
+        token: String,
+        backend: Arc<dyn SessionBackend>,
+        display: DisplayRect,
+        interval: Duration,
+    ) -> Result<Self> {
+        let stream = timeout(Duration::from_secs(10), usb::connect_device(device_id)).await??;
+        Self::from_stream(stream, serial, token, backend, display, interval).await
+    }
+
+    pub async fn from_stream(
+        stream: Box<dyn UsbStream>,
+        serial: String,
+        token: String,
+        backend: Arc<dyn SessionBackend>,
+        display: DisplayRect,
+        interval: Duration,
+    ) -> Result<Self> {
+        ensure!(valid_token(&token), "USB code must contain 32 hex digits");
+        let socket = timeout(Duration::from_secs(5), authenticate(stream, token))
+            .await
+            .context("USB authentication timed out")??;
+        let (stop, cancel) = oneshot::channel();
+        let task = tokio::spawn(run(socket, backend, display, interval, cancel));
+        Ok(Self {
+            stop,
+            task,
+            phase: UsbPhase::Streaming { serial },
+        })
+    }
+
+    pub async fn wait(self) -> Result<()> {
+        let Self { stop, task, .. } = self;
+        let result = task.await?;
+        drop(stop);
+        result
+    }
+
+    pub async fn stop(self) -> Result<()> {
+        let _ = self.stop.send(());
+        self.task.await?
+    }
+
+    pub async fn wait_or_stop(self, cancel: oneshot::Receiver<()>) -> Result<()> {
+        let Self { stop, mut task, .. } = self;
+        tokio::select! {
+            result = &mut task => result?,
+            _ = cancel => {
+                let _ = stop.send(());
+                task.await?
+            }
+        }
+    }
+}
+
+type Socket = WebSocketStream<Box<dyn UsbStream>>;
+
+async fn authenticate(stream: Box<dyn UsbStream>, token: String) -> Result<Socket> {
+    let (mut socket, _) = tokio_tungstenite::client_async_with_config(
+        "ws://localhost/usb",
+        stream,
+        Some(WebSocketConfig::default().max_message_size(Some(512))),
+    )
+    .await?;
+    let body = serde_json::json!({"usb_token": token.to_ascii_lowercase()});
+    socket.send(Message::Text(body.to_string().into())).await?;
+    ensure!(
+        matches!(socket.next().await, Some(Ok(Message::Text(text))) if text == "ready"),
+        "USB 인증에 실패했습니다. iPad에 표시된 코드를 확인하세요."
+    );
+    Ok(socket)
+}
+
+async fn run(
+    socket: Socket,
+    backend: Arc<dyn SessionBackend>,
+    display: DisplayRect,
+    interval: Duration,
+    cancel: oneshot::Receiver<()>,
+) -> Result<()> {
+    let (frames, mut rx) = watch::channel(None);
+    let capture_backend = backend.clone();
+    let capture = tokio::task::spawn_blocking(move || {
+        capture_frames(capture_backend, display, interval, frames)
+    });
+    let (input, events) = mpsc::channel(256);
+    let pen = tokio::task::spawn_blocking(move || inject_samples(backend, display, events));
+    let (mut writer, mut reader) = socket.split();
+    let outcome: Result<()> = tokio::select! {
+        _ = cancel => Ok(()),
+        _ = input.closed() => Ok(()),
+        result = async {
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+            heartbeat.tick().await;
+            loop {
+                let message = tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() { break Ok(()); }
+                        let frame = rx.borrow_and_update().clone();
+                        let Some(bytes) = frame else { continue };
+                        Message::Binary(bytes)
+                    }
+                    _ = heartbeat.tick() => Message::Ping(Default::default()),
+                };
+                timeout(Duration::from_secs(4), writer.send(message)).await??;
+            }
+        } => result,
+        result = async {
+            loop {
+                match timeout(Duration::from_secs(20), reader.next()).await? {
+                    Some(Ok(Message::Text(text))) => {
+                        let sample: PenSample = serde_json::from_str(&text)?;
+                        ensure!(queue_sample(&input, sample, display).await, "invalid USB input or stalled queue");
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => break Ok(()),
+                    Some(Err(error)) => break Err(error.into()),
+                    _ => anyhow::bail!("unexpected USB message"),
+                }
+            }
+        } => result,
+    };
+    drop((input, rx, reader, writer));
+    let (pen, capture) = tokio::join!(pen, capture);
+    pen.context("USB pen cleanup")??;
+    capture.context("USB capture cleanup")??;
+    outcome
+}

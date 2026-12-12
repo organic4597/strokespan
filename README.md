@@ -126,7 +126,7 @@ flowchart LR
 | **펜 입력 (필압·기울기)** | `InjectSyntheticPointerInput` (`WM_POINTER`) | `CGEvent` 포인터 주입 | 240Hz Apple Pencil 분리 수집 |
 | **마우스 클릭 모드** | `SendInput` 다중 모니터 가상 좌표 | `CGEvent` 좌/우 클릭 | Pen / Tap 모드 즉시 전환 |
 | **영속 신원·세션** | Windows DPAPI (`identity.bin`) | 파일 저장 (`v0.4.0` Keychain 예정) | 단일 원자적 Keychain (`session.v2`) |
-| **USB 유선 연결** | `usbmuxd` CLI 구현 (`v0.3.0` GUI 통합 예정) | `usbmuxd` CLI 구현 | `Listen over USB` 실험 모드 |
+| **USB 유선 연결** | `usbmuxd` CLI 및 GUI (개발 브랜치, 실기기 검증 전) | `usbmuxd` CLI 구현 | `Listen over USB` 실험 모드 |
 
 ---
 

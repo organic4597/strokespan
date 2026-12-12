@@ -33,44 +33,58 @@ final class USBConnection: ObservableObject {
             self.listener = listener
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 Task { @MainActor in
-                    guard let self, self.listener === listener else { return }
+                    guard let self, let listener, self.listener === listener else { return }
                     switch state {
-                    case .ready: self.status = "Waiting for the desktop over USB."
-                    case .failed: self.status = "Cannot start the USB listener."; self.stopListener()
+                    case .ready:
+                        if self.peer == nil && self.pendingPeer == nil {
+                            self.status = "Waiting for Windows. Trust this computer if prompted."
+                        }
+                    case .failed:
+                        self.stop()
+                        self.status = "Cannot start the USB listener. Tap Listen over USB to retry."
                     default: break
                     }
                 }
             }
             listener.newConnectionHandler = { [weak self, weak listener] connection in
                 Task { @MainActor in
-                    guard let self, self.listener === listener else { connection.cancel(); return }
+                    guard let self, let listener, self.listener === listener else { connection.cancel(); return }
                     self.accept(connection)
                 }
             }
             status = "Starting USB listener…"
             listener.start(queue: queue)
-        } catch { status = "Cannot start USB: \(error.localizedDescription)" }
+        } catch {
+            stop()
+            status = "Cannot start USB: \(error.localizedDescription)"
+        }
     }
 
     private func accept(_ connection: NWConnection) {
         guard listener != nil, peer == nil, pendingPeer == nil else { connection.cancel(); return }
         pendingPeer = connection
+        status = "Checking the USB code…"
         authenticationTimer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled, let self, self.pendingPeer === connection else { return }
             self.pendingPeer = nil
+            self.status = "USB authentication timed out. Connect again from Windows."
             connection.cancel()
         }
-        connection.stateUpdateHandler = { [weak self] state in
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, let connection else { return }
                 switch state {
                 case .failed, .cancelled:
-                    if self.pendingPeer === connection { self.pendingPeer = nil }
+                    if self.pendingPeer === connection {
+                        self.pendingPeer = nil
+                        self.authenticationTimer?.cancel()
+                        self.status = "USB connection interrupted. Waiting for Windows."
+                    }
                     if self.peer === connection {
                         self.peer = nil; self.frame = nil; self.active = false
                         self.pending.removeAll(); self.writing = false
-                        self.status = "USB disconnected. Run the desktop command again."
+                        self.status = "USB disconnected. Reconnect the cable and choose USB로 연결 in Windows."
                         UIApplication.shared.isIdleTimerDisabled = false
                     }
                 default: break
@@ -86,9 +100,15 @@ final class USBConnection: ObservableObject {
                 guard error == nil, let data, data.count <= 128,
                       let body = try? JSONDecoder().decode([String: String].self, from: data),
                       body["usb_token"] == self.code
-                else { connection.cancel(); return }
+                else {
+                    self.status = "USB authentication failed. Check the code and try again."
+                    connection.cancel()
+                    return
+                }
                 self.peer = connection; self.active = true; self.status = "USB direct connection"
-                self.write(Data("ready".utf8), on: connection) { _ in }
+                self.write(Data("ready".utf8), on: connection) { error in
+                    if error != nil { connection.cancel() }
+                }
                 self.receive(connection)
                 UIApplication.shared.isIdleTimerDisabled = true
             }

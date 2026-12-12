@@ -9,3 +9,4 @@ pub mod protocol;
 pub mod registration;
 pub mod session;
 pub mod usb;
+pub mod usb_runtime;

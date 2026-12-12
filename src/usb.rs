@@ -10,10 +10,43 @@ const MAX_REPLY: usize = 1024 * 1024;
 pub trait UsbStream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> UsbStream for T {}
 
-pub async fn connect(serial: Option<&str>) -> Result<Box<dyn UsbStream>> {
-    let mut list = daemon().await?;
-    let request = message("ListDevices");
-    let reply = exchange(&mut list, request).await?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbDevice {
+    pub device_id: u64,
+    pub serial: String,
+    pub product_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsbProbe {
+    ServiceUnavailable,
+    Ready(Vec<UsbDevice>),
+}
+
+pub async fn probe_devices() -> Result<UsbProbe> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut list = match daemon().await {
+            Ok(stream) => stream,
+            Err(err) => {
+                if let Some(io) = err.downcast_ref::<std::io::Error>()
+                    && matches!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    )
+                {
+                    return Ok(UsbProbe::ServiceUnavailable);
+                }
+                return Err(err);
+            }
+        };
+        let reply = exchange(&mut list, message("ListDevices")).await?;
+        Ok(UsbProbe::Ready(parse_devices(&reply)?))
+    })
+    .await
+    .context("Apple device service timed out")?
+}
+
+fn parse_devices(reply: &Dictionary) -> Result<Vec<UsbDevice>> {
     let devices = reply
         .get("DeviceList")
         .and_then(Value::as_array)
@@ -41,18 +74,34 @@ pub async fn connect(serial: Option<&str>) -> Result<Box<dyn UsbStream>> {
             .get("SerialNumber")
             .and_then(Value::as_string)
             .unwrap_or("");
-        if serial.is_none_or(|selected| selected == name) {
-            candidates.push(id);
-        }
+        candidates.push(UsbDevice {
+            device_id: id,
+            serial: name.to_owned(),
+            product_id: properties
+                .get("ProductID")
+                .and_then(Value::as_unsigned_integer),
+        });
     }
+    Ok(candidates)
+}
+
+pub async fn connect(serial: Option<&str>) -> Result<Box<dyn UsbStream>> {
+    let UsbProbe::Ready(mut candidates) = probe_devices().await? else {
+        anyhow::bail!("Apple device service unavailable. Start Apple Devices or usbmuxd");
+    };
+    candidates.retain(|device| serial.is_none_or(|selected| selected == device.serial));
     ensure!(
         candidates.len() == 1,
         "connect exactly one trusted USB iPad, or use --usb-device <serial>. Found {} matching USB devices",
         candidates.len()
     );
+    connect_device(candidates[0].device_id).await
+}
+
+pub async fn connect_device(device_id: u64) -> Result<Box<dyn UsbStream>> {
     let mut stream = daemon().await?;
     let mut request = message("Connect");
-    request.insert("DeviceID".into(), Value::Integer(candidates[0].into()));
+    request.insert("DeviceID".into(), Value::Integer(device_id.into()));
     request.insert(
         "PortNumber".into(),
         Value::Integer(u64::from(DEVICE_PORT.to_be()).into()),
@@ -60,7 +109,7 @@ pub async fn connect(serial: Option<&str>) -> Result<Box<dyn UsbStream>> {
     let reply = exchange(&mut stream, request).await?;
     ensure!(
         reply.get("Number").and_then(Value::as_unsigned_integer) == Some(0),
-        "Apple device service could not open port {DEVICE_PORT}; open USB mode on the iPad and trust this computer"
+        "USB port {DEVICE_PORT} unavailable. iPad에서 이 컴퓨터를 신뢰하고 Listen over USB를 실행하세요."
     );
     Ok(stream)
 }
@@ -127,6 +176,33 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn filters_network_devices_and_preserves_usb_metadata() {
+        let mut reply = Dictionary::new();
+        assert!(parse_devices(&reply).is_err());
+        reply.insert("DeviceList".into(), Value::Array(vec![]));
+        assert!(parse_devices(&reply).unwrap().is_empty());
+        let mut entries = Vec::new();
+        for (id, kind) in [(1_u64, "Network"), (2, "USB"), (3, "USB")] {
+            let mut props = Dictionary::new();
+            props.insert("ConnectionType".into(), Value::String(kind.into()));
+            props.insert("SerialNumber".into(), Value::String(format!("dev{id}")));
+            props.insert("ProductID".into(), Value::Integer(42.into()));
+            let mut entry = Dictionary::new();
+            entry.insert("Properties".into(), Value::Dictionary(props));
+            entry.insert("DeviceID".into(), Value::Integer(id.into()));
+            entries.push(Value::Dictionary(entry));
+            reply.insert("DeviceList".into(), Value::Array(entries.clone()));
+            let devices = parse_devices(&reply).unwrap();
+            assert_eq!(devices.len(), id as usize - 1);
+            if let Some(last) = devices.last() {
+                assert_eq!(last.device_id, id);
+                assert_eq!(last.serial, format!("dev{id}"));
+                assert_eq!(last.product_id, Some(42));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn framing_accepts_valid_reply_and_rejects_unbounded_length() {
         for valid in [true, false] {

@@ -110,6 +110,7 @@ pub struct RunningHost {
     identity: Identity,
     snapshot_tx: Arc<watch::Sender<HostSnapshot>>,
     snapshot_rx: watch::Receiver<HostSnapshot>,
+    control: crate::session::SessionControl,
     server_handle: axum_server::Handle<std::net::SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
     server_task: JoinHandle<()>,
@@ -357,6 +358,7 @@ impl RunningHost {
         initial_error: Option<String>,
         heartbeat_interval: Duration,
     ) -> Self {
+        let control = server.control.clone();
         let server_handle = server.handle();
         let mut connected_rx = server.connected_rx();
         let listen_addr = server.address().to_string();
@@ -488,6 +490,7 @@ impl RunningHost {
             identity,
             snapshot_tx,
             snapshot_rx,
+            control,
             server_handle,
             shutdown_tx,
             server_task,
@@ -517,6 +520,7 @@ impl RunningHost {
         let _ = self.shutdown_tx.send(true);
         self.server_handle
             .graceful_shutdown(Some(Duration::from_secs(2)));
+        self.control.stop().await;
         let _ = self.monitor_task.await;
         let _ = self.server_task.await;
         self.snapshot_tx.send_modify(|snap| {

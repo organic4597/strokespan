@@ -39,8 +39,8 @@ private struct DisplayScreen: View {
         .onChange(of: connection.frame) { frame in
             if let frame { heldFrame = frame }
         }
-        .onChange(of: usb.frame) { frame in
-            if let frame { heldFrame = frame }
+        .onChange(of: usb.active) { active in
+            if active { heldFrame = nil }
         }
         .onChange(of: connection.status) { status in
             UIApplication.shared.isIdleTimerDisabled = status == .streaming || usb.active
@@ -177,7 +177,7 @@ private struct DisplayScreen: View {
 
                 DisclosureGroup("USB cable · experimental", isExpanded: $showUSB) {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Connect a data cable, trust this computer, then run pencil-display --usb on the desktop. This mode uses a local pairing code, not account login.")
+                        Text("Connect a data cable and trust this computer if prompted. Tap Listen over USB, then enter the code in Windows StrokeSpan Host → 유선(USB) 연결 → USB로 연결. No account required.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         Text(usb.status).font(.footnote)
@@ -187,6 +187,8 @@ private struct DisplayScreen: View {
                         } else {
                             Button("Listen over USB") {
                                 connection.disconnect()
+                                heldFrame = nil
+                                didAutoConnect = true
                                 usb.start()
                             }.frame(minHeight: 44)
                         }
@@ -222,7 +224,7 @@ private struct DisplayScreen: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = false
             Task { await center.restore() }
-            if !didAutoConnect, !center.signedIn, connection.hasSavedLink, connection.status == .idle {
+            if !didAutoConnect, usb.code.isEmpty, !center.signedIn, connection.hasSavedLink, connection.status == .idle {
                 didAutoConnect = true
             }
         }

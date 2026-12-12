@@ -68,7 +68,7 @@ impl SessionServerOptions {
 #[derive(Clone)]
 struct SessionConfig {
     token: Arc<str>,
-    slot: Arc<Semaphore>,
+    control: SessionControl,
     display: DisplayRect,
     interval: Duration,
     client_timeout: Duration,
@@ -88,7 +88,24 @@ pub struct SessionTls {
     pub cert_ip: String,
 }
 
+#[derive(Clone)]
+pub(crate) struct SessionControl {
+    slot: Arc<Semaphore>,
+    stopping: watch::Sender<bool>,
+}
+
+impl SessionControl {
+    pub(crate) async fn stop(&self) {
+        self.stopping.send_replace(true);
+        // Upgraded sockets retain the permit until both desktop workers exit.
+        if let Ok(_permit) = self.slot.acquire().await {
+            self.slot.close();
+        }
+    }
+}
+
 pub struct BoundSessionServer {
+    pub(crate) control: SessionControl,
     address: SocketAddr,
     fingerprint: String,
     cert_der: Vec<u8>,
@@ -133,9 +150,13 @@ impl BoundSessionServer {
         let token = Uuid::new_v4().simple().to_string();
         let authorization = Arc::new(std::sync::RwLock::new(None));
         let (connected_tx, connected_rx) = watch::channel(false);
+        let control = SessionControl {
+            slot: Arc::new(Semaphore::new(1)),
+            stopping: watch::channel(false).0,
+        };
         let config = SessionConfig {
             token: Arc::from(token.as_str()),
-            slot: Arc::new(Semaphore::new(1)),
+            control: control.clone(),
             display: options.display,
             interval: options.interval,
             client_timeout: options.client_timeout,
@@ -153,6 +174,7 @@ impl BoundSessionServer {
             .acceptor(acceptor)
             .handle(handle.clone());
         Ok(Self {
+            control,
             address,
             fingerprint,
             cert_der,
@@ -313,7 +335,7 @@ async fn upgrade(
         Ok(socket) => socket,
         Err(rejection) => return rejection.into_response(),
     };
-    let Ok(permit) = config.slot.clone().try_acquire_owned() else {
+    let Ok(permit) = config.control.slot.clone().try_acquire_owned() else {
         return StatusCode::CONFLICT.into_response();
     };
     let deadline = {
@@ -361,6 +383,10 @@ async fn stream_until(
     _permit: OwnedSemaphorePermit,
     deadline: Option<u64>,
 ) {
+    let mut stopping = config.control.stopping.subscribe();
+    if *stopping.borrow() {
+        return;
+    }
     let _ = config.connected.send(true);
     let _connected_guard = ConnectionGuard(Arc::clone(&config.connected));
     let (frame_tx, mut frames) = watch::channel(None);
@@ -369,12 +395,15 @@ async fn stream_until(
     let client_timeout = config.client_timeout;
     let write_timeout = config.write_timeout;
     let pen_backend = Arc::clone(&config.backend);
-    let capture = tokio::task::spawn_blocking(move || capture_frames(config, frame_tx));
+    let capture = tokio::task::spawn_blocking(move || {
+        capture_frames(config.backend, display, config.interval, frame_tx)
+    });
     let mut pen =
         tokio::task::spawn_blocking(move || inject_samples(pen_backend, display, input_rx));
     let (mut writer, mut reader) = socket.split();
 
     let pen_finished = tokio::select! {
+        _ = stopping.changed() => false,
         _ = async {
             if let Some(deadline) = deadline {
                 tokio::time::sleep(Duration::from_secs(deadline.saturating_sub(unix_time()))).await;
@@ -404,18 +433,7 @@ async fn stream_until(
                         let Ok(sample) = serde_json::from_str::<PenSample>(text.as_str()) else {
                             break;
                         };
-                        if sample.to_pixels(display).is_none() {
-                            break;
-                        }
-                        if matches!(sample.click, None | Some(crate::protocol::ClickButton::Drag)) && sample.phase == crate::protocol::PenPhase::Move {
-                            match input.try_send(sample) {
-                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
-                            }
-                        } else if !matches!(
-                            timeout(Duration::from_secs(2), input.send(sample)).await,
-                            Ok(Ok(()))
-                        ) {
+                        if !queue_sample(&input, sample, display).await {
                             break;
                         }
                     }
@@ -442,8 +460,13 @@ fn log_worker(worker: &str, result: Result<Result<()>, tokio::task::JoinError>) 
     }
 }
 
-fn capture_frames(config: SessionConfig, frames: watch::Sender<Option<Bytes>>) -> Result<()> {
-    let mut capture = config.backend.open_capture(config.display)?;
+pub(crate) fn capture_frames(
+    backend: Arc<dyn SessionBackend>,
+    display: DisplayRect,
+    interval: Duration,
+    frames: watch::Sender<Option<Bytes>>,
+) -> Result<()> {
+    let mut capture = backend.open_capture(display)?;
     while !frames.is_closed() {
         let start = Instant::now();
         if let Some(jpeg) = capture.next_jpeg()?
@@ -451,7 +474,7 @@ fn capture_frames(config: SessionConfig, frames: watch::Sender<Option<Bytes>>) -
         {
             break;
         }
-        let mut remaining = config.interval.saturating_sub(start.elapsed());
+        let mut remaining = interval.saturating_sub(start.elapsed());
         while !remaining.is_zero() && !frames.is_closed() {
             let slice = remaining.min(SLEEP_SLICE);
             thread::sleep(slice);
@@ -459,6 +482,52 @@ fn capture_frames(config: SessionConfig, frames: watch::Sender<Option<Bytes>>) -
         }
     }
     Ok(())
+}
+
+pub(crate) async fn queue_sample(
+    input: &mpsc::Sender<PenSample>,
+    sample: PenSample,
+    display: DisplayRect,
+) -> bool {
+    use crate::protocol::{ClickButton, PenPhase};
+    if sample.to_pixels(display).is_none() {
+        return false;
+    }
+    if matches!(sample.click, None | Some(ClickButton::Drag)) && sample.phase == PenPhase::Move {
+        return matches!(
+            input.try_send(sample),
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_))
+        );
+    }
+    matches!(
+        timeout(Duration::from_secs(2), input.send(sample)).await,
+        Ok(Ok(()))
+    )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn saturated_queue_only_skips_motion() {
+    use crate::protocol::{ClickButton, PenPhase};
+    let display = DisplayRect::new(0, 0, 10, 10).unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut sample = PenSample {
+        phase: PenPhase::Down,
+        x: 0.5,
+        y: 0.5,
+        pressure: 0.5,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        click: Some(ClickButton::Drag),
+    };
+    assert!(queue_sample(&tx, sample, display).await);
+    sample.phase = PenPhase::Move;
+    assert!(queue_sample(&tx, sample, display).await);
+    sample.phase = PenPhase::Up;
+    let (queued, first) = tokio::join!(queue_sample(&tx, sample, display), rx.recv());
+    assert!(queued);
+    assert_eq!(first.unwrap().phase, PenPhase::Down);
+    assert_eq!(rx.try_recv().unwrap().phase, PenPhase::Up);
 }
 
 pub fn inject_samples(

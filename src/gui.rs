@@ -15,6 +15,9 @@ use pencil_display::profile::{
     Profile, normalize_origin, validate_listen_ip,
 };
 use pencil_display::registration::{self, AccountSession};
+use pencil_display::usb::{self, UsbDevice, UsbProbe};
+use pencil_display::usb_runtime::{RunningUsbSession, UsbPhase, valid_token};
+use tokio::sync::oneshot;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
@@ -56,6 +59,9 @@ fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>> {
 }
 
 enum WorkerEvent {
+    UsbProbed(Result<UsbProbe, String>),
+    UsbStreaming(UsbPhase),
+    UsbEnded(Result<(), String>),
     Started(Box<RunningHost>),
     Stopped,
     LoggedIn(AccountSession),
@@ -119,7 +125,46 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Default)]
+struct UsbPanel {
+    probe: Option<Result<UsbProbe, String>>,
+    selected: Option<UsbDevice>,
+    code: String,
+    phase: UsbPhase,
+    cancel: Option<oneshot::Sender<()>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl UsbPanel {
+    fn select(&mut self, device: Option<UsbDevice>) {
+        if self.selected != device {
+            self.code.clear();
+            self.selected = device;
+        }
+    }
+
+    fn update(&mut self, result: Result<UsbProbe, String>) {
+        let selected = match &result {
+            Ok(UsbProbe::Ready(devices)) if devices.len() == 1 => devices.first().cloned(),
+            Ok(UsbProbe::Ready(devices)) => self
+                .selected
+                .clone()
+                .filter(|device| devices.contains(device)),
+            _ => None,
+        };
+        self.select(selected);
+        self.probe = Some(result);
+    }
+
+    fn cancel(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
 struct StrokeSpanApp {
+    usb: UsbPanel,
     rt: Arc<tokio::runtime::Runtime>,
     data_dir: PathBuf,
     profile: Profile,
@@ -188,8 +233,22 @@ impl StrokeSpanApp {
 
         let (events_tx, events_rx) = mpsc::channel();
         let tray = build_tray();
+        let tx = events_tx.clone();
+        rt.spawn(async move {
+            // Allow for the UI's 250 ms repaint delay within the 3 second discovery target.
+            let mut timer = tokio::time::interval(Duration::from_millis(2500));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                let result = usb::probe_devices().await.map_err(|e| e.to_string());
+                if tx.send(WorkerEvent::UsbProbed(result)).is_err() {
+                    break;
+                }
+            }
+        });
 
         let mut app = Self {
+            usb: UsbPanel::default(),
             rt,
             data_dir,
             profile,
@@ -468,8 +527,134 @@ impl StrokeSpanApp {
         });
     }
 
+    fn start_usb(&mut self) {
+        let Some(device) = self.usb.selected.clone() else {
+            return;
+        };
+        if self.busy || !valid_token(&self.usb.code) {
+            return;
+        }
+        let Some(display) = self.selected_monitor().map(|m| m.rect) else {
+            self.error_notice = Some("사용 가능한 모니터가 없습니다.".into());
+            return;
+        };
+        let backend = self.make_backend();
+        let interval = Duration::from_secs(1) / self.profile.fps.max(1);
+        let token = std::mem::take(&mut self.usb.code);
+        let host = self.running.take();
+        let tx = self.events_tx.clone();
+        let (cancel, mut cancelled) = oneshot::channel();
+        self.usb.cancel = Some(cancel);
+        self.usb.phase = UsbPhase::Connecting;
+        self.busy = true;
+        self.status_notice = None;
+        self.error_notice = None;
+        self.snapshot = HostSnapshot::default();
+        self.usb.worker = Some(self.rt.spawn(async move {
+            if let Some(host) = host {
+                host.stop().await;
+            }
+            let start = RunningUsbSession::start(
+                device.device_id,
+                device.serial,
+                token,
+                backend,
+                display,
+                interval,
+            );
+            let result = tokio::select! {
+                _ = &mut cancelled => Ok(()),
+                session = start => match session {
+                    Ok(session) => {
+                        let _ = tx.send(WorkerEvent::UsbStreaming(session.phase.clone()));
+                        session.wait_or_stop(cancelled).await
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            let _ = tx.send(WorkerEvent::UsbEnded(result.map_err(|e| e.to_string())));
+        }));
+    }
+
+    fn usb_card(&mut self, ui: &mut egui::Ui) {
+        ui.strong("유선(USB) 연결");
+        match &self.usb.phase {
+            UsbPhase::Connecting => {
+                ui.label("USB 연결 중…");
+            }
+            UsbPhase::Streaming { serial } => {
+                ui.label(format!("화면 공유 중 · {serial}"));
+            }
+            UsbPhase::Disconnected { reason } => {
+                ui.label(reason);
+            }
+            UsbPhase::Error { message } => {
+                ui.label(format!("USB 연결 종료 · {message}"));
+            }
+            UsbPhase::Idle => {}
+        }
+        if self.usb.worker.is_some() {
+            if self.usb.cancel.is_none() {
+                ui.label("연결을 정리하는 중…");
+            } else if ui.button("USB 연결 끊기").clicked() {
+                self.usb.cancel();
+            }
+            return;
+        }
+        match &self.usb.probe {
+            None => {
+                ui.label("USB 기기를 확인하는 중…");
+            }
+            Some(Err(error)) => {
+                ui.label(format!("Apple 기기 조회 실패 · {error}"));
+            }
+            Some(Ok(UsbProbe::ServiceUnavailable)) => {
+                ui.label("Apple 기기 서비스에 연결할 수 없습니다. Microsoft Store에서 Apple Devices를 설치하거나 iTunes의 Apple Mobile Device Service를 확인하세요.");
+            }
+            Some(Ok(UsbProbe::Ready(devices))) if devices.is_empty() => {
+                ui.label("USB 기기가 없습니다. 데이터 케이블을 연결하고 iPad 잠금을 푼 뒤 ‘이 컴퓨터를 신뢰’를 허용하세요.");
+            }
+            Some(Ok(UsbProbe::Ready(devices))) => {
+                let mut selected = self.usb.selected.clone();
+                let label = |d: &UsbDevice| format!("USB #{} · {}", d.device_id, d.serial);
+                egui::ComboBox::from_id_salt("usb_select")
+                    .selected_text(
+                        selected
+                            .as_ref()
+                            .map(label)
+                            .unwrap_or_else(|| "기기 선택".into()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for device in devices {
+                            ui.selectable_value(&mut selected, Some(device.clone()), label(device));
+                        }
+                    });
+                self.usb.select(selected);
+                ui.label("iPad에서 Listen over USB를 누르고 32자리 코드를 입력하세요.");
+                ui.add(egui::TextEdit::singleline(&mut self.usb.code).password(true));
+                if self.running.is_some() {
+                    ui.label(
+                        "연결하면 무선 호스트가 중지됩니다. 해제 후 호스트 시작으로 복구하세요.",
+                    );
+                }
+                let ready =
+                    !self.busy && self.usb.selected.is_some() && valid_token(&self.usb.code);
+                if ui
+                    .add_enabled(ready, egui::Button::new("USB로 연결"))
+                    .clicked()
+                {
+                    self.start_usb();
+                }
+            }
+        }
+    }
+
     fn shutdown_and_quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
+        self.usb.cancel();
+        if let Some(worker) = self.usb.worker.take() {
+            let _ = self.rt.block_on(worker);
+        }
         if let Some(host) = self.running.take() {
             self.rt.block_on(host.stop());
         }
@@ -479,6 +664,19 @@ impl StrokeSpanApp {
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
+                WorkerEvent::UsbProbed(result) => self.usb.update(result),
+                WorkerEvent::UsbStreaming(phase) => self.usb.phase = phase,
+                WorkerEvent::UsbEnded(result) => {
+                    self.busy = false;
+                    self.usb.worker = None;
+                    self.usb.cancel = None;
+                    self.usb.phase = match result {
+                        Ok(()) => UsbPhase::Disconnected {
+                            reason: "USB 연결이 해제되었습니다.".into(),
+                        },
+                        Err(message) => UsbPhase::Error { message },
+                    };
+                }
                 WorkerEvent::Started(host) => {
                     self.busy = false;
                     self.snapshot = host.snapshot();
@@ -590,7 +788,11 @@ impl eframe::App for StrokeSpanApp {
                 ui.horizontal(|ui| {
                     ui.heading("StrokeSpan Host");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (label, color) = phase_label_and_color(&self.snapshot.phase);
+                        let (label, color) = match self.usb.phase {
+                            UsbPhase::Connecting => ("USB 연결 중", egui::Color32::BLUE),
+                            UsbPhase::Streaming { .. } => ("USB 연결됨", egui::Color32::DARK_GREEN),
+                            _ => phase_label_and_color(&self.snapshot.phase),
+                        };
                         egui::Frame::NONE
                             .fill(color)
                             .corner_radius(6.0)
@@ -626,6 +828,15 @@ impl eframe::App for StrokeSpanApp {
                     ui.label(egui::RichText::new(notice).small());
                     ui.add_space(4.0);
                 }
+
+                egui::Frame::group(ui.style()).show(ui, |ui| self.usb_card(ui));
+                if self.usb.worker.is_some() {
+                    if ui.button("완전 종료").clicked() {
+                        self.shutdown_and_quit(&ctx);
+                    }
+                    return;
+                }
+                ui.add_space(8.0);
 
                 // Pending Approval Card
                 if let HostPhase::PendingApproval {
