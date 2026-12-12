@@ -1937,7 +1937,7 @@ impl StrokeSpanApp {
         let mut take_session_to_cancel: Option<AccountSession> = None;
         match &self.setup {
             SetupView::Credentials => {
-                card()
+                card_with(self.palette())
 
                             .show(ui, |ui| {
                                 ui.label(egui::RichText::new("센터 계정 로그인 및 PC 등록").strong());
@@ -1997,7 +1997,7 @@ impl StrokeSpanApp {
                 ui.add_space(8.0);
             }
             SetupView::SelectDevice(session) => {
-                card()
+                card_with(self.palette())
 
                             .show(ui, |ui| {
                                 ui.label(egui::RichText::new("등록 방식 선택").strong());
@@ -2046,7 +2046,7 @@ impl StrokeSpanApp {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        card().show(ui, |ui| {
+        card_with(self.palette()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("PC 및 화면 설정").size(18.0).strong());
             ui.add_space(4.0);
