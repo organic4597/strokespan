@@ -34,6 +34,9 @@ ADDITIONS = {
         },
     },
     "NSLocalNetworkUsageDescription": LOCAL_NETWORK_REASON,
+    "NSMicrophoneUsageDescription": plistlib.loads(
+        (pathlib.Path(__file__).parent / "PencilDisplay" / "Info.plist").read_bytes()
+    )["NSMicrophoneUsageDescription"],
     "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
     "UIApplicationSceneManifest": {"UIApplicationSupportsMultipleScenes": False},
     "UISupportedInterfaceOrientations": ALL_ORIENTATIONS,

@@ -1042,7 +1042,10 @@ private struct SettingsSheet: View {
                     HStack {
                         Text("Version")
                         Spacer()
-                        Text("0.3.0 (Build 17)")
+                        let info = Bundle.main.infoDictionary
+                        let version = info?["CFBundleShortVersionString"] as? String ?? "–"
+                        let build = info?["CFBundleVersion"] as? String ?? "–"
+                        Text("\(version) (Build \(build))")
                             .foregroundStyle(.secondary)
                     }
                 }

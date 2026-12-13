@@ -8,3 +8,6 @@
 *.sqlite-wal
 *.key
 .env
+/drivers/packages/
+/drivers/pen/x64/
+/drivers/microphone/__pycache__/

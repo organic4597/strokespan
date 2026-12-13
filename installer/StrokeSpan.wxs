@@ -15,7 +15,14 @@
         <Directory Id="DRIVERS" Name="Drivers">
           <?foreach Device in Display;Mic;Pen ?>
             <Directory Id="Dir$(var.Device)" Name="$(var.Device)">
-              <Component Id="Files$(var.Device)" Guid="*">
+              <?if $(var.Device) = Display ?>
+                <?define ComponentGuid="245DF988-8228-4D18-BE97-00502E14642C" ?>
+              <?elseif $(var.Device) = Mic ?>
+                <?define ComponentGuid="40CBEAD6-6D7C-4391-8760-F9BF253350DB" ?>
+              <?else?>
+                <?define ComponentGuid="439443EC-394A-45E9-83FA-A83FEADCAD93" ?>
+              <?endif?>
+              <Component Id="Files$(var.Device)" Guid="$(var.ComponentGuid)">
                 <File Source="$(var.Stage)\Drivers\$(var.Device)\StrokeSpan$(var.Device).inf" KeyPath="yes" />
                 <File Source="$(var.Stage)\Drivers\$(var.Device)\StrokeSpan$(var.Device).cat" />
                 <?if $(var.Device) = Display ?>
@@ -24,6 +31,7 @@
                   <File Source="$(var.Stage)\Drivers\$(var.Device)\StrokeSpan$(var.Device).sys" />
                 <?endif?>
               </Component>
+              <?undef ComponentGuid ?>
             </Directory>
           <?endforeach?>
         </Directory>

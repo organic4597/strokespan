@@ -8,7 +8,11 @@
 - **스트리밍·입력·오디오**: Windows **DXGI Desktop Duplication GPU 캡처** + **4스레드 병렬 JPEG 인코딩**, 4단계 화질 프리셋(`빠름`/`보통`/`좋음`/`고화질`), 60Hz 정밀 타이머, Windows WASAPI Loopback PC→iPad 실시간 오디오 미러링 및 iPad 60ms 지터 버퍼(`Build 17`), Apple Pencil Smart 모드·두 손가락 스크롤·로컬 주석+PNG 공유.
 - **UI·배포**: Studio Glass 웹 포털(새 아이콘·배너 반영), Warm Studio Light / Graphite Dark Windows GUI, macOS Apple Silicon `.dmg`, 3-OS GitHub Actions CI + SHA-256 자동 검증 릴리스.
 
-## 향후 단계별 로드맵
+## 개발·검증판 진행 상황
+
+`feat/streaming-v05`의 호스트 `0.5.0-beta.1`, iPad `0.5.0 (19)`는 개발 빌드다. JPEG·오디오 개선, 하드웨어 영상 협상, 선택형 Windows 장치와 마이크 동의 코드를 포함한다. [검증 기록](superpowers/plans/2026-12-13-streaming-v05.md)과 [실측표](testing/streaming-v05.md)를 구분한다. 아래 성능 수치는 목표다.
+
+## 단계별 로드맵
 
 ### 1단계 · JPEG 파이프라인 완성 (`v0.3.0-beta.19`)
 - DXGI 쌍선형 축소를 4스레드 워커 풀로 이관해 유선 `좋음` 모드 **55~60 FPS** 목표

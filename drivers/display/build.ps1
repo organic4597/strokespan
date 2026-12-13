@@ -26,7 +26,7 @@ try {
         $msbuild = (Get-Command msbuild.exe -ErrorAction Stop).Source
         & $msbuild 'IddSampleDriver.vcxproj' /t:Build /p:Configuration=Release /p:Platform=x64 /p:TargetName=StrokeSpanDisplay /p:SignMode=Off /m
         if ($LASTEXITCODE -ne 0) { throw 'MSBuild failed' }
-        $packages = @(Get-ChildItem -Path $source -Recurse -Filter 'StrokeSpanDisplay.inf' | Where-Object { $_.DirectoryName -ne $source -and (Test-Path (Join-Path $_.DirectoryName 'StrokeSpanDisplay.dll')) })
+        $packages = @(Get-ChildItem -Path $source -Recurse -Filter 'StrokeSpanDisplay.inf' | Where-Object { (Test-Path (Join-Path $_.DirectoryName 'StrokeSpanDisplay.cat')) -and (Test-Path (Join-Path $_.DirectoryName 'StrokeSpanDisplay.dll')) })
         if ($packages.Count -ne 1) { throw "Expected one driver package, found $($packages.Count)" }
         New-Item -ItemType Directory -Force -Path $out | Out-Null
         $package = $packages[0].DirectoryName
