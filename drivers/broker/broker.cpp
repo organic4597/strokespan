@@ -85,10 +85,10 @@ static void WINAPI run(DWORD,LPWSTR*){
     std::wstring folder(path);
     folder.resize(folder.rfind(L'\\')+1);
     auto devices=std::make_unique<Device[]>(2);
-    if(!devices[0].start(folder,L"Mic")||!devices[1].start(folder,L"Pen")){
-        devices.reset();state.dwWin32ExitCode=ERROR_INSTALL_FAILURE;
-        publish(SERVICE_STOPPED);CloseHandle(stopping);return;
-    }
+    // Optional devices install independently: a channel that never acknowledges is
+    // how the host hides that feature, so one failure must not stop the others.
+    devices[0].start(folder,L"Mic");
+    devices[1].start(folder,L"Pen");
     std::thread display(channel,L"\\\\.\\pipe\\StrokeSpanDisplay",folder.c_str(),0);
     std::thread mic(channel,L"\\\\.\\pipe\\StrokeSpanMic",L"\\\\.\\StrokeSpanMic",1920);
     std::thread pen(channel,L"\\\\.\\pipe\\StrokeSpanPen",L"\\\\.\\StrokeSpanPen",10);

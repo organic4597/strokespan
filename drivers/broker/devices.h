@@ -29,7 +29,8 @@ struct Device {
         info.cbSize=sizeof(info);info.pszInstanceId=name.c_str();info.pszzHardwareIds=ids.c_str();
         info.pszDeviceDescription=name.c_str();info.CapabilityFlags=SWDeviceCapabilitiesDriverRequired|SWDeviceCapabilitiesSilentInstall;
         if(!ready || FAILED(SwDeviceCreate(L"StrokeSpan",L"HTREE\\ROOT\\0",&info,0,nullptr,created,this,&handle)))return false;
-        if(WaitForSingleObject(ready,INFINITE)!=WAIT_OBJECT_0||FAILED(result)||instance.empty())return false;
+        // A lost callback must not wedge the service start; the SCM gives us 30s.
+        if(WaitForSingleObject(ready,30000)!=WAIT_OBJECT_0||FAILED(result)||instance.empty())return false;
         HDEVINFO list=SetupDiCreateDeviceInfoList(nullptr,nullptr);
         if(list==INVALID_HANDLE_VALUE)return false;
         SP_DEVINFO_DATA device{sizeof(device)};
