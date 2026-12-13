@@ -1,5 +1,6 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
 
 API_AVAILABLE(macos(12.3))
 @interface SSVideo : NSObject<SCStreamOutput,SCStreamDelegate>
@@ -20,7 +21,15 @@ API_AVAILABLE(macos(12.3))
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     if (type != SCStreamOutputTypeScreen || !CMSampleBufferGetImageBuffer(sample)) return;
     NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
-    NSNumber *status = [attachments.firstObject objectForKey:SCStreamFrameInfoStatus];
+    static NSString *key;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // Cargo does not propagate weak framework linker flags to downstream tests.
+        void **symbol = dlsym(RTLD_DEFAULT, "SCStreamFrameInfoStatus");
+        if (symbol) key = (__bridge NSString *)*symbol;
+    });
+    if (!key) { self.failed = YES; return; }
+    NSNumber *status = [attachments.firstObject objectForKey:key];
     if (!status || status.integerValue != SCFrameStatusComplete) return;
     @synchronized(self) {
         BOOL signal = !self.pending;

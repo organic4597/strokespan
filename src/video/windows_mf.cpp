@@ -7,6 +7,7 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mferror.h>
+#include <strmif.h>
 #include <codecapi.h>
 #include <wrl/client.h>
 #include <vector>
