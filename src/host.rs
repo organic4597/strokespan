@@ -54,6 +54,12 @@ struct Options {
     usb: bool,
     #[arg(long, requires = "usb")]
     usb_device: Option<String>,
+    /// Disable routing iPad microphone audio to a virtual audio cable (VB-CABLE).
+    #[arg(long)]
+    no_mic: bool,
+    /// Explicit Windows output device name for iPad microphone audio (default: auto-detect VB-CABLE).
+    #[arg(long)]
+    mic_device: Option<String>,
 }
 
 pub(crate) struct DesktopBackend {
@@ -61,6 +67,8 @@ pub(crate) struct DesktopBackend {
     pub(crate) quality: u8,
     pub(crate) layered: bool,
     pub(crate) audio_mirror: bool,
+    pub(crate) mic_input_enabled: bool,
+    pub(crate) mic_output_device: Option<String>,
     pub(crate) halftone: bool,
     pub(crate) chroma_444: bool,
 }
@@ -92,6 +100,14 @@ impl SessionBackend for DesktopBackend {
 
     fn audio_enabled(&self) -> bool {
         self.audio_mirror
+    }
+
+    fn mic_enabled(&self) -> bool {
+        self.mic_input_enabled
+    }
+
+    fn mic_output_device(&self) -> Option<String> {
+        self.mic_output_device.clone()
     }
 }
 
@@ -176,6 +192,8 @@ pub async fn run() -> Result<()> {
         quality: options.quality,
         layered: options.capture_layered,
         audio_mirror: true,
+        mic_input_enabled: !options.no_mic,
+        mic_output_device: options.mic_device.clone(),
         halftone: true,
         chroma_444: options.quality >= 85,
     });

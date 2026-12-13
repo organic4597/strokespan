@@ -103,8 +103,14 @@ pub(crate) struct Control {
 impl Control {
     pub(crate) fn handle(&self, text: &str) -> bool {
         match text {
-            "video:jpeg" => self.fallback.store(true, Ordering::Release),
-            "video:idr" => self.request.store(true, Ordering::Release),
+            "video:jpeg" => {
+                eprintln!("video control: peer requested JPEG fallback");
+                self.fallback.store(true, Ordering::Release);
+            }
+            "video:idr" => {
+                eprintln!("video control: peer requested IDR keyframe");
+                self.request.store(true, Ordering::Release);
+            }
             _ => return false,
         }
         true

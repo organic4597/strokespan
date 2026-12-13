@@ -304,6 +304,7 @@ struct StrokeSpanApp {
     data_dir: PathBuf,
     profile: Profile,
     monitors: Vec<Monitor>,
+    mic_devices: Vec<pencil_display::audio::MicOutputDevice>,
     running: Option<RunningHost>,
     snapshot: HostSnapshot,
     events_tx: mpsc::Sender<WorkerEvent>,
@@ -326,6 +327,7 @@ impl StrokeSpanApp {
     fn new(rt: Arc<tokio::runtime::Runtime>, single_instance: SingleInstanceGuard) -> Result<Self> {
         desktop::initialize()?;
         let monitors = desktop::monitors().unwrap_or_default();
+        let mic_devices = pencil_display::audio::list_mic_output_devices();
         let data_dir = identity::default_dir()?;
 
         let mut error_notice = None;
@@ -429,6 +431,7 @@ impl StrokeSpanApp {
             data_dir,
             profile,
             monitors,
+            mic_devices,
             running: None,
             snapshot: HostSnapshot::default(),
             events_tx,
@@ -475,6 +478,8 @@ impl StrokeSpanApp {
             quality: profile.jpeg_quality,
             layered: false,
             audio_mirror: profile.audio_mirror,
+            mic_input_enabled: profile.mic_input_enabled,
+            mic_output_device: profile.mic_output_device.clone(),
             halftone: profile.quality_preset.use_halftone(),
             chroma_444: profile.quality_preset.use_444(),
         })
@@ -2235,6 +2240,83 @@ impl StrokeSpanApp {
                     );
                     ui.end_row();
 
+                    ui.label("iPad 마이크 입력");
+                    ui.vertical(|ui| {
+                        ui.checkbox(
+                            &mut self.profile.mic_input_enabled,
+                            "iPad 마이크를 PC 입력으로 전달 (VB-CABLE)",
+                        );
+                        if self.profile.mic_input_enabled {
+                            ui.horizontal(|ui| {
+                                let selected_label = self
+                                    .profile
+                                    .mic_output_device
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("자동 (VB-CABLE 감지)");
+                                egui::ComboBox::from_id_salt("mic_output_device_combo")
+                                    .selected_text(selected_label)
+                                    .width(240.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.profile.mic_output_device,
+                                            None,
+                                            "자동 (VB-CABLE 감지)",
+                                        );
+                                        for dev in &self.mic_devices {
+                                            let label = if dev.is_virtual_cable {
+                                                format!("{} [가상 케이블]", dev.name)
+                                            } else {
+                                                dev.name.clone()
+                                            };
+                                            ui.selectable_value(
+                                                &mut self.profile.mic_output_device,
+                                                Some(dev.name.clone()),
+                                                label,
+                                            );
+                                        }
+                                    });
+                                if ui.small_button("새로고침").clicked() {
+                                    self.mic_devices =
+                                        pencil_display::audio::list_mic_output_devices();
+                                }
+                            });
+                            match pencil_display::audio::select_mic_output_name(
+                                &self.mic_devices,
+                                self.profile.mic_output_device.as_deref(),
+                            ) {
+                                pencil_display::audio::MicSelection::Selected(name) => {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "준비됨: {name} · 녹음 앱에서 'CABLE Output' 선택"
+                                        ))
+                                        .small()
+                                        .color(self.palette().accent),
+                                    );
+                                }
+                                pencil_display::audio::MicSelection::BlockedDefaultOutput(name) => {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "에코 방지 차단: '{name}'이 Windows 기본 출력 장치입니다. 기본 스피커를 원래 장치로 되돌리세요."
+                                        ))
+                                        .small()
+                                        .color(self.palette().warn),
+                                    );
+                                }
+                                pencil_display::audio::MicSelection::NotFound => {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "VB-CABLE 미감지 (선택 기능 · 미설치 시 화면/펜/PC 오디오만 동작)",
+                                        )
+                                        .small()
+                                        .weak(),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("창 닫기 동작");
                     ui.checkbox(
                         &mut self.profile.minimize_to_tray,
@@ -2324,7 +2406,7 @@ pub fn run() -> Result<()> {
 
     let app = StrokeSpanApp::new(rt, single_instance)?;
     eframe::run_native(
-        "StrokeSpan Host v0.3",
+        "StrokeSpan Host v0.4",
         options,
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx, false);

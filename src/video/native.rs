@@ -31,12 +31,25 @@ impl Encoder for Native {
         ))
     }
 }
+fn hw_video_disabled() -> bool {
+    matches!(
+        std::env::var("STROKESPAN_DISABLE_HW_VIDEO")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
+}
+
 pub fn open(
     display: DisplayRect,
     edge: u16,
     codec: Codec,
     interval: Duration,
 ) -> Result<Box<dyn Encoder>> {
+    if hw_video_disabled() {
+        anyhow::bail!("disabled by STROKESPAN_DISABLE_HW_VIDEO");
+    }
     let (x, y) = display.origin();
     let (width, height) = display.size();
     let (w, h, bitrate) = settings(width as u32, height as u32, edge);

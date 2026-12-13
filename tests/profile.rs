@@ -60,6 +60,8 @@ fn profile_json_roundtrip_and_contains_no_secrets() {
         jpeg_quality: 80,
         minimize_to_tray: false,
         audio_mirror: true,
+        mic_input_enabled: true,
+        mic_output_device: Some("CABLE Input (VB-Audio Virtual Cable)".into()),
         quality_preset: pencil_display::profile::QualityPreset::Balanced,
     };
     profile.save(&dir.0).unwrap();
@@ -82,6 +84,32 @@ fn profile_json_roundtrip_and_contains_no_secrets() {
     assert_eq!(loaded.max_dim, 1600);
     assert_eq!(loaded.jpeg_quality, 80);
     assert!(!loaded.minimize_to_tray);
+    assert!(loaded.mic_input_enabled);
+    assert_eq!(
+        loaded.mic_output_device.as_deref(),
+        Some("CABLE Input (VB-Audio Virtual Cable)")
+    );
+}
+
+#[test]
+fn legacy_profile_without_mic_fields_loads_with_defaults() {
+    let dir = TempDir::new();
+    let legacy = r#"{
+        "center_origin": "https://strokespan.pyochang.online",
+        "account": "user@example.com",
+        "device_name": "Old PC",
+        "listen_port": 45902,
+        "monitor_index": 0,
+        "fps": 60,
+        "max_dim": 1600,
+        "jpeg_quality": 78,
+        "minimize_to_tray": true,
+        "audio_mirror": true
+    }"#;
+    fs::write(dir.0.join("profile.json"), legacy).unwrap();
+    let loaded = Profile::load(&dir.0).unwrap().expect("legacy profile");
+    assert!(loaded.mic_input_enabled);
+    assert_eq!(loaded.mic_output_device, None);
 }
 
 #[test]

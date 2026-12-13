@@ -102,7 +102,7 @@ const CLIENT_ARTIFACTS: &[KnownArtifact] = &[
         filename: "strokespan-windows-x64.zip",
         title: "Windows 데스크톱 호스트",
         badge: "Windows 10 / 11 · x64",
-        description: "단일 실행 파일(pencil-display.exe). 모니터 GDI 캡처 및 Windows WM_POINTER 펜 입력 주입을 수행합니다.",
+        description: "단일 실행 파일(pencil-display.exe). 하드웨어 H.264/HEVC(D3D11/MF) + DXGI 병렬 JPEG 자동 폴백, Windows 합성 펜 입력, 오디오 미러링 및 VB-CABLE 마이크 연동을 지원합니다.",
         content_type: "application/zip",
         is_ipad_ipa: false,
     },
@@ -1034,9 +1034,9 @@ async fn release_page(
           <a class="btn secondary" href="#downloads">앱 다운로드 ↓</a>
         </div>
         <div class="spec-strip">
-          <span>60Hz 정밀 타이머</span>
+          <span>H.264/HEVC 하드웨어 가속</span>
           <span>USB V2 6자리 · Wi-Fi</span>
-          <span>WASAPI 오디오 미러링</span>
+          <span>WASAPI 오디오 · VB-CABLE 마이크</span>
         </div>
       </div>
 
@@ -1076,13 +1076,13 @@ async fn release_page(
         </div>
         <div class="feat">
           <span class="feat-num">02</span>
-          <strong>4단계 화질 프리셋 · 60Hz 타이머</strong>
-          <p>빠름·보통·좋음·고화질(QHD 1:1 BitBlt·HALFTONE·4:4:4) 선택과 iPad 실측 FPS HUD를 제공합니다.</p>
+          <strong>하드웨어 H.264/HEVC · 자동 JPEG 폴백</strong>
+          <p>Windows D3D11/MF 및 Apple VideoToolbox 저지연 하드웨어 코덱과 4단계 화질 프리셋·DXGI 병렬 JPEG 폴백을 지원합니다.</p>
         </div>
         <div class="feat">
           <span class="feat-num">03</span>
-          <strong>PC → iPad 실시간 오디오 미러링</strong>
-          <p>별도 드라이버 없이 Windows WASAPI Loopback으로 소리를 전송하고 iPad HUD에서 음소거·볼륨을 제어합니다.</p>
+          <strong>양방향 오디오 · VB-CABLE 마이크 연동</strong>
+          <p>별도 커널 드라이버 없이 PC → iPad WASAPI 오디오 미러링을 제공하며, VB-CABLE 설치 시 iPad 마이크를 PC 입력 장치(<code>CABLE Output</code>)로 바로 사용할 수 있습니다.</p>
         </div>
         <div class="feat">
           <span class="feat-num">04</span>
@@ -1101,7 +1101,7 @@ async fn release_page(
         </li>
         <li>
           <strong>2. Windows 호스트</strong>
-          <code>strokespan-windows-x64.zip</code> 압축 해제 후 <code>pencil-display.exe</code>를 실행해 USB·무선·화질·오디오를 제어합니다.
+          <code>strokespan-windows-x64.zip</code> 압축 해제 후 <code>pencil-display.exe</code>를 실행합니다. iPad 마이크를 PC 입력으로 쓰려면 무료 VB-CABLE 설치 후 녹음 앱에서 <code>CABLE Output</code>을 선택하세요.
         </li>
         <li>
           <strong>3. macOS 호스트</strong>

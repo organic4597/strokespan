@@ -4,25 +4,13 @@ on:
   push:
     branches: [main, develop]
   pull_request:
-  workflow_dispatch:
-    inputs:
-      drivers_only:
-        description: Run only the Windows driver lab
-        type: boolean
-        default: false
   workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  driver-lab:
-    if: github.event_name == 'workflow_dispatch' && (inputs.drivers_only || github.ref == 'refs/heads/feat/streaming-v05')
-    uses: ./.github/workflows/drivers.yml
-    permissions:
-      contents: read
   rust:
-    if: '!inputs.drivers_only'
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -69,7 +57,6 @@ jobs:
           "$RUNNER_TEMP/update-checks"
 
   ipad:
-    if: '!inputs.drivers_only'
     name: iPad IPA (TrollStore)
     runs-on: macos-latest
     timeout-minutes: 20

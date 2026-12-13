@@ -173,6 +173,8 @@ fn test_profile(origin: &str) -> Profile {
         jpeg_quality: 75,
         minimize_to_tray: true,
         audio_mirror: true,
+        mic_input_enabled: true,
+        mic_output_device: None,
         quality_preset: pencil_display::profile::QualityPreset::Balanced,
     }
 }

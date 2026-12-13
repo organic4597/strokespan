@@ -14,6 +14,8 @@ final class Microphone: ObservableObject {
     private var send: ((Data, @escaping () -> Void) -> Void)?
     private var engine: AVAudioEngine?
     private var sending = false
+    private var pendingPackets: [Data] = []
+    private static let maxPendingPackets = 15 // 300ms bounded FIFO
     var allowed: Bool { policy.allowed }
 
     func connect(_ identity: String, send: @escaping (Data, @escaping () -> Void) -> Void) {
@@ -46,6 +48,7 @@ final class Microphone: ObservableObject {
         pending = false
         active = false
         sending = false
+        pendingPackets.removeAll()
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -79,10 +82,34 @@ final class Microphone: ObservableObject {
         }
     }
 
+    private func enqueue(_ batch: [Data], token: UUID) {
+        guard generation == token, policy.enabled, active, !batch.isEmpty else { return }
+        pendingPackets.append(contentsOf: batch)
+        if pendingPackets.count > Self.maxPendingPackets {
+            pendingPackets.removeFirst(pendingPackets.count - Self.maxPendingPackets)
+        }
+        drainPending(token)
+    }
+
+    private func drainPending(_ token: UUID) {
+        guard generation == token, policy.enabled, active, !sending,
+              !pendingPackets.isEmpty, let send = self.send else { return }
+        let packet = pendingPackets.removeFirst()
+        sending = true
+        send(packet) { [weak self] in
+            Task { @MainActor in
+                guard let self, self.generation == token else { return }
+                self.sending = false
+                self.drainPending(token)
+            }
+        }
+    }
+
     private func start(_ token: UUID) throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
         try session.setPreferredSampleRate(48_000)
+        try? session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true)
         let engine = AVAudioEngine()
         let input = engine.inputNode
@@ -93,15 +120,13 @@ final class Microphone: ObservableObject {
         }
         let packer = PCMPacker()
         input.installTap(onBus: 0, bufferSize: 960, format: format) { [weak self] buffer, _ in
+            var batch: [Data] = []
             packer.consume(buffer) { packet in
-                Task { @MainActor [weak self] in
-                    guard let self, self.generation == token, self.policy.enabled,
-                          self.active, !self.sending, let send = self.send else { return }
-                    self.sending = true
-                    send(packet) { [weak self] in
-                        Task { @MainActor in if self?.generation == token { self?.sending = false } }
-                    }
-                }
+                batch.append(packet)
+            }
+            guard !batch.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                self?.enqueue(batch, token: token)
             }
         }
         self.engine = engine

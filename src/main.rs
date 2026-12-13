@@ -7,7 +7,6 @@ mod usb_host;
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    let _display = pencil_display::display_lease();
     if std::env::args_os().len() == 1 {
         return gui::run();
     }

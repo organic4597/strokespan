@@ -232,8 +232,8 @@ async fn run(
     } else {
         None
     };
-    let pipe = crate::broker::pen(media.pen).await;
-    let pen_ready = pipe.is_some();
+    let mic_enabled = backend.mic_enabled();
+    let mic_device = backend.mic_output_device();
     let Workers {
         frames: mut rx,
         mut compressed,
@@ -242,15 +242,15 @@ async fn run(
         capture,
         pen,
         mut budget,
-    } = Workers::start(backend, display, interval, media.codecs, pipe);
+    } = Workers::start(backend, display, interval, media.codecs);
     let (mut writer, mut reader) = socket.split();
-    let mut microphone = crate::audio::Microphone::open(media.microphone).await;
+    let mut microphone =
+        crate::audio::Microphone::open(media.microphone, mic_enabled, mic_device).await;
     let mic_ready = microphone.ready();
     let outcome: Result<()> = tokio::select! {
         _ = cancel => Ok(()),
         _ = input.closed() => Ok(()),
         result = async {
-            if pen_ready {timeout(Duration::from_secs(4),writer.send(Message::Binary(axum::body::Bytes::from_static(b"POK1")))).await??;}
             if mic_ready {timeout(Duration::from_secs(4),writer.send(Message::Binary(axum::body::Bytes::from_static(b"MOK1")))).await??;}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
             heartbeat.tick().await;

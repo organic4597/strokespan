@@ -1,8 +1,5 @@
 pub mod audio;
 pub mod authorization;
-mod broker;
-#[cfg(windows)]
-pub use broker::display_lease;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod desktop;
 pub mod heartbeat;

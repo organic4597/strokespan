@@ -76,6 +76,12 @@ pub trait SessionBackend: Send + Sync + 'static {
     fn audio_enabled(&self) -> bool {
         false
     }
+    fn mic_enabled(&self) -> bool {
+        false
+    }
+    fn mic_output_device(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -392,7 +398,6 @@ async fn upgrade(
         .map(crate::video::offers)
         .unwrap_or_default();
     let mic = headers.get("x-strokespan-mic").is_some_and(|v| v == "MIC1");
-    let vhf = headers.get("x-strokespan-pen").is_some_and(|v| v == "PEN1");
     let limit = if mic {
         crate::audio::MIC_SIZE
     } else {
@@ -409,9 +414,9 @@ async fn upgrade(
                 config.client_timeout = config
                     .client_timeout
                     .min(Duration::from_secs(deadline.saturating_sub(unix_time())));
-                stream_until(socket, config, permit, Some(deadline), codecs, mic, vhf).await;
+                stream_until(socket, config, permit, Some(deadline), codecs, mic).await;
             } else {
-                stream_until(socket, config, permit, None, codecs, mic, vhf).await;
+                stream_until(socket, config, permit, None, codecs, mic).await;
             }
         })
 }
@@ -477,7 +482,6 @@ impl Workers {
         display: DisplayRect,
         interval: Duration,
         codecs: Vec<crate::video::Codec>,
-        pipe: Option<std::fs::File>,
     ) -> Self {
         let (video_tx, compressed) = mpsc::channel(3);
         let control = crate::video::Control::default();
@@ -490,13 +494,19 @@ impl Workers {
         let screen = backend.clone();
         let capture = tokio::task::spawn_blocking(move || {
             for codec in [crate::video::Codec::H264, crate::video::Codec::Hevc] {
-                if codecs.contains(&codec)
-                    && let Ok(mut encoder) = screen.open_video(display, codec, interval)
-                {
-                    if let Err(err) = commands.stream(encoder.as_mut(), codec, &video_tx) {
-                        eprintln!("video fallback: {err}");
+                if codecs.contains(&codec) {
+                    match screen.open_video(display, codec, interval) {
+                        Ok(mut encoder) => {
+                            let _timer = HighResTimerGuard::acquire();
+                            if let Err(err) = commands.stream(encoder.as_mut(), codec, &video_tx) {
+                                eprintln!("video fallback ({codec:?}): {err}");
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            eprintln!("video open ({codec:?}) skipped: {err}");
+                        }
                     }
-                    break;
                 }
             }
             drop(video_tx);
@@ -506,7 +516,7 @@ impl Workers {
             capture_frames(screen, display, interval, tx, wake, reduction)
         });
         let pen = tokio::task::spawn_blocking(move || {
-            inject_with_activity(backend, display, events, activity, pipe)
+            inject_with_activity(backend, display, events, activity)
         });
         Self {
             compressed,
@@ -534,7 +544,6 @@ async fn stream_until(
     deadline: Option<u64>,
     codecs: Vec<crate::video::Codec>,
     mic: bool,
-    vhf: bool,
 ) {
     let mut stopping = config.control.stopping.subscribe();
     if *stopping.borrow() {
@@ -548,11 +557,11 @@ async fn stream_until(
     } else {
         None
     };
+    let mic_enabled = config.backend.mic_enabled();
+    let mic_device = config.backend.mic_output_device();
     let display = config.display;
     let client_timeout = config.client_timeout;
     let write_timeout = config.write_timeout;
-    let pipe = crate::broker::pen(vhf).await;
-    let pen_ready = pipe.is_some();
     let Workers {
         mut frames,
         mut compressed,
@@ -561,10 +570,10 @@ async fn stream_until(
         capture,
         mut pen,
         mut budget,
-    } = Workers::start(config.backend, display, config.interval, codecs, pipe);
+    } = Workers::start(config.backend, display, config.interval, codecs);
     let (mut writer, mut reader) = socket.split();
 
-    let mut microphone = crate::audio::Microphone::open(mic).await;
+    let mut microphone = crate::audio::Microphone::open(mic, mic_enabled, mic_device).await;
     let mic_ready = microphone.ready();
     let started = Instant::now();
     let mut queue_drops = 0u64;
@@ -582,7 +591,6 @@ async fn stream_until(
             "input_worker"
         }
         reason = async {
-            if pen_ready && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"POK1")))).await,Ok(Ok(()))) {return "pen_ack_failed";}
             if mic_ready && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"MOK1")))).await,Ok(Ok(()))) {return "mic_ack_failed";}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
             heartbeat.tick().await;
@@ -996,13 +1004,7 @@ pub fn inject_samples(
     display: DisplayRect,
     events: mpsc::Receiver<PenSample>,
 ) -> Result<()> {
-    inject_with_activity(
-        backend,
-        display,
-        events,
-        watch::channel(Instant::now()).0,
-        None,
-    )
+    inject_with_activity(backend, display, events, watch::channel(Instant::now()).0)
 }
 
 fn inject_with_activity(
@@ -1010,26 +1012,10 @@ fn inject_with_activity(
     display: DisplayRect,
     mut events: mpsc::Receiver<PenSample>,
     activity: watch::Sender<Instant>,
-    mut pipe: Option<std::fs::File>,
 ) -> Result<()> {
     use crate::protocol::{ClickButton, PenPhase};
     let mut device = backend.open_pen()?;
-    let mut inject = |pen: PixelPen| -> Result<()> {
-        use std::io::Write;
-        if let Some(handle) = pipe.as_mut()
-            && matches!(
-                pen.click,
-                None | Some(ClickButton::Hover | ClickButton::Eraser)
-            )
-        {
-            anyhow::ensure!(
-                handle.write(&pen.hid_report_fitted(display))? == 10,
-                "incomplete pen report"
-            );
-            return Ok(());
-        }
-        device.inject(pen)
-    };
+    let mut inject = |pen: PixelPen| -> Result<()> { device.inject(pen) };
     let mut stroke = Stroke::default();
     let mut result = Ok(());
     let mut consecutive_errors = 0;
@@ -1143,7 +1129,6 @@ async fn idle_capture_wakes_on_successful_injection() {
             DisplayRect::new(0, 0, 10, 10).unwrap(),
             rx,
             activity,
-            None,
         )
     });
     timeout(Duration::from_secs(2), wake.changed())
