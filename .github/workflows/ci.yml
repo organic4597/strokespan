@@ -37,6 +37,7 @@ jobs:
           "$RUNNER_TEMP/center-session-checks"
           swiftc -parse-as-library ipad/PencilDisplay/USBPairingProtocol.swift ipad/tests/USBPairingChecks.swift -o "$RUNNER_TEMP/usb-pairing-checks"
           "$RUNNER_TEMP/usb-pairing-checks"
+          SWIFT_USB_PEER="$RUNNER_TEMP/usb-pairing-checks" cargo test --locked --test usb_runtime swift_wire_peer -- --ignored
           swiftc -parse-as-library ipad/PencilDisplay/StreamPolicy.swift ipad/tests/StreamPolicyChecks.swift -o "$RUNNER_TEMP/stream-checks"
           "$RUNNER_TEMP/stream-checks"
           swiftc -parse-as-library ipad/PencilDisplay/UpdatePolicy.swift ipad/tests/UpdateChecks.swift -o "$RUNNER_TEMP/update-checks"

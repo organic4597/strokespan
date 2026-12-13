@@ -43,6 +43,25 @@ private func parseJSON(_ data: Data) -> [String: Any] {
 @main
 struct USBPairingChecks {
     static func main() {
+        if CommandLine.arguments.contains("--wire-peer") {
+            let server = USBPairingServer()
+            let store = MockPairingStore()
+            server.setCodeForTesting("004219")
+            for step in 0..<4 {
+                guard let line = readLine() else { exit(1) }
+                let message = Data(line.utf8)
+                let outcome = step.isMultiple(of: 2)
+                    ? server.handleFirstMessage(message, store: store)
+                    : server.handleSecondMessage(message, store: store)
+                switch outcome {
+                case .sendAndContinue(let data), .authenticated(let data, _, _):
+                    FileHandle.standardOutput.write(data + Data([10]))
+                case .failed(_, let code, _):
+                    fatalError("Unexpected USB handshake failure: \(code)")
+                }
+            }
+            return
+        }
         checkCrossLanguageTestVector()
         checkFullPairSingleUseAndResume()
         checkLockoutAndReissue()

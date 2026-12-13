@@ -151,6 +151,51 @@ mod v2_pairing_tests {
         dir
     }
 
+    #[tokio::test]
+    #[ignore = "CI supplies the compiled Swift CryptoKit peer"]
+    async fn swift_wire_peer() -> Result<()> {
+        use pencil_display::usb::UsbStream;
+        use pencil_display::usb_auth::{pair_client, resume_client};
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let mut process = Command::new(std::env::var("SWIFT_USB_PEER")?)
+            .arg("--wire-peer")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = process.stdin.take().unwrap();
+        let mut output = BufReader::new(process.stdout.take().unwrap());
+        let (a, b) = tokio::io::duplex(8192);
+        let stream: Box<dyn UsbStream> = Box::new(a);
+        let dir = temp_dir();
+        let host = async {
+            let (mut socket, _) =
+                tokio_tungstenite::client_async("ws://localhost/usb", stream).await?;
+            let cred = pair_client(&mut socket, "004219", "ipad", &dir).await?;
+            resume_client(&mut socket, &cred).await
+        };
+        let ipad = async {
+            let mut socket = accept_async(b).await?;
+            for _ in 0..4 {
+                let msg = socket.next().await.unwrap()?;
+                writeln!(input, "{}", msg.to_text()?)?;
+                let mut reply = String::new();
+                anyhow::ensure!(output.read_line(&mut reply)? > 0, "Swift peer closed");
+                socket
+                    .send(Message::Text(reply.trim_end().to_owned().into()))
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = tokio::try_join!(host, ipad);
+        drop(input);
+        let status = process.wait()?;
+        std::fs::remove_dir_all(dir)?;
+        result?;
+        assert!(status.success());
+        Ok(())
+    }
+
     enum Ack {
         Ready,
         StorageFailure,
