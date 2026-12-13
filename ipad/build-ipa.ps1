@@ -66,7 +66,7 @@ New-Item -ItemType Directory -Force -Path $Output | Out-Null
     --min-ios 16.0 `
     --device ipad `
     --framework SwiftUI --framework UIKit --framework Foundation --framework Combine `
-    --framework Security --framework CryptoKit --framework AVFoundation --framework Network --framework PencilKit `
+    --framework Security --framework CryptoKit --framework AVFoundation --framework Network --framework VideoToolbox --framework CoreImage --framework CoreMedia --framework PencilKit `
     --output $Output
 if ($LASTEXITCODE -ne 0) { throw "ipabuilder-cli failed (exit $LASTEXITCODE)" }
 

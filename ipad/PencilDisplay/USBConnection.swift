@@ -98,7 +98,7 @@ final class USBConnection: ObservableObject {
     private var expiryTimer: Task<Void, Never>?
     private let queue = DispatchQueue(label: "StrokeSpan.usb")
     private var pending = PenQueue()
-    private var decoder: LatestFrameDecoder<UIImage?>?
+    private var decoder: StreamDecoder?
     private var writing = false
     private var fpsFrameCount = 0
     private var fpsWindowStart: TimeInterval = 0
@@ -236,6 +236,7 @@ final class USBConnection: ObservableObject {
                     self.failPending(connection, reply: nil, message: "USB connection closed during handshake.")
                     return
                 }
+                self.pairingServer.supportedCodecs = H264Decoder.codecs
                 let outcome = self.pairingServer.handleFirstMessage(data, store: self.store)
                 switch outcome {
                 case .sendAndContinue(let challenge):
@@ -286,7 +287,10 @@ final class USBConnection: ObservableObject {
         codeExpiresAt = pairingServer.expiresAt
         refreshPairings()
         peer = connection
-        decoder = LatestFrameDecoder { [weak self] image, ms in
+        decoder = StreamDecoder(control: { [weak self] command in
+            guard let self, self.peer === connection else { return }
+            self.write(Data(command.utf8), on: connection) { _ in }
+        }) { [weak self] image, ms in
             guard let self, self.peer === connection else { return }
             guard let image else { connection.cancel(); return }
             self.frame = image

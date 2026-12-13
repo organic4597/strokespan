@@ -145,6 +145,8 @@ enum USBHandshakeOutcome {
 
 /// Pure Foundation+CryptoKit server-side USB V2 handshake & 6-digit code manager.
 final class USBPairingServer {
+    var supportedCodecs: [String] = []
+    private var negotiated: [String] = []
     private(set) var activeCode: String?
     private(set) var expiresAt: Date?
     private(set) var failedAttempts: Int = 0
@@ -206,6 +208,8 @@ final class USBPairingServer {
             )
         }
 
+        let offered = obj["codecs"] as? [String] ?? []
+        negotiated = supportedCodecs.filter { offered.contains($0) }
         switch type {
         case "pair_hello":
             return handlePairHello(obj, now: now)
@@ -482,12 +486,13 @@ final class USBPairingServer {
     }
 
     private func encodeReady(paired: Bool, pairingID: String) -> Data {
-        let obj: [String: Any] = [
+        var obj: [String: Any] = [
             "type": "ready",
             "v": Int(USBPairingCrypto.protocolVersion),
             "paired": paired,
             "pairing_id": pairingID,
         ]
+        if !negotiated.isEmpty { obj["codecs"] = negotiated }
         return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
     }
 

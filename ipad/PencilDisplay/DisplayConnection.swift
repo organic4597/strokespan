@@ -87,7 +87,7 @@ final class DisplayConnection: ObservableObject {
     private var sendTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var pending = PenQueue()
-    private var decoder: LatestFrameDecoder<UIImage?>?
+    private var decoder: StreamDecoder?
     private var fpsFrameCount = 0
     private var fpsWindowStart: TimeInterval = 0
     private var retryPolicy = RetryPolicy()
@@ -202,13 +202,17 @@ final class DisplayConnection: ObservableObject {
         configuration.timeoutIntervalForRequest = 15
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         var request = URLRequest(url: pairing.endpoint)
+        request.setValue((H264Decoder.codecs + ["jpeg"]).joined(separator: ","), forHTTPHeaderField: "X-StrokeSpan-Codecs")
         request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
         let socket = session.webSocketTask(with: request)
         socket.maximumMessageSize = 8 * 1024 * 1024
         self.session = session
         self.socket = socket
         status = .connecting
-        decoder = LatestFrameDecoder { [weak self] image, ms in
+        decoder = StreamDecoder(control: { [weak self] command in
+            guard self?.socket === socket else { return }
+            socket.send(.string(command)) { _ in }
+        }) { [weak self] image, ms in
             guard let self, self.socket === socket else { return }
             guard let image else {
                 self.fail("The PC sent an image this iPad cannot read.")

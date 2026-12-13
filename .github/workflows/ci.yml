@@ -52,6 +52,8 @@ jobs:
           "$RUNNER_TEMP/stream-checks"
           swiftc -parse-as-library ipad/PencilDisplay/VideoPacket.swift ipad/tests/VideoChecks.swift -o "$RUNNER_TEMP/video-checks"
           "$RUNNER_TEMP/video-checks"
+          swiftc -parse-as-library ipad/PencilDisplay/MicrophonePolicy.swift ipad/tests/MicrophoneChecks.swift -o "$RUNNER_TEMP/mic-checks"
+          "$RUNNER_TEMP/mic-checks"
           swiftc -parse-as-library ipad/PencilDisplay/UpdatePolicy.swift ipad/tests/UpdateChecks.swift -o "$RUNNER_TEMP/update-checks"
           "$RUNNER_TEMP/update-checks"
 
