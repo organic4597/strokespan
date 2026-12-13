@@ -3,14 +3,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 use crate::protocol::{DisplayRect, PenSample};
-use crate::session::{SessionBackend, capture_frames, inject_samples, queue_sample};
+use crate::session::{SessionBackend, Workers, queue_sample_counted};
 use crate::usb::{self, UsbStream};
 use crate::usb_auth;
 use crate::usb_pairing_store::PairingCredential;
@@ -216,19 +216,21 @@ async fn run(
     interval: Duration,
     cancel: oneshot::Receiver<()>,
 ) -> Result<()> {
-    let (frames, mut rx) = watch::channel(None);
+    let started = std::time::Instant::now();
+    let mut drops = 0;
     let (audio_tx, mut audio_rx) = mpsc::channel(8);
     let _audio_guard = if backend.audio_enabled() {
         crate::audio::spawn_loopback_capture(audio_tx)
     } else {
         None
     };
-    let capture_backend = backend.clone();
-    let capture = tokio::task::spawn_blocking(move || {
-        capture_frames(capture_backend, display, interval, frames)
-    });
-    let (input, events) = mpsc::channel(256);
-    let pen = tokio::task::spawn_blocking(move || inject_samples(backend, display, events));
+    let Workers {
+        frames: mut rx,
+        input,
+        capture,
+        pen,
+        mut budget,
+    } = Workers::start(backend, display, interval);
     let (mut writer, mut reader) = socket.split();
     let outcome: Result<()> = tokio::select! {
         _ = cancel => Ok(()),
@@ -237,17 +239,21 @@ async fn run(
             let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
             heartbeat.tick().await;
             loop {
+                let mut video = false;
                 let message = tokio::select! {
                     changed = rx.changed() => {
                         if changed.is_err() { break Ok(()); }
                         let frame = rx.borrow_and_update().clone();
                         let Some(bytes) = frame else { continue };
+                        video = true;
                         Message::Binary(bytes)
                     }
                     Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
                     _ = heartbeat.tick() => Message::Ping(Default::default()),
                 };
+                let before = std::time::Instant::now();
                 timeout(Duration::from_secs(4), writer.send(message)).await??;
+                if video { budget.record(before.elapsed()); }
             }
         } => result,
         result = async {
@@ -255,7 +261,7 @@ async fn run(
                 match timeout(Duration::from_secs(20), reader.next()).await? {
                     Some(Ok(Message::Text(text))) => {
                         let sample: PenSample = serde_json::from_str(&text)?;
-                        ensure!(queue_sample(&input, sample, display).await, "invalid USB input or stalled queue");
+                        ensure!(queue_sample_counted(&input, sample, display, &mut drops).await, "invalid USB input or stalled queue");
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None => break Ok(()),
@@ -267,6 +273,11 @@ async fn run(
     };
     drop((input, rx, reader, writer));
     let (pen, capture) = tokio::join!(pen, capture);
+    eprintln!(
+        "USB closed duration_ms={} queue_drops={drops} failed={}",
+        started.elapsed().as_millis(),
+        outcome.is_err()
+    );
     pen.context("USB pen cleanup")??;
     capture.context("USB capture cleanup")??;
     outcome

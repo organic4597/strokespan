@@ -90,6 +90,9 @@ struct DesktopCapture {
 }
 
 impl FrameSource for DesktopCapture {
+    fn reduce_quality(&mut self, by: u8) {
+        self.capture.reduce_quality(by);
+    }
     fn next_jpeg(&mut self) -> Result<Option<Vec<u8>>> {
         let now = Instant::now();
         if now >= self.next_topology_check {

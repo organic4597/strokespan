@@ -95,6 +95,7 @@ pub struct Capture {
     width: u16,
     height: u16,
     quality: u8,
+    reduction: u8,
     /// `CAPTUREBLT` makes DWM redraw layered windows and the cursor on every
     /// capture, which shows up as a cursor blinking at the capture rate. It is
     /// opt-in for that reason; the iPad draws its own pointer anyway.
@@ -107,6 +108,9 @@ pub struct Capture {
 }
 
 impl Capture {
+    pub fn reduce_quality(&mut self, by: u8) {
+        self.reduction = by;
+    }
     pub fn new(rect: DisplayRect, max_edge: u16, quality: u8) -> Result<Self> {
         let (width, height) = rect.size();
         let ratio = (f64::from(max_edge) / f64::from(width.max(height))).min(1.0);
@@ -122,6 +126,7 @@ impl Capture {
             width,
             height,
             quality,
+            reduction: 0,
             layered: false,
             frame: vec![0; byte_len],
             previous: vec![0; byte_len],
@@ -193,7 +198,10 @@ impl Capture {
         self.capture_time += start.elapsed();
         let encode = Instant::now();
         let mut jpeg = Vec::with_capacity(192 * 1024);
-        let mut encoder = Encoder::new(&mut jpeg, self.quality);
+        let mut encoder = Encoder::new(
+            &mut jpeg,
+            self.quality.saturating_sub(self.reduction).max(40),
+        );
         encoder.set_sampling_factor(SamplingFactor::F_2_2);
         encoder
             .encode(&self.frame, self.width, self.height, ColorType::Bgra)

@@ -1,5 +1,8 @@
 use std::net::{SocketAddr, SocketAddrV4, TcpListener};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,6 +33,7 @@ pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub trait FrameSource {
+    fn reduce_quality(&mut self, _by: u8) {}
     /// Returns an encoded frame, or `None` when the display has not changed.
     fn next_jpeg(&mut self) -> Result<Option<Vec<u8>>>;
 }
@@ -372,20 +376,75 @@ async fn upgrade(
         })
 }
 
-// A caller may share one physical backend between independent listeners.
-struct ConnectionBackend(Arc<dyn SessionBackend>);
+pub(crate) struct VideoBudget {
+    interval: Duration,
+    pressure: i32,
+    reduction: Arc<AtomicU8>,
+}
 
-impl SessionBackend for ConnectionBackend {
-    fn open_capture(&self, display: DisplayRect) -> Result<Box<dyn FrameSource>> {
-        self.0.open_capture(display)
+impl VideoBudget {
+    pub(crate) fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            pressure: 0,
+            reduction: Arc::new(AtomicU8::new(0)),
+        }
     }
-
-    fn open_pen(&self) -> Result<Box<dyn PenSink>> {
-        self.0.open_pen()
+    fn reduction(&self) -> u8 {
+        self.reduction.load(Ordering::Relaxed)
     }
+    pub(crate) fn record(&mut self, elapsed: Duration) {
+        self.pressure = if elapsed > self.interval {
+            self.pressure.max(0) + 1
+        } else if elapsed < self.interval / 2 {
+            self.pressure.min(0) - 1
+        } else {
+            0
+        };
+        // React to sustained backpressure, recover slowly to avoid oscillation.
+        let next = match self.pressure {
+            3.. => (self.reduction() + 5).min(20),
+            ..=-20 => self.reduction().saturating_sub(5),
+            _ => return,
+        };
+        self.reduction.store(next, Ordering::Relaxed);
+        self.pressure = 0;
+    }
+}
 
-    fn audio_enabled(&self) -> bool {
-        self.0.audio_enabled()
+pub(crate) struct Workers {
+    pub frames: watch::Receiver<Option<Bytes>>,
+    pub input: mpsc::Sender<PenSample>,
+    pub capture: tokio::task::JoinHandle<Result<()>>,
+    pub pen: tokio::task::JoinHandle<Result<()>>,
+    pub budget: VideoBudget,
+}
+
+impl Workers {
+    pub fn start(
+        backend: Arc<dyn SessionBackend>,
+        display: DisplayRect,
+        interval: Duration,
+    ) -> Self {
+        let (tx, frames) = watch::channel(None);
+        let (input, events) = mpsc::channel(256);
+        let (activity, wake) = watch::channel(Instant::now());
+        let budget = VideoBudget::new(interval);
+        let reduction = budget.reduction.clone();
+        let screen = backend.clone();
+        let capture = tokio::task::spawn_blocking(move || {
+            capture_frames(screen, display, interval, tx, wake, reduction)
+        });
+        let pen = tokio::task::spawn_blocking(move || {
+            inject_with_activity(backend, display, events, activity)
+        });
+        Self {
+            frames,
+            input,
+            capture,
+            pen,
+            budget,
+        }
     }
 }
 
@@ -408,24 +467,22 @@ async fn stream_until(
     }
     let _ = config.connected.send(true);
     let _connected_guard = ConnectionGuard(Arc::clone(&config.connected));
-    let (frame_tx, mut frames) = watch::channel(None);
     let (audio_tx, mut audio_rx) = mpsc::channel(8);
     let _audio_guard = if config.backend.audio_enabled() {
         crate::audio::spawn_loopback_capture(audio_tx)
     } else {
         None
     };
-    let (input, input_rx) = mpsc::channel(256);
     let display = config.display;
     let client_timeout = config.client_timeout;
     let write_timeout = config.write_timeout;
-    let backend: Arc<dyn SessionBackend> = Arc::new(ConnectionBackend(config.backend));
-    let pen_backend = Arc::clone(&backend);
-    let capture = tokio::task::spawn_blocking(move || {
-        capture_frames(backend, display, config.interval, frame_tx)
-    });
-    let mut pen =
-        tokio::task::spawn_blocking(move || inject_samples(pen_backend, display, input_rx));
+    let Workers {
+        mut frames,
+        input,
+        capture,
+        mut pen,
+        mut budget,
+    } = Workers::start(config.backend, display, config.interval);
     let (mut writer, mut reader) = socket.split();
 
     let started = Instant::now();
@@ -447,6 +504,7 @@ async fn stream_until(
             let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
             heartbeat.tick().await;
             loop {
+                let mut video = false;
                 let msg = tokio::select! {
                     changed = frames.changed() => {
                         if changed.is_err() {
@@ -455,13 +513,15 @@ async fn stream_until(
                         let Some(frame) = frames.borrow_and_update().clone() else {
                             continue;
                         };
+                        video = true;
                         Message::Binary(frame)
                     }
                     Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
                     _ = heartbeat.tick() => Message::Ping(Bytes::new()),
                 };
+                let before = Instant::now();
                 match timeout(write_timeout, writer.send(msg)).await {
-                    Ok(Ok(())) => (),
+                    Ok(Ok(())) => if video { budget.record(before.elapsed()); },
                     Ok(Err(_)) => break "write_error",
                     Err(_) => break "write_timeout",
                 }
@@ -533,25 +593,6 @@ impl Drop for HighResTimerGuard {
     }
 }
 
-// Both transports give the two blocking workers clones of the same backend.
-fn input_activity(backend: &Arc<dyn SessionBackend>) -> Arc<watch::Sender<Instant>> {
-    type Entry = (Weak<dyn SessionBackend>, Weak<watch::Sender<Instant>>);
-    static ACTIVE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    let mut active = ACTIVE.lock().unwrap();
-    active.retain(|(_, signal)| signal.strong_count() > 0);
-    let key = Arc::downgrade(backend);
-    for (owner, signal) in active.iter() {
-        if owner.ptr_eq(&key)
-            && let Some(signal) = signal.upgrade()
-        {
-            return signal;
-        }
-    }
-    let signal = Arc::new(watch::channel(Instant::now()).0);
-    active.push((key, Arc::downgrade(&signal)));
-    signal
-}
-
 fn capture_interval(interval: Duration, idle: Duration) -> Duration {
     interval.max(match idle.as_secs() {
         0 => Duration::ZERO,
@@ -565,10 +606,10 @@ pub(crate) fn capture_frames(
     display: DisplayRect,
     interval: Duration,
     frames: watch::Sender<Option<Bytes>>,
+    mut wake: watch::Receiver<Instant>,
+    reduction: Arc<AtomicU8>,
 ) -> Result<()> {
     let _timer_guard = HighResTimerGuard::acquire();
-    let activity = input_activity(&backend);
-    let mut wake = activity.subscribe();
     let mut capture = backend.open_capture(display)?;
     let runtime = tokio::runtime::Handle::current();
     let mut last_change = Instant::now();
@@ -577,6 +618,7 @@ pub(crate) fn capture_frames(
     let mut encoded = 0u64;
     while !frames.is_closed() {
         let start = Instant::now();
+        capture.reduce_quality(reduction.load(Ordering::Relaxed));
         let frame = capture.next_jpeg()?;
         elapsed += start.elapsed();
         polls += 1;
@@ -590,14 +632,18 @@ pub(crate) fn capture_frames(
         let last_input = *wake.borrow_and_update();
         let period = capture_interval(interval, last_change.max(last_input).elapsed());
         let remaining = period.saturating_sub(start.elapsed());
-        if !remaining.is_zero() {
-            runtime.block_on(async {
-                tokio::select! {
-                    _ = frames.closed() => (),
-                    _ = wake.changed(), if period > interval => (),
-                    _ = tokio::time::sleep(remaining) => (),
-                }
-            });
+        if remaining.is_zero() {
+            continue;
+        }
+        let stop = runtime.block_on(async {
+            tokio::select! {
+                _ = frames.closed() => true,
+                changed = wake.changed(), if period > interval => changed.is_err(),
+                _ = tokio::time::sleep(remaining) => false,
+            }
+        });
+        if stop {
+            break;
         }
     }
     eprintln!(
@@ -607,25 +653,7 @@ pub(crate) fn capture_frames(
     Ok(())
 }
 
-pub(crate) async fn queue_sample(
-    input: &mpsc::Sender<PenSample>,
-    sample: PenSample,
-    display: DisplayRect,
-) -> bool {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static USB_DROPS: AtomicU64 = AtomicU64::new(0);
-    let mut drops = 0;
-    let accepted = queue_sample_counted(input, sample, display, &mut drops).await;
-    if drops > 0 {
-        let count = USB_DROPS.fetch_add(drops, Ordering::Relaxed) + drops;
-        if count.is_power_of_two() {
-            eprintln!("USB queue_drops_process_total={count}");
-        }
-    }
-    accepted
-}
-
-async fn queue_sample_counted(
+pub(crate) async fn queue_sample_counted(
     input: &mpsc::Sender<PenSample>,
     sample: PenSample,
     display: DisplayRect,
@@ -672,13 +700,16 @@ async fn saturated_queue_only_skips_motion() {
         click: Some(ClickButton::Drag),
         scroll_y: None,
     };
-    assert!(queue_sample(&tx, sample, display).await);
-    sample.phase = PenPhase::Move;
     let mut drops = 0;
+    assert!(queue_sample_counted(&tx, sample, display, &mut drops).await);
+    sample.phase = PenPhase::Move;
     assert!(queue_sample_counted(&tx, sample, display, &mut drops).await);
     assert_eq!(drops, 1);
     sample.phase = PenPhase::Up;
-    let (queued, first) = tokio::join!(queue_sample(&tx, sample, display), rx.recv());
+    let (queued, first) = tokio::join!(
+        queue_sample_counted(&tx, sample, display, &mut drops),
+        rx.recv()
+    );
     assert!(queued);
     assert_eq!(first.unwrap().phase, PenPhase::Down);
     assert_eq!(rx.try_recv().unwrap().phase, PenPhase::Up);
@@ -687,10 +718,18 @@ async fn saturated_queue_only_skips_motion() {
 pub fn inject_samples(
     backend: Arc<dyn SessionBackend>,
     display: DisplayRect,
+    events: mpsc::Receiver<PenSample>,
+) -> Result<()> {
+    inject_with_activity(backend, display, events, watch::channel(Instant::now()).0)
+}
+
+fn inject_with_activity(
+    backend: Arc<dyn SessionBackend>,
+    display: DisplayRect,
     mut events: mpsc::Receiver<PenSample>,
+    activity: watch::Sender<Instant>,
 ) -> Result<()> {
     use crate::protocol::{ClickButton, PenPhase};
-    let activity = input_activity(&backend);
     let mut device = backend.open_pen()?;
     let mut stroke = Stroke::default();
     let mut result = Ok(());
@@ -782,13 +821,8 @@ async fn idle_capture_wakes_on_successful_injection() {
             Ok(Box::new(Backend))
         }
     }
-    let shared: Arc<dyn SessionBackend> = Arc::new(Backend);
-    let backend: Arc<dyn SessionBackend> = Arc::new(ConnectionBackend(shared.clone()));
-    let activity = input_activity(&backend);
-    let mut wake = activity.subscribe();
-    let other: Arc<dyn SessionBackend> = Arc::new(ConnectionBackend(shared));
-    let other_activity = input_activity(&other);
-    let other_wake = other_activity.subscribe();
+    let backend: Arc<dyn SessionBackend> = Arc::new(Backend);
+    let (activity, mut wake) = watch::channel(Instant::now());
     let (tx, rx) = mpsc::channel(1);
     tx.try_send(
         serde_json::from_str(
@@ -799,14 +833,18 @@ async fn idle_capture_wakes_on_successful_injection() {
     .unwrap();
     drop(tx);
     let pen = tokio::task::spawn_blocking(move || {
-        inject_samples(backend, DisplayRect::new(0, 0, 10, 10).unwrap(), rx)
+        inject_with_activity(
+            backend,
+            DisplayRect::new(0, 0, 10, 10).unwrap(),
+            rx,
+            activity,
+        )
     });
     timeout(Duration::from_secs(2), wake.changed())
         .await
         .unwrap()
         .unwrap();
     pen.await.unwrap().unwrap();
-    assert!(!other_wake.has_changed().unwrap());
 }
 
 #[cfg(test)]
@@ -833,6 +871,8 @@ async fn closing_receiver_interrupts_long_capture_wait() {
             DisplayRect::new(0, 0, 10, 10).unwrap(),
             Duration::from_secs(10),
             tx,
+            watch::channel(Instant::now()).1,
+            Arc::new(AtomicU8::new(0)),
         )
     });
     rx.changed().await.unwrap();
@@ -842,4 +882,17 @@ async fn closing_receiver_interrupts_long_capture_wait() {
         .expect("capture blocked on timer")
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn slow_writes_reduce_quality_and_recovery_respects_user_limit() {
+    let mut budget = VideoBudget::new(Duration::from_millis(30));
+    for _ in 0..15 {
+        budget.record(Duration::from_millis(75));
+    }
+    assert_eq!(budget.reduction(), 20);
+    for _ in 0..100 {
+        budget.record(Duration::from_millis(2));
+    }
+    assert_eq!(budget.reduction(), 0);
 }

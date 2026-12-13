@@ -159,12 +159,16 @@ pub struct Capture {
     display: CGDirectDisplayID,
     max_edge: u16,
     quality: u8,
+    reduction: u8,
     frame: Vec<u8>,
     previous: Vec<u8>,
     has_previous: bool,
 }
 
 impl Capture {
+    pub fn reduce_quality(&mut self, by: u8) {
+        self.reduction = by;
+    }
     pub fn new(rect: DisplayRect, max_edge: u16, quality: u8) -> Result<Self> {
         let display = active_displays()?
             .into_iter()
@@ -175,6 +179,7 @@ impl Capture {
             display,
             max_edge,
             quality,
+            reduction: 0,
             frame: Vec::new(),
             previous: Vec::new(),
             has_previous: false,
@@ -248,9 +253,12 @@ impl Capture {
             return Ok(None);
         }
         let mut jpeg = Vec::new();
-        Encoder::new(&mut jpeg, self.quality)
-            .encode(&self.frame, width as u16, height as u16, ColorType::Rgba)
-            .context("encode captured display as JPEG")?;
+        Encoder::new(
+            &mut jpeg,
+            self.quality.saturating_sub(self.reduction).max(40),
+        )
+        .encode(&self.frame, width as u16, height as u16, ColorType::Rgba)
+        .context("encode captured display as JPEG")?;
         std::mem::swap(&mut self.previous, &mut self.frame);
         self.has_previous = true;
         Ok(Some(jpeg))
