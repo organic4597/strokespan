@@ -819,10 +819,18 @@ mod tests {
         ring.fill_interleaved_f32(&mut out, 2, 48_000, t0 + Duration::from_millis(40));
         assert!(out.iter().all(|&v| (v - 0.5).abs() < 0.001));
 
-        // 44.1kHz resampling produces non-zero smooth samples.
+        // 44.1kHz resampling produces non-zero smooth samples (i16 & u16).
         let mut resampled = vec![0i16; 8];
         ring.fill_interleaved_i16(&mut resampled, 2, 44_100, t0 + Duration::from_millis(45));
         assert!(resampled.iter().all(|&v| (v - 16384).abs() <= 2));
+        let mut resampled_u16 = vec![0u16; 8];
+        ring.fill_interleaved_u16(
+            &mut resampled_u16,
+            2,
+            44_100,
+            t0 + Duration::from_millis(46),
+        );
+        assert!(resampled_u16.iter().all(|&v| v.abs_diff(49152) <= 2));
 
         // After >= 350ms with no new packets -> silence and buffer reset.
         let mut after_timeout = vec![1.0f32; 8];
