@@ -15,7 +15,7 @@ mod windows;
 pub use windows::{Capture, PenDevice, initialize, monitors};
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{Capture, PenDevice, initialize, monitors};
 

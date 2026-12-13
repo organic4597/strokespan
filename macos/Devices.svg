@@ -1,0 +1,51 @@
+<svg viewBox="0 0 600 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="같은 화면이 표시된 Mac과 iPad">
+<defs>
+  <linearGradient id="alloy"><stop stop-color="#60607a"/><stop offset=".02" stop-color="#d4d7e1"/><stop offset=".11" stop-color="#a9aabd"/><stop offset=".5" stop-color="#ebebf2"/><stop offset=".92" stop-color="#9294aa"/><stop offset=".99" stop-color="#e8e7ee"/><stop offset="1" stop-color="#77778d"/></linearGradient>
+  <linearGradient id="lip" x2="0" y2="1"><stop stop-color="#f5f4f9"/><stop offset=".3" stop-color="#bdbecd"/><stop offset="1" stop-color="#47485e"/></linearGradient>
+  <linearGradient id="wall" x1="0" y1="1" x2=".82" y2=".12"><stop stop-color="#053965"/><stop offset=".38" stop-color="#067bcb"/><stop offset=".8" stop-color="#79e2ef"/><stop offset="1" stop-color="#dcfff1"/></linearGradient>
+  <linearGradient id="sky" x2=".58" y2=".96"><stop stop-color="#b6ffec"/><stop offset=".49" stop-color="#38e1c8"/><stop offset="1" stop-color="#00799d"/></linearGradient>
+  <linearGradient id="sea" x1=".27" y1=".04" x2=".7" y2="1"><stop stop-color="#f2fffa"/><stop offset=".24" stop-color="#7bfff2"/><stop offset=".52" stop-color="#05a9c5"/><stop offset=".85" stop-color="#015ebc"/><stop offset="1" stop-color="#032357"/></linearGradient>
+  <linearGradient id="sunset" x1=".12" y1=".8" x2=".88" y2=".18"><stop stop-color="#0066ad"/><stop offset=".31" stop-color="#12c5be"/><stop offset=".64" stop-color="#ffc473"/><stop offset=".83" stop-color="#ff956c"/><stop offset="1" stop-color="#fff8d7"/></linearGradient>
+  <linearGradient id="night" x1=".65" y1=".16" x2=".44" y2=".74"><stop stop-color="#77eac7"/><stop offset=".33" stop-color="#0baec9"/><stop offset=".68" stop-color="#0055a9"/><stop offset="1" stop-color="#032346"/></linearGradient>
+  <linearGradient id="edge" x2="0" y2="1"><stop stop-color="white"/><stop offset=".65" stop-color="#fafbff"/><stop offset="1" stop-color="#a9abbb"/></linearGradient>
+  <filter id="soft" x="-35%" y="-200%" width="170%" height="500%"><feGaussianBlur stdDeviation="9"/></filter>
+  <filter id="drop" x="-40%" y="-40%" width="180%" height="180%"><feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#131033" flood-opacity=".34"/></filter>
+  <clipPath id="macScreen"><rect x="72" y="30" width="386" height="242" rx="12"/></clipPath>
+  <clipPath id="ipadScreen"><rect x="282" y="119" width="275" height="194" rx="13"/></clipPath>
+  <g id="view">
+    <path fill="url(#wall)" d="M-5-5h390v255H-5z"/>
+    <path fill="url(#sky)" d="M-10-5H285C140 1 153 160-10 202Z"/>
+    <path fill="url(#sea)" d="M-10 185C156 210 165 15 293 18Q358 18 400-18V256H-10Z"/>
+    <path fill="url(#sunset)" d="M-10 181C45 78 105 185 176 100S276 88 394 1V255H-10Z"/>
+    <path fill="url(#night)" d="M-10 213C52 106 131 198 222 114S314 108 394 34V255H-10Z"/>
+    <path fill="none" stroke="#fff" stroke-width=".8" opacity=".76" d="M-10 181C45 78 105 185 176 100S276 88 394 1M-10 213C52 106 131 198 222 114S314 108 394 34"/>
+    <path fill="url(#wall)" d="M-5 248C107 154 204 245 310 166Q360 126 394 137V255H-5Z"/>
+  </g>
+</defs>
+<ellipse cx="253" cy="283" rx="220" ry="10" filter="url(#soft)" fill="#0a3452" opacity=".35"/>
+<rect x="63" y="21" width="404" height="270" rx="20" fill="url(#alloy)" stroke="#67687b" stroke-width="1.5"/>
+<rect x="66" y="24" width="398" height="263" rx="17" fill="#0a0c17"/>
+<g clip-path="url(#macScreen)">
+  <use href="#view" transform="translate(71 29) scale(1.022 .996)"/>
+</g>
+<path d="M230 29v8q0 6 6 6h58q6 0 6-6v-8Z" fill="#0a0c17"/>
+<circle cx="265" cy="37" r="2.6" fill="#22283b"/>
+<path d="M20 279H510V284Q508 296 479 296H52Q20 296 20 284Z" fill="url(#lip)"/>
+<rect x="20" y="279" width="490" height="9" rx="2" fill="url(#alloy)"/>
+<path d="M226 279h78q-1 7-9 7h-60q-8 0-9-7" fill="#696b82" opacity=".7"/>
+<ellipse cx="420" cy="321" rx="151" ry="9" fill="#0c3346" opacity=".4" filter="url(#soft)"/>
+<g filter="url(#drop)">
+<rect x="273" y="110" width="293" height="212" rx="20" fill="#11121d" stroke="url(#alloy)" stroke-width="3.5"/>
+<rect x="276" y="113" width="287" height="206" rx="17" fill="none" stroke="#373547"/>
+<g clip-path="url(#ipadScreen)">
+  <use href="#view" transform="translate(281 118) scale(.73 .801)"/>
+</g>
+<circle cx="420" cy="116" r="2" fill="#293045"/>
+<rect x="387" y="301" width="66" height="3.2" rx="1.6" fill="white" opacity=".9"/>
+</g>
+<g transform="translate(465 283) rotate(-58)" filter="url(#drop)">
+<path fill="url(#edge)" d="M0 0Q0-2 25-7H206A7 7 0 0 1 206 7H25Q0 2 0 0"/>
+<path d="M25-7V7M193-7V7" stroke="#b4b4c3" stroke-width="1.5"/>
+<path d="M0 0L8-2V2Z" fill="#bbbcc5"/>
+</g>
+</svg>

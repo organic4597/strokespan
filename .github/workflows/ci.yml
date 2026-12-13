@@ -39,6 +39,9 @@ jobs:
           security add-generic-password -a "storage-key-v1" -s "online.pyochang.strokespan" -w "0123456789abcdef0123456789abcdef" -A "$KEYCHAIN"
       - name: Test
         run: cargo test --locked --workspace -- --test-threads=1
+      - name: Build macOS GUI and check settings and USB bridge
+        if: runner.os == 'macOS'
+        run: scripts/build-macos.sh --check
       - name: iPad session checks (macOS)
         if: runner.os == 'macOS'
         run: |

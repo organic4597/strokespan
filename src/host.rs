@@ -12,12 +12,12 @@ use pencil_display::session::{
 };
 
 #[derive(Parser)]
-#[command(about = "Stream a Windows display to your iPad and receive Apple Pencil input.")]
+#[command(about = "Stream a desktop display to your iPad and receive Apple Pencil input.")]
 struct Options {
     /// Network address. For iPad use the PC's IPv4 address on the same LAN.
     #[arg(long, default_value = "127.0.0.1:45902")]
     listen: SocketAddrV4,
-    /// Print available Windows monitors and exit.
+    /// Print available monitors and exit.
     #[arg(long)]
     list_monitors: bool,
     /// Screen number shown by --list-monitors.

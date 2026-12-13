@@ -8,6 +8,8 @@ iPad에서 PC 화면을 저지연으로 보고 Apple Pencil로 그리며 양방�
 [다운로드 센터](https://strokespan.pyochang.online/) · [GitHub Releases](https://github.com/organic4597/strokespan/releases) · [설치와 문제 해결](docs/wiki/Quick-Start-and-Installation.md) · [변경 기록](CHANGELOG.md)
 </div>
 
+> **[macOS GUI 베타 v0.4.1-beta.1](https://github.com/organic4597/strokespan/releases/tag/v0.4.1-beta.1)** · Apple Silicon과 macOS 13 이상에서 USB, 계정 Wi-Fi, 수동 Wi-Fi를 지원합니다. 첫 실행에서 로그인하거나 **로그인 없이 계속**을 선택하세요. [설치, 권한 및 연결 안내](docs/MACOS-GUI.md)에서 자세한 내용을 확인할 수 있습니다. 아래 표는 기존 정식판 기준입니다.
+
 ## 주요 기능 (`v0.4.0` · `iPad 0.4.0 (20)`)
 
 - **하드웨어 H.264 / HEVC 스트리밍 (`VID1`)**: Windows D3D11 + Media Foundation(NVENC/QSV/AMF), macOS ScreenCaptureKit + VideoToolbox, iPadOS VideoToolbox 하드웨어 가속을 지원하며, 미지원 환경이나 오류 시 **DXGI + 4스레드 병렬 JPEG**로 자동 복귀합니다.

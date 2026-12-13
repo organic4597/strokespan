@@ -242,7 +242,7 @@ async fn run(
         capture,
         pen,
         mut budget,
-    } = Workers::start(backend, display, interval, media.codecs);
+    } = Workers::start(backend.clone(), display, interval, media.codecs);
     let (mut writer, mut reader) = socket.split();
     let mut microphone =
         crate::audio::Microphone::open(media.microphone, mic_enabled, mic_device).await;
@@ -254,24 +254,29 @@ async fn run(
             if mic_ready {timeout(Duration::from_secs(4),writer.send(Message::Binary(axum::body::Bytes::from_static(b"MOK1")))).await??;}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
             heartbeat.tick().await;
+            let mut progress = crate::session::VideoProgress::default();
             loop {
-                let mut video = false;
+                let mut video = None;
                 let message = tokio::select! {
                     biased;
                     Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
-                    Some(packet)=compressed.recv()=>Message::Binary(packet),
+                    Some(packet)=compressed.recv()=>{
+                        video = progress.classify(&packet);
+                        Message::Binary(packet)
+                    },
                     changed = rx.changed() => {
                         if changed.is_err() { break Ok(()); }
                         let frame = rx.borrow_and_update().clone();
                         let Some(bytes) = frame else { continue };
-                        video = true;
+                        video = Some("JPEG");
                         Message::Binary(bytes)
                     }
                     _ = heartbeat.tick() => Message::Ping(Default::default()),
                 };
                 let before = std::time::Instant::now();
                 timeout(Duration::from_secs(4), writer.send(message)).await??;
-                if video { budget.record(before.elapsed()); }
+                if video == Some("JPEG") { budget.record(before.elapsed()); }
+                progress.written(video, backend.as_ref());
             }
         } => result,
         result = async {

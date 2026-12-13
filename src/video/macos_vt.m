@@ -79,7 +79,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc) {
     return data;
 }
 
-void *ss_open(int x,int y,unsigned w,unsigned h,unsigned fps,unsigned bitrate,int hevc) {
+void *ss_open(unsigned screen, int x,int y,unsigned w,unsigned h,unsigned fps,unsigned bitrate,int hevc) {
     @autoreleasepool {
         if (@available(macOS 12.3,*)) {
             if (!CGPreflightScreenCaptureAccess()) return NULL;
@@ -89,7 +89,7 @@ void *ss_open(int x,int y,unsigned w,unsigned h,unsigned fps,unsigned bitrate,in
                 completionHandler:^(SCShareableContent *content,NSError *error) {
                     for (SCDisplay *item in content.displays) {
                         CGRect bounds = CGDisplayBounds(item.displayID);
-                        if (lround(bounds.origin.x)==x && lround(bounds.origin.y)==y) {display=item;break;}
+                        if ((!screen || item.displayID == screen) && lround(bounds.origin.x)==x && lround(bounds.origin.y)==y) {display=item;break;}
                     }
                     dispatch_semaphore_signal(done);
                 }];

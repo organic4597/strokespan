@@ -34,7 +34,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p ${{ matrix.package }}
+      - if: runner.os != 'macOS'
+        run: cargo build --release --locked -p ${{ matrix.package }}
       - name: Package (Linux center)
         if: runner.os == 'Linux'
         run: tar -czf ${{ matrix.archive }} -C target/release strokespan-center
@@ -46,41 +47,10 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          APP="dmg-root/StrokeSpan.app"
-          rm -rf dmg-root "${{ matrix.archive }}"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp target/release/pencil-display "$APP/Contents/MacOS/pencil-display"
-          chmod +x "$APP/Contents/MacOS/pencil-display"
-          if [ -f assets/StrokeSpan.icns ]; then
-            cp assets/StrokeSpan.icns "$APP/Contents/Resources/StrokeSpan.icns"
-          fi
-          cat > "$APP/Contents/MacOS/StrokeSpan" <<'LAUNCH'
-          #!/bin/sh
-          DIR="$(cd "$(dirname "$0")" && pwd)"
-          if [ "$#" -gt 0 ]; then
-            exec "$DIR/pencil-display" "$@"
-          fi
-          exec osascript -e "tell application \"Terminal\" to do script \"'$DIR/pencil-display' --help; echo; echo '예시: $DIR/pencil-display --usb'\"" -e 'tell application "Terminal" to activate'
-          LAUNCH
-          chmod +x "$APP/Contents/MacOS/StrokeSpan"
-          cat > "$APP/Contents/Info.plist" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>StrokeSpan</string>
-            <key>CFBundleDisplayName</key><string>StrokeSpan</string>
-            <key>CFBundleIdentifier</key><string>online.pyochang.strokespan.macos</string>
-            <key>CFBundleVersion</key><string>0.4.0</string>
-            <key>CFBundleShortVersionString</key><string>0.4.0</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleExecutable</key><string>StrokeSpan</string>
-            <key>CFBundleIconFile</key><string>StrokeSpan</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
-          PLIST
-          codesign --force --deep --sign - "$APP"
+          scripts/build-macos.sh
+          mkdir -p dmg-root
+          ditto target/macos/StrokeSpan.app dmg-root/StrokeSpan.app
+          codesign --verify --strict --deep dmg-root/StrokeSpan.app
           ln -s /Applications dmg-root/Applications
           hdiutil create -volname "StrokeSpan" -srcfolder dmg-root -ov -format UDZO "${{ matrix.archive }}"
       - uses: actions/upload-artifact@v4

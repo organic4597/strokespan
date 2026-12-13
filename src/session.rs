@@ -73,6 +73,8 @@ pub trait SessionBackend: Send + Sync + 'static {
     }
     fn open_capture(&self, display: DisplayRect) -> Result<Box<dyn FrameSource>>;
     fn open_pen(&self) -> Result<Box<dyn PenSink>>;
+    /// The session writer has sent the first frame of a new format.
+    fn video_started(&self, _format: &'static str) {}
     fn audio_enabled(&self) -> bool {
         false
     }
@@ -81,6 +83,34 @@ pub trait SessionBackend: Send + Sync + 'static {
     }
     fn mic_output_device(&self) -> Option<String> {
         None
+    }
+}
+
+/// Only announce a media change after the first corresponding write succeeds.
+#[derive(Default)]
+pub(crate) struct VideoProgress {
+    compressed: Option<&'static str>,
+    sent: Option<&'static str>,
+}
+
+impl VideoProgress {
+    pub(crate) fn classify(&mut self, bytes: &[u8]) -> Option<&'static str> {
+        match bytes {
+            b"VSELh264" => self.compressed = Some("H.264"),
+            b"VSELhevc" => self.compressed = Some("HEVC"),
+            _ if bytes.starts_with(b"VID1") => return self.compressed,
+            _ => {}
+        }
+        None
+    }
+
+    pub(crate) fn written(&mut self, format: Option<&'static str>, backend: &dyn SessionBackend) {
+        if let Some(current) = format
+            && self.sent != format
+        {
+            backend.video_started(current);
+            self.sent = format;
+        }
     }
 }
 
@@ -570,7 +600,7 @@ async fn stream_until(
         capture,
         mut pen,
         mut budget,
-    } = Workers::start(config.backend, display, config.interval, codecs);
+    } = Workers::start(config.backend.clone(), display, config.interval, codecs);
     let (mut writer, mut reader) = socket.split();
 
     let mut microphone = crate::audio::Microphone::open(mic, mic_enabled, mic_device).await;
@@ -594,12 +624,16 @@ async fn stream_until(
             if mic_ready && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"MOK1")))).await,Ok(Ok(()))) {return "mic_ack_failed";}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
             heartbeat.tick().await;
+            let mut progress = VideoProgress::default();
             loop {
-                let mut video = false;
+                let mut video = None;
                 let msg = tokio::select! {
                     biased;
                     Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
-                    Some(packet)=compressed.recv()=>Message::Binary(packet),
+                    Some(packet)=compressed.recv()=>{
+                        video = progress.classify(&packet);
+                        Message::Binary(packet)
+                    },
                     changed = frames.changed() => {
                         if changed.is_err() {
                             break "capture_worker";
@@ -607,14 +641,17 @@ async fn stream_until(
                         let Some(frame) = frames.borrow_and_update().clone() else {
                             continue;
                         };
-                        video = true;
+                        video = Some("JPEG");
                         Message::Binary(frame)
                     }
                     _ = heartbeat.tick() => Message::Ping(Bytes::new()),
                 };
                 let before = Instant::now();
                 match timeout(write_timeout, writer.send(msg)).await {
-                    Ok(Ok(())) => if video { budget.record_wifi(before.elapsed()); },
+                    Ok(Ok(())) => {
+                        if video == Some("JPEG") { budget.record_wifi(before.elapsed()); }
+                        progress.written(video, config.backend.as_ref());
+                    },
                     Ok(Err(_)) => break "write_error",
                     Err(_) => break "write_timeout",
                 }

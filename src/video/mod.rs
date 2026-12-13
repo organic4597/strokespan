@@ -184,3 +184,6 @@ pub fn settings(width: u32, height: u32, edge: u16) -> (u32, u32, u32) {
 mod native;
 #[cfg(any(windows, target_os = "macos"))]
 pub use native::open;
+
+#[cfg(target_os = "macos")]
+pub(crate) use native::open_selected;
