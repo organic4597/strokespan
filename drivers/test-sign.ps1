@@ -11,7 +11,9 @@ try {
     Step "export certificate"
     Export-Certificate -Cert $cert -FilePath "$Stage/StrokeSpan-Test.cer" | Out-Null
     Step "trust certificate"
-    Import-Certificate -FilePath "$Stage/StrokeSpan-Test.cer" -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
+    # Writing Cert:\CurrentUser\Root never returns on hosted runners (three APIs tried);
+    # certutil into the machine store takes under a second.
+    certutil -addstore -f Root "$Stage/StrokeSpan-Test.cer" | Out-Null
     foreach ($device in 'Display','Mic','Pen') {
         $dir="$Stage/Drivers/$device"
         $ext=if ($device -eq 'Display') {'dll'} else {'sys'}
@@ -29,6 +31,6 @@ try {
     Step "verify MSI"
     signtool verify /pa "$Stage/StrokeSpan-Test.msi"
 } finally {
-    Remove-Item "Cert:\CurrentUser\Root\$($cert.Thumbprint)" -ErrorAction SilentlyContinue
+    Remove-Item "Cert:\LocalMachine\Root\$($cert.Thumbprint)" -ErrorAction SilentlyContinue
     Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
 }
