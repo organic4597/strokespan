@@ -60,6 +60,7 @@ fn profile_json_roundtrip_and_contains_no_secrets() {
         jpeg_quality: 80,
         minimize_to_tray: false,
         audio_mirror: true,
+        quality_preset: pencil_display::profile::QualityPreset::Balanced,
     };
     profile.save(&dir.0).unwrap();
 

@@ -192,6 +192,10 @@ impl Capture {
         self
     }
 
+    pub fn with_quality_options(self, _halftone: bool, _chroma_444: bool) -> Self {
+        self
+    }
+
     /// Captures the display and encodes it only when the pixels changed.
     pub fn jpeg_if_changed(&mut self) -> Result<Option<Vec<u8>>> {
         let image = NonNull::new(unsafe { CGDisplayCreateImage(self.display) })

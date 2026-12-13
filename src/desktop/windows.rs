@@ -100,6 +100,8 @@ pub struct Capture {
     /// capture, which shows up as a cursor blinking at the capture rate. It is
     /// opt-in for that reason; the iPad draws its own pointer anyway.
     layered: bool,
+    halftone: bool,
+    chroma_444: bool,
     frame: Vec<u8>,
     previous: Vec<u8>,
     has_previous: bool,
@@ -128,6 +130,8 @@ impl Capture {
             quality,
             reduction: 0,
             layered: false,
+            halftone: true,
+            chroma_444: quality >= 85,
             frame: vec![0; byte_len],
             previous: vec![0; byte_len],
             has_previous: false,
@@ -142,6 +146,23 @@ impl Capture {
     /// at the capture rate while it is enabled.
     pub fn with_layered(mut self, layered: bool) -> Self {
         self.layered = layered;
+        self
+    }
+
+    pub fn with_quality_options(mut self, halftone: bool, chroma_444: bool) -> Self {
+        self.halftone = halftone;
+        self.chroma_444 = chroma_444;
+        let _ = unsafe {
+            if halftone {
+                let ok = SetStretchBltMode(self.surface.dc.0, HALFTONE) != 0;
+                if ok {
+                    SetBrushOrgEx(self.surface.dc.0, 0, 0, null_mut());
+                }
+                ok
+            } else {
+                SetStretchBltMode(self.surface.dc.0, COLORONCOLOR) != 0
+            }
+        };
         self
     }
 
@@ -202,7 +223,11 @@ impl Capture {
             &mut jpeg,
             self.quality.saturating_sub(self.reduction).max(40),
         );
-        encoder.set_sampling_factor(SamplingFactor::F_2_2);
+        encoder.set_sampling_factor(if self.chroma_444 && self.reduction == 0 {
+            SamplingFactor::F_1_1
+        } else {
+            SamplingFactor::F_2_2
+        });
         encoder
             .encode(&self.frame, self.width, self.height, ColorType::Bgra)
             .context("encode captured desktop as JPEG")?;
@@ -274,7 +299,8 @@ impl CaptureSurface {
             CreateDIBSection(dc.0, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
         })?);
         let bits = non_null(bits)?;
-        check(unsafe { SetStretchBltMode(dc.0, COLORONCOLOR) })?;
+        check(unsafe { SetStretchBltMode(dc.0, HALFTONE) })?;
+        check(unsafe { SetBrushOrgEx(dc.0, 0, 0, null_mut()) })?;
         let previous_bitmap = non_null(unsafe { SelectObject(dc.0, bitmap.0) })?;
         Ok(Self {
             dc,

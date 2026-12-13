@@ -12,7 +12,7 @@ use pencil_display::host_runtime::{
 use pencil_display::identity::{self, Identity};
 use pencil_display::profile::{
     HostPhase, MAX_FPS, MAX_JPEG_QUALITY, MAX_MAX_DIM, MIN_FPS, MIN_JPEG_QUALITY, MIN_MAX_DIM,
-    Profile, normalize_origin, validate_listen_ip,
+    Profile, QualityPreset, normalize_origin, validate_listen_ip,
 };
 use pencil_display::registration::{self, AccountSession};
 use pencil_display::usb::{self, UsbDevice, UsbProbe};
@@ -471,6 +471,8 @@ impl StrokeSpanApp {
             quality: profile.jpeg_quality,
             layered: false,
             audio_mirror: profile.audio_mirror,
+            halftone: profile.quality_preset.use_halftone(),
+            chroma_444: profile.quality_preset.use_444(),
         })
     }
 
@@ -2010,7 +2012,48 @@ impl StrokeSpanApp {
         card_with(self.palette()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("PC 및 화면 설정").size(18.0).strong());
-            ui.add_space(4.0);
+            ui.add_space(6.0);
+            let p = self.palette();
+            ui.label(RichText::new("화질 · 성능 프리셋").size(13.0).strong());
+            egui::Frame::NONE
+                .fill(p.sidebar)
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(8)
+                .inner_margin(4)
+                .show(ui, |ui| {
+                    ui.columns(4, |cols| {
+                        for (idx, preset) in QualityPreset::ALL.into_iter().enumerate() {
+                            let selected = self.profile.quality_preset == preset;
+                            let btn = egui::Button::new(
+                                RichText::new(preset.label())
+                                    .size(13.0)
+                                    .strong()
+                                    .color(if selected { p.accent } else { p.ink }),
+                            )
+                            .fill(if selected {
+                                p.surface
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(if selected {
+                                Stroke::new(1.0, p.line)
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(6)
+                            .min_size(vec2(cols[idx].available_width(), 30.0));
+                            if cols[idx].add(btn).clicked() {
+                                preset.apply_to(&mut self.profile);
+                            }
+                        }
+                    });
+                });
+            ui.label(
+                RichText::new(self.profile.quality_preset.summary())
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            ui.add_space(8.0);
             egui::Grid::new("settings_grid")
                 .num_columns(2)
                 .spacing([10.0, 6.0])

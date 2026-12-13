@@ -61,12 +61,15 @@ pub(crate) struct DesktopBackend {
     pub(crate) quality: u8,
     pub(crate) layered: bool,
     pub(crate) audio_mirror: bool,
+    pub(crate) halftone: bool,
+    pub(crate) chroma_444: bool,
 }
 
 impl SessionBackend for DesktopBackend {
     fn open_capture(&self, display: DisplayRect) -> Result<Box<dyn FrameSource>> {
-        let capture =
-            Capture::new(display, self.max_edge, self.quality)?.with_layered(self.layered);
+        let capture = Capture::new(display, self.max_edge, self.quality)?
+            .with_layered(self.layered)
+            .with_quality_options(self.halftone, self.chroma_444);
         Ok(Box::new(DesktopCapture {
             capture,
             display,
@@ -139,6 +142,8 @@ pub async fn run() -> Result<()> {
         quality: options.quality,
         layered: options.capture_layered,
         audio_mirror: true,
+        halftone: true,
+        chroma_444: options.quality >= 85,
     });
     if options.usb {
         return crate::usb_host::run(

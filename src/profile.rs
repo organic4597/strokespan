@@ -21,6 +21,72 @@ const FILE: &str = "profile.json";
 
 /// Non-secret host configuration persisted alongside DPAPI identity.bin.
 /// Passwords, host tokens, refresh tokens, and private keys must never be stored here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPreset {
+    Fast,
+    #[default]
+    Balanced,
+    High,
+    Ultra,
+}
+
+impl QualityPreset {
+    pub const ALL: [Self; 4] = [Self::Fast, Self::Balanced, Self::High, Self::Ultra];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "빠름",
+            Self::Balanced => "보통",
+            Self::High => "좋음",
+            Self::Ultra => "고화질",
+        }
+    }
+
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Fast => "1280px · 품질 65 · 고속 스케일링 · 4:2:0 (최대 FPS 우선)",
+            Self::Balanced => "1600px · 품질 78 · 보간(HALFTONE) · 4:2:0 (균형)",
+            Self::High => "1920px · 품질 86 · 보간(HALFTONE) · 4:4:4 (선명한 텍스트)",
+            Self::Ultra => "2560px · 품질 92 · 보간/1:1 원본 · 4:4:4 (QHD 고화질)",
+        }
+    }
+
+    pub const fn use_halftone(self) -> bool {
+        !matches!(self, Self::Fast)
+    }
+
+    pub const fn use_444(self) -> bool {
+        matches!(self, Self::High | Self::Ultra)
+    }
+
+    pub fn apply_to(self, profile: &mut Profile) {
+        profile.quality_preset = self;
+        match self {
+            Self::Fast => {
+                profile.fps = 60;
+                profile.max_dim = 1280;
+                profile.jpeg_quality = 65;
+            }
+            Self::Balanced => {
+                profile.fps = 60;
+                profile.max_dim = 1600;
+                profile.jpeg_quality = 78;
+            }
+            Self::High => {
+                profile.fps = 60;
+                profile.max_dim = 1920;
+                profile.jpeg_quality = 86;
+            }
+            Self::Ultra => {
+                profile.fps = 60;
+                profile.max_dim = 2560;
+                profile.jpeg_quality = 92;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -36,6 +102,8 @@ pub struct Profile {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub audio_mirror: bool,
+    #[serde(default)]
+    pub quality_preset: QualityPreset,
 }
 
 fn default_true() -> bool {
@@ -56,6 +124,7 @@ impl Default for Profile {
             jpeg_quality: 75,
             minimize_to_tray: true,
             audio_mirror: true,
+            quality_preset: QualityPreset::Balanced,
         }
     }
 }
