@@ -1,11 +1,19 @@
 use std::fs::File;
 #[cfg(windows)]
 pub(crate) fn open(mic: bool) -> Option<File> {
+    connect(mic.into())
+}
+#[cfg(windows)]
+pub fn display_lease() -> Option<File> {
+    connect(2)
+}
+#[cfg(windows)]
+fn connect(kind: i32) -> Option<File> {
     use std::os::windows::io::{FromRawHandle, RawHandle};
     unsafe extern "C" {
-        fn ss_broker(mic: i32) -> RawHandle;
+        fn ss_broker(kind: i32) -> RawHandle;
     }
-    let handle = unsafe { ss_broker(mic.into()) };
+    let handle = unsafe { ss_broker(kind) };
     if handle.is_null() {
         return None;
     }

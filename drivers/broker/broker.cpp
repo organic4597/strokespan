@@ -17,8 +17,8 @@ static void publish(DWORD value){
 static void WINAPI control(DWORD code){
     if(code==SERVICE_CONTROL_STOP){publish(SERVICE_STOP_PENDING);SetEvent(stopping);}
 }
-static bool host(HANDLE pipe){
-    ULONG pid=0;DWORD session=0;
+static bool host(HANDLE pipe,DWORD& session){
+    ULONG pid=0;
     if(!GetNamedPipeClientProcessId(pipe,&pid)||!ProcessIdToSessionId(pid,&session)||session!=WTSGetActiveConsoleSessionId())return false;
     HANDLE client=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
     if(!client)return false;
@@ -44,10 +44,21 @@ static void channel(const wchar_t* name,const wchar_t* device,DWORD size){
             if(e==ERROR_NO_DATA) DisconnectNamedPipe(pipe);
             if(e!=ERROR_PIPE_CONNECTED)continue;
         }
-        if(!host(pipe)){DisconnectNamedPipe(pipe);continue;}
+        DWORD session=0;
+        if(!host(pipe,session)){DisconnectNamedPipe(pipe);continue;}
+        if(!size){
+            Device display;
+            DWORD count=0;
+            if(display.start(device,L"Display") && display.handle && WriteFile(pipe,"OK",2,&count,nullptr) && count==2){
+                while(WaitForSingleObject(stopping,100)==WAIT_TIMEOUT && session==WTSGetActiveConsoleSessionId() &&
+                    PeekNamedPipe(pipe,nullptr,0,nullptr,&count,nullptr) && count==0){}
+            }
+            DisconnectNamedPipe(pipe);
+            continue;
+        }
         HANDLE target=CreateFileW(device,GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);
         if(target==INVALID_HANDLE_VALUE){DisconnectNamedPipe(pipe);continue;}
-        DWORD n=0,session=WTSGetActiveConsoleSessionId(); BYTE payload[1920];
+        DWORD n=0; BYTE payload[1920];
         if(WriteFile(pipe,"OK",2,&n,nullptr)&&n==2){
             while(WaitForSingleObject(stopping,1)==WAIT_TIMEOUT && session==WTSGetActiveConsoleSessionId()){
                 if(!ReadFile(pipe,payload,size,&n,nullptr)){
@@ -73,15 +84,16 @@ static void WINAPI run(DWORD,LPWSTR*){
     if(!length || length>=32768){state.dwWin32ExitCode=ERROR_BAD_PATHNAME;publish(SERVICE_STOPPED);return;}
     std::wstring folder(path);
     folder.resize(folder.rfind(L'\\')+1);
-    auto devices=std::make_unique<Device[]>(3);
-    if(!devices[0].start(folder,L"Display")||!devices[1].start(folder,L"Mic")||!devices[2].start(folder,L"Pen")){
+    auto devices=std::make_unique<Device[]>(2);
+    if(!devices[0].start(folder,L"Mic")||!devices[1].start(folder,L"Pen")){
         devices.reset();state.dwWin32ExitCode=ERROR_INSTALL_FAILURE;
         publish(SERVICE_STOPPED);CloseHandle(stopping);return;
     }
+    std::thread display(channel,L"\\\\.\\pipe\\StrokeSpanDisplay",folder.c_str(),0);
     std::thread mic(channel,L"\\\\.\\pipe\\StrokeSpanMic",L"\\\\.\\StrokeSpanMic",1920);
     std::thread pen(channel,L"\\\\.\\pipe\\StrokeSpanPen",L"\\\\.\\StrokeSpanPen",10);
     publish(SERVICE_RUNNING);
-    WaitForSingleObject(stopping,INFINITE);mic.join();pen.join();devices.reset();
+    WaitForSingleObject(stopping,INFINITE);display.join();mic.join();pen.join();devices.reset();
     publish(SERVICE_STOPPED);CloseHandle(stopping);
 }
 int wmain(){
