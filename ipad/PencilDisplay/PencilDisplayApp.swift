@@ -18,6 +18,7 @@ private struct DisplayScreen: View {
     @StateObject private var usb = USBConnection()
     @StateObject private var settings = AppSettings.shared
     @State private var showSettings = false
+    @State private var isSignUpMode = false
     @AppStorage("inputMode") private var mode: InputMode = .smart
     @State private var barCollapsed = false
     @State private var snapshot: UIImage?
@@ -590,35 +591,64 @@ private struct DisplayScreen: View {
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
             } else {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Sign in to your PC")
-                        .font(.headline)
+                    HStack {
+                        Text(isSignUpMode ? "Create StrokeSpan Account" : "Sign in to your PC")
+                            .font(.headline)
+                        Spacer()
+                        Picker("Auth Mode", selection: $isSignUpMode) {
+                            Text("Sign in").tag(false)
+                            Text("Sign up").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 170)
+                    }
                     TextField("https://strokespan.pyochang.online", text: $center.address)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .textFieldStyle(.roundedBorder)
                         .frame(minHeight: 44)
                         .accessibilityLabel("Login center address")
-                    TextField("Account", text: $center.email)
+                    TextField("Account / Email", text: $center.email)
                         .keyboardType(.emailAddress)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .textFieldStyle(.roundedBorder)
                         .frame(minHeight: 44)
                         .accessibilityLabel("Account")
-                    SecureField("Password", text: $center.password)
+                    SecureField(isSignUpMode ? "Password (min 8 chars)" : "Password", text: $center.password)
                         .textFieldStyle(.roundedBorder)
                         .frame(minHeight: 44)
                         .accessibilityLabel("Account password")
                         .onSubmit {
-                            Task { await center.login() }
+                            if !isSignUpMode { Task { await center.login() } }
                         }
-                    Button("Sign in") {
-                        Task { await center.login() }
+                    if isSignUpMode {
+                        SecureField("Confirm Password", text: $center.confirmPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minHeight: 44)
+                            .accessibilityLabel("Confirm password")
+                            .onSubmit {
+                                Task { await center.signup() }
+                            }
+                    }
+                    Button(isSignUpMode ? "Create Account" : "Sign in") {
+                        Task {
+                            if isSignUpMode {
+                                await center.signup()
+                            } else {
+                                await center.login()
+                            }
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .frame(minHeight: 44)
-                    .disabled(center.busy || center.email.isEmpty || center.password.isEmpty)
+                    .disabled(
+                        center.busy
+                            || center.email.isEmpty
+                            || center.password.isEmpty
+                            || (isSignUpMode && center.confirmPassword.isEmpty)
+                    )
                     Text("You stay signed in for 30 days without use; after that, sign in again.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -800,7 +830,7 @@ private struct SettingsSheet: View {
                     HStack {
                         Text("Version")
                         Spacer()
-                        Text("0.3.0 (Build 13)")
+                        Text("0.3.0 (Build 15)")
                             .foregroundStyle(.secondary)
                     }
                 }

@@ -53,6 +53,42 @@ pub struct AccountSession {
     pub devices: Vec<CenterDevice>,
 }
 
+pub async fn signup_and_list_devices(
+    client: &reqwest::Client,
+    origin: &str,
+    email: &str,
+    password: &str,
+) -> Result<AccountSession> {
+    let response = client
+        .post(format!("{origin}/v1/auth/signup"))
+        .json(&json!({"email": email, "password": password}))
+        .send()
+        .await
+        .context("reach the login center")?;
+    if response.status() == StatusCode::CONFLICT {
+        bail!("이미 사용 중인 계정입니다. 로그인 탭을 이용해 주세요.");
+    }
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        bail!("가입 요청이 너무 많습니다. 잠시 후 다시 시도하세요.");
+    }
+    if response.status() == StatusCode::BAD_REQUEST {
+        bail!("계정 형식 또는 비밀번호(8자 이상)를 확인하세요.");
+    }
+    if !response.status().is_success() {
+        bail!("signup failed ({})", response.status());
+    }
+    let login: Value = response.json().await?;
+    let access_token = login["token"]
+        .as_str()
+        .context("center omitted login token")?
+        .to_string();
+    Ok(AccountSession {
+        origin: origin.to_string(),
+        access_token,
+        devices: Vec::new(),
+    })
+}
+
 pub async fn login_and_list_devices(
     client: &reqwest::Client,
     origin: &str,

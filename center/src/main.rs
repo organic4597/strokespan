@@ -32,6 +32,11 @@ enum Command {
     ListDevices {
         account: String,
     },
+    SetAdmin {
+        account: String,
+        #[arg(long, default_value_t = true)]
+        admin: bool,
+    },
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
@@ -49,6 +54,7 @@ async fn main() -> Result<()> {
             | Command::ListUsers
             | Command::ListDevices { .. }
             | Command::RemoveUser { .. }
+            | Command::SetAdmin { .. }
     ) {
         ensure!(options.database.is_file(), "database does not exist");
         ensure!(options.key.is_file(), "signing key does not exist");
@@ -80,6 +86,11 @@ async fn main() -> Result<()> {
             let center = Center::open(&options.database, &key)?;
             center.remove_user(&account)?;
             println!("Account and its device registrations and logins removed.");
+        }
+        Command::SetAdmin { account, admin } => {
+            let center = Center::open(&options.database, &key)?;
+            center.set_admin(&account, admin)?;
+            println!("Admin role updated (admin={admin}).");
         }
         Command::ListDevices { account } => {
             let center = Center::open(&options.database, &key)?;

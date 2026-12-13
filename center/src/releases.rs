@@ -748,7 +748,7 @@ async fn release_page(
     </section>
 
     <footer>
-      {checksum_link}<a href="/api/releases/latest">릴리즈 JSON</a> · <a href="/healthz">서버 상태(/healthz)</a>
+      {checksum_link}<a href="/login">로그인</a> · <a href="/signup">회원가입</a> · <a href="/account">내 계정</a> · <a href="/admin">관리자</a> · <a href="/api/releases/latest">릴리즈 JSON</a> · <a href="/healthz">서버 상태(/healthz)</a>
     </footer>
   </main>
 </body>

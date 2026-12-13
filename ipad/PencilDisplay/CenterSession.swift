@@ -245,6 +245,14 @@ final class CenterSessionEngine {
     }
 
     func login(address: String, account: String, password: String) async throws {
+        try await authenticate(path: "/v1/auth/login", address: address, account: account, password: password)
+    }
+
+    func signup(address: String, account: String, password: String) async throws {
+        try await authenticate(path: "/v1/auth/signup", address: address, account: account, password: password)
+    }
+
+    private func authenticate(path: String, address: String, account: String, password: String) async throws {
         let normalizedOrigin = try validateCenterOrigin(address)
         let trimmedAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -257,7 +265,7 @@ final class CenterSessionEngine {
             let refresh_token: String
         }
         let body = try JSONEncoder().encode(["email": trimmedAccount, "password": password])
-        let url = URL(string: normalizedOrigin + "/v1/auth/login")!
+        let url = URL(string: normalizedOrigin + path)!
         let (status, data) = try await client.send(method: "POST", url: url, body: body, authorization: nil)
 
         guard myGen == generation else { throw CenterSessionError.staleSession }

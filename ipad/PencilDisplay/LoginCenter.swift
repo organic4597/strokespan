@@ -53,6 +53,7 @@ final class LoginCenter: ObservableObject {
     @Published var address: String
     @Published var email = ""
     @Published var password = ""
+    @Published var confirmPassword = ""
     @Published var code = ""
     @Published private(set) var hosts: [RegisteredHost] = []
     @Published private(set) var busy = false
@@ -105,6 +106,36 @@ final class LoginCenter: ObservableObject {
     func stopAutoRefresh() {
         autoRefreshTask?.cancel()
         autoRefreshTask = nil
+    }
+
+    func signup() async {
+        guard !busy else { return }
+        if password.count < 8 {
+            error = "Password must be at least 8 characters."
+            return
+        }
+        if password != confirmPassword {
+            error = "Passwords do not match."
+            return
+        }
+        busy = true
+        error = nil
+        refreshFailed = false
+        let enteredPassword = password
+        password = ""
+        confirmPassword = ""
+        defer { busy = false }
+        do {
+            try await engine.signup(address: address, account: email, password: enteredPassword)
+            syncFromEngine()
+            startAutoRefresh()
+        } catch let err as CenterSessionError where err == .staleSession {
+            syncFromEngine()
+        } catch {
+            syncFromEngine()
+            self.error = error.localizedDescription
+            self.refreshFailed = signedIn
+        }
     }
 
     func login() async {

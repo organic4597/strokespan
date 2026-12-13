@@ -1,4 +1,5 @@
 pub mod releases;
+mod web_auth;
 
 use std::{
     collections::HashMap,
@@ -182,6 +183,12 @@ impl Center {
                 BEGIN
                     DELETE FROM refresh_grace WHERE hash=OLD.hash;
                 END;
+            CREATE TABLE IF NOT EXISTS user_roles(
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                provider TEXT NOT NULL DEFAULT 'password',
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
             DELETE FROM refresh_grace WHERE hash NOT IN (SELECT hash FROM refresh);")?;
         Ok(Arc::new(Self {
             db: Mutex::new(db),
@@ -195,9 +202,32 @@ impl Center {
     pub fn add_user(&self, email: &str, password: &str) -> Result<()> {
         let email = normalize_account(email)?;
         let hash = password_hash(password)?;
-        self.db.lock().unwrap().execute(
+        let id = random_token();
+        let db = self.db.lock().unwrap();
+        db.execute(
             "INSERT INTO users VALUES(?1,?2,?3)",
-            params![random_token(), email, hash],
+            params![id, email, hash],
+        )?;
+        db.execute(
+            "INSERT OR IGNORE INTO user_roles(user_id,is_admin,provider,created_at) VALUES(?1,0,'password',?2)",
+            params![id, unix_time()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_admin(&self, email: &str, is_admin: bool) -> Result<()> {
+        let email = normalize_account(email)?;
+        let db = self.db.lock().unwrap();
+        let id: String = db
+            .query_row("SELECT id FROM users WHERE email=?1", [&email], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .context("account not found")?;
+        db.execute(
+            "INSERT INTO user_roles(user_id,is_admin,provider,created_at) VALUES(?1,?2,'password',?3)
+             ON CONFLICT(user_id) DO UPDATE SET is_admin=excluded.is_admin",
+            params![id, i64::from(is_admin), unix_time()],
         )?;
         Ok(())
     }
@@ -267,9 +297,16 @@ impl Center {
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/healthz", get(|| async { "ok" }))
+            .route("/v1/auth/signup", post(signup))
             .route("/v1/auth/login", post(login))
             .route("/v1/auth/logout", post(logout))
             .route("/v1/auth/refresh", post(refresh))
+            .route("/v1/auth/me", get(me))
+            .route("/v1/auth/password", post(change_password))
+            .route("/v1/admin/overview", get(admin_overview))
+            .route("/v1/admin/users/{id}/role", post(admin_set_role))
+            .route("/v1/admin/users/{id}", delete(admin_delete_user))
+            .route("/v1/admin/devices/{id}", delete(admin_delete_device))
             .route("/v1/devices", get(devices).post(register))
             .route("/v1/devices/{id}", delete(revoke))
             .route("/v1/devices/{id}/heartbeat", post(heartbeat))
@@ -278,6 +315,7 @@ impl Center {
             .route("/v1/sessions/{id}", post(session))
             .layer(DefaultBodyLimit::max(8192))
             .with_state(Arc::clone(self))
+            .merge(web_auth::router())
             .merge(releases::router(self.releases.clone()))
     }
 
@@ -436,6 +474,354 @@ impl Center {
             expires_in: 43200,
         })
     }
+}
+
+fn client_ip_key(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    if let Some(ip) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    "direct".to_string()
+}
+
+fn is_admin_id(db: &Connection, user_id: &str) -> rusqlite::Result<bool> {
+    let flag: Option<i64> = db
+        .query_row(
+            "SELECT is_admin FROM user_roles WHERE user_id=?1",
+            [user_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(flag.unwrap_or(0) != 0)
+}
+
+#[derive(Serialize)]
+struct MeResponse {
+    id: String,
+    email: String,
+    is_admin: bool,
+    provider: String,
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+#[derive(Deserialize)]
+struct SetRoleRequest {
+    is_admin: bool,
+}
+
+#[derive(Serialize)]
+struct AdminUserSummary {
+    id: String,
+    email: String,
+    is_admin: bool,
+    provider: String,
+    device_count: i64,
+    created_at: u64,
+}
+
+#[derive(Serialize)]
+struct AdminDeviceSummary {
+    id: String,
+    owner_email: String,
+    name: String,
+    approved: bool,
+    online: bool,
+    last_seen: u64,
+    endpoints: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct AdminOverview {
+    total_users: usize,
+    total_devices: usize,
+    online_devices: usize,
+    users: Vec<AdminUserSummary>,
+    devices: Vec<AdminDeviceSummary>,
+}
+
+async fn signup(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    Json(body): Json<Credentials>,
+) -> Api<Login> {
+    center.limit("all-signups".into(), 20)?;
+    let ip_key = client_ip_key(&headers);
+    center.limit(format!("signup-ip:{ip_key}"), 5)?;
+    let email = normalize_account(&body.email).map_err(|_| Failure(StatusCode::BAD_REQUEST))?;
+    if body.password.len() < 8 || body.password.len() > 1024 {
+        return Err(Failure(StatusCode::BAD_REQUEST));
+    }
+    blocking(move || {
+        let encoded = password_hash(&body.password).map_err(|_| Failure(StatusCode::BAD_REQUEST))?;
+        let user_id = random_token();
+        let token = random_token();
+        let refresh_token = random_token();
+        let now = unix_time();
+        let mut db = center.connection()?;
+        let tx = db.transaction()?;
+        let exists: bool = tx
+            .query_row("SELECT 1 FROM users WHERE email=?1", [&email], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            return Err(Failure(StatusCode::CONFLICT));
+        }
+        tx.execute(
+            "INSERT INTO users(id,email,hash) VALUES(?1,?2,?3)",
+            params![&user_id, &email, &encoded],
+        )?;
+        tx.execute(
+            "INSERT INTO user_roles(user_id,is_admin,provider,created_at) VALUES(?1,0,'password',?2)",
+            params![&user_id, now],
+        )?;
+        tx.execute(
+            "INSERT INTO logins(hash,owner,expires) VALUES(?1,?2,?3)",
+            params![hash(&token), &user_id, now + 43200],
+        )?;
+        let family = random_token();
+        insert_refresh(&tx, &user_id, &refresh_token, &family, now)?;
+        tx.commit()?;
+        Ok(Json(Login {
+            token,
+            refresh_token,
+            expires_in: 43200,
+        }))
+    })
+    .await
+}
+
+async fn me(State(center): State<Arc<Center>>, headers: HeaderMap) -> Api<MeResponse> {
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        let db = center.connection()?;
+        let (email, is_admin, provider): (String, i64, String) = db
+            .query_row(
+                "SELECT u.email, COALESCE(r.is_admin, 0), COALESCE(r.provider, 'password')
+                 FROM users u LEFT JOIN user_roles r ON r.user_id = u.id
+                 WHERE u.id=?1",
+                [&owner],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or(Failure(StatusCode::UNAUTHORIZED))?;
+        Ok(Json(MeResponse {
+            id: owner,
+            email,
+            is_admin: is_admin != 0,
+            provider,
+        }))
+    })
+    .await
+}
+
+async fn change_password(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    Json(body): Json<ChangePasswordRequest>,
+) -> Api<bool> {
+    if body.new_password.len() < 8 || body.new_password.len() > 1024 {
+        return Err(Failure(StatusCode::BAD_REQUEST));
+    }
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        let current_hash: String = center
+            .connection()?
+            .query_row("SELECT hash FROM users WHERE id=?1", [&owner], |r| r.get(0))
+            .optional()?
+            .ok_or(Failure(StatusCode::UNAUTHORIZED))?;
+        let valid = PasswordHash::new(&current_hash).ok().is_some_and(|h| {
+            Argon2::default()
+                .verify_password(body.current_password.as_bytes(), &h)
+                .is_ok()
+        });
+        if !valid {
+            return Err(Failure(StatusCode::UNAUTHORIZED));
+        }
+        let encoded =
+            password_hash(&body.new_password).map_err(|_| Failure(StatusCode::BAD_REQUEST))?;
+        let mut db = center.connection()?;
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE users SET hash=?1 WHERE id=?2",
+            params![&encoded, &owner],
+        )?;
+        tx.execute("DELETE FROM logins WHERE owner=?1", [&owner])?;
+        tx.execute("DELETE FROM refresh WHERE owner=?1", [&owner])?;
+        tx.commit()?;
+        Ok(Json(true))
+    })
+    .await
+}
+
+async fn admin_overview(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+) -> Api<AdminOverview> {
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        let db = center.connection()?;
+        if !is_admin_id(&db, &owner)? {
+            return Err(Failure(StatusCode::FORBIDDEN));
+        }
+        let mut uq = db.prepare(
+            "SELECT u.id, u.email, COALESCE(r.is_admin, 0), COALESCE(r.provider, 'password'),
+                    COALESCE(r.created_at, 0),
+                    (SELECT COUNT(*) FROM hosts h WHERE h.owner = u.id)
+             FROM users u
+             LEFT JOIN user_roles r ON r.user_id = u.id
+             ORDER BY u.email",
+        )?;
+        let users: Vec<AdminUserSummary> = uq
+            .query_map([], |r| {
+                Ok(AdminUserSummary {
+                    id: r.get(0)?,
+                    email: r.get(1)?,
+                    is_admin: r.get::<_, i64>(2)? != 0,
+                    provider: r.get(3)?,
+                    created_at: r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
+                    device_count: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let now = unix_time();
+        let mut dq = db.prepare(
+            "SELECT h.id, u.email, h.name, COALESCE(s.approved, 1), COALESCE(s.last_seen, 0),
+                    COALESCE(s.endpoints, ''), h.endpoint
+             FROM hosts h
+             JOIN users u ON u.id = h.owner
+             LEFT JOIN host_state s ON s.host_id = h.id
+             ORDER BY u.email, h.name",
+        )?;
+        let devices: Vec<AdminDeviceSummary> = dq
+            .query_map([], |r| {
+                let last_seen = r.get::<_, i64>(4).unwrap_or(0).max(0) as u64;
+                let ep_json: String = r.get(5)?;
+                let fallback: String = r.get(6)?;
+                let mut endpoints: Vec<String> = serde_json::from_str(&ep_json).unwrap_or_default();
+                if endpoints.is_empty() && !fallback.is_empty() {
+                    endpoints.push(fallback);
+                }
+                Ok(AdminDeviceSummary {
+                    id: r.get(0)?,
+                    owner_email: r.get(1)?,
+                    name: r.get(2)?,
+                    approved: r.get::<_, i64>(3)? != 0,
+                    online: last_seen > 0 && now.saturating_sub(last_seen) <= 90,
+                    last_seen,
+                    endpoints,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let online_devices = devices.iter().filter(|d| d.online).count();
+        Ok(Json(AdminOverview {
+            total_users: users.len(),
+            total_devices: devices.len(),
+            online_devices,
+            users,
+            devices,
+        }))
+    })
+    .await
+}
+
+async fn admin_set_role(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    axum::extract::Path(target_id): axum::extract::Path<String>,
+    Json(body): Json<SetRoleRequest>,
+) -> Api<bool> {
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        let db = center.connection()?;
+        if !is_admin_id(&db, &owner)? {
+            return Err(Failure(StatusCode::FORBIDDEN));
+        }
+        if owner == target_id && !body.is_admin {
+            return Err(Failure(StatusCode::BAD_REQUEST));
+        }
+        let exists: bool = db
+            .query_row("SELECT 1 FROM users WHERE id=?1", [&target_id], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(Failure(StatusCode::NOT_FOUND));
+        }
+        db.execute(
+            "INSERT INTO user_roles(user_id,is_admin,provider,created_at) VALUES(?1,?2,'password',?3)
+             ON CONFLICT(user_id) DO UPDATE SET is_admin=excluded.is_admin",
+            params![&target_id, i64::from(body.is_admin), unix_time()],
+        )?;
+        Ok(Json(true))
+    })
+    .await
+}
+
+async fn admin_delete_user(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    axum::extract::Path(target_id): axum::extract::Path<String>,
+) -> Api<bool> {
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        let mut db = center.connection()?;
+        if !is_admin_id(&db, &owner)? {
+            return Err(Failure(StatusCode::FORBIDDEN));
+        }
+        if owner == target_id {
+            return Err(Failure(StatusCode::BAD_REQUEST));
+        }
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM logins WHERE owner=?1", [&target_id])?;
+        tx.execute("DELETE FROM refresh WHERE owner=?1", [&target_id])?;
+        tx.execute("DELETE FROM hosts WHERE owner=?1", [&target_id])?;
+        let removed = tx.execute("DELETE FROM users WHERE id=?1", [&target_id])?;
+        tx.commit()?;
+        if removed == 0 {
+            return Err(Failure(StatusCode::NOT_FOUND));
+        }
+        Ok(Json(true))
+    })
+    .await
+}
+
+async fn admin_delete_device(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    axum::extract::Path(host_id): axum::extract::Path<String>,
+) -> Api<bool> {
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        let db = center.connection()?;
+        if !is_admin_id(&db, &owner)? {
+            return Err(Failure(StatusCode::FORBIDDEN));
+        }
+        let removed = db.execute("DELETE FROM hosts WHERE id=?1", [&host_id])?;
+        if removed == 0 {
+            return Err(Failure(StatusCode::NOT_FOUND));
+        }
+        Ok(Json(true))
+    })
+    .await
 }
 
 async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>) -> Api<Login> {

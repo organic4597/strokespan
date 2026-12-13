@@ -313,6 +313,8 @@ struct StrokeSpanApp {
     error_notice: Option<String>,
     setup: SetupView,
     password_input: String,
+    password_confirm_input: String,
+    signup_mode: bool,
     listen_ip_input: String,
     selected_existing_host: Option<String>,
     tray: Option<TrayBundle>,
@@ -440,6 +442,8 @@ impl StrokeSpanApp {
                 SetupView::Credentials
             },
             password_input: String::new(),
+            password_confirm_input: String::new(),
+            signup_mode: false,
             listen_ip_input,
             selected_existing_host: None,
             tray,
@@ -613,6 +617,48 @@ impl StrokeSpanApp {
         } else {
             self.status_notice = Some("설정을 저장했습니다. 호스트 시작 시 적용됩니다.".into());
         }
+    }
+
+    fn begin_signup(&mut self) {
+        if !self.connection_policy().can_replace() {
+            return;
+        }
+        if let Err(err) = self.sync_profile_listen_ip() {
+            self.error_notice = Some(err.to_string());
+            return;
+        }
+        if self.profile.account.trim().is_empty() || self.password_input.len() < 8 {
+            self.error_notice = Some("계정과 8자 이상의 비밀번호를 입력하세요.".into());
+            return;
+        }
+        if self.password_input != self.password_confirm_input {
+            self.error_notice = Some("비밀번호와 비밀번호 확인이 일치하지 않습니다.".into());
+            return;
+        }
+        let origin = self.profile.center_origin.clone();
+        let account = self.profile.account.trim().to_string();
+        let password = std::mem::take(&mut self.password_input);
+        self.password_confirm_input.clear();
+        self.busy = true;
+        self.error_notice = None;
+        self.status_notice = Some("센터 계정을 생성하는 중...".into());
+
+        let tx = self.events_tx.clone();
+        self.rt.spawn(async move {
+            let result = async {
+                let client = build_http_client()?;
+                registration::signup_and_list_devices(&client, &origin, &account, &password).await
+            }
+            .await;
+            match result {
+                Ok(session) => {
+                    let _ = tx.send(WorkerEvent::LoggedIn(session));
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerEvent::Error(err.to_string()));
+                }
+            }
+        });
     }
 
     fn begin_login(&mut self) {
@@ -1902,9 +1948,44 @@ impl StrokeSpanApp {
                 card_with(self.palette())
 
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new("센터 계정 로그인 및 PC 등록").strong());
+                                let p = self.palette();
+                                ui.label(egui::RichText::new(if self.signup_mode {
+                                    "센터 회원가입 및 PC 등록"
+                                } else {
+                                    "센터 계정 로그인 및 PC 등록"
+                                }).strong());
+                                ui.add_space(4.0);
+                                egui::Frame::NONE
+                                    .fill(p.sidebar)
+                                    .stroke(Stroke::new(1.0, p.line))
+                                    .corner_radius(7)
+                                    .inner_margin(3)
+                                    .show(ui, |ui| {
+                                        ui.columns(2, |cols| {
+                                            for (idx, (is_signup, label)) in
+                                                [(false, "로그인"), (true, "회원가입")].into_iter().enumerate()
+                                            {
+                                                let selected = self.signup_mode == is_signup;
+                                                let btn = egui::Button::new(
+                                                    RichText::new(label)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(if selected { p.accent } else { p.ink }),
+                                                )
+                                                .fill(if selected { p.surface } else { Color32::TRANSPARENT })
+                                                .stroke(if selected { Stroke::new(1.0, p.line) } else { Stroke::NONE })
+                                                .corner_radius(5)
+                                                .min_size(vec2(cols[idx].available_width(), 28.0));
+                                                if cols[idx].add(btn).clicked() {
+                                                    self.signup_mode = is_signup;
+                                                    self.password_confirm_input.clear();
+                                                    self.error_notice = None;
+                                                }
+                                            }
+                                        });
+                                    });
                                 ui.label(
-                                    egui::RichText::new("비밀번호는 저장되지 않으며 등록 요청 후 즉시 메모리에서 삭제됩니다.")
+                                    egui::RichText::new("비밀번호는 저장되지 않으며 요청 후 즉시 메모리에서 삭제됩니다.")
                                         .small()
                                         .weak(),
                                 );
@@ -1921,12 +2002,21 @@ impl StrokeSpanApp {
                                         ui.text_edit_singleline(&mut self.profile.account);
                                         ui.end_row();
 
-                                        ui.label("비밀번호");
+                                        ui.label(if self.signup_mode { "비밀번호 (8자 이상)" } else { "비밀번호" });
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.password_input)
                                                 .password(true),
                                         );
                                         ui.end_row();
+
+                                        if self.signup_mode {
+                                            ui.label("비밀번호 확인");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.password_confirm_input)
+                                                    .password(true),
+                                            );
+                                            ui.end_row();
+                                        }
 
                                         ui.label("PC 이름");
                                         ui.text_edit_singleline(&mut self.profile.device_name);
@@ -1950,11 +2040,20 @@ impl StrokeSpanApp {
                                         ui.end_row();
                                     });
                                 ui.add_space(8.0);
+                                let action_label = if self.signup_mode {
+                                    "회원가입 및 기기 등록"
+                                } else {
+                                    "로그인하여 기기 확인"
+                                };
                                 if ui
-                                    .add_enabled(!self.busy, primary("로그인하여 기기 확인"))
+                                    .add_enabled(!self.busy, primary(action_label))
                                     .clicked()
                                 {
-                                    self.begin_login();
+                                    if self.signup_mode {
+                                        self.begin_signup();
+                                    } else {
+                                        self.begin_login();
+                                    }
                                 }
                             });
                 ui.add_space(8.0);

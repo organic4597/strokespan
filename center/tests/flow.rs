@@ -1744,3 +1744,114 @@ async fn state_survives_center_restart() {
     assert_eq!(grant["endpoint"], "wss://192.168.1.9:45902/session");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn signup_account_password_change_and_admin_console_flow() {
+    let dir = std::env::temp_dir().join(format!("strokespan-signup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = strokespan_center::load_key(&dir.join("key")).unwrap();
+    let center = Center::open(&dir.join("db.sqlite"), &key).unwrap();
+
+    for path in ["/login", "/signup", "/account", "/admin"] {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let res = center.router().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+    }
+
+    let (status, _) = call(
+        &center,
+        "POST",
+        "/v1/auth/signup",
+        None,
+        json!({"email": "alice@example.com", "password": "short"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, body) = call(
+        &center,
+        "POST",
+        "/v1/auth/signup",
+        None,
+        json!({"email": "alice@example.com", "password": "password123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let alice_token = body["token"].as_str().unwrap().to_string();
+
+    let (status, _) = call(
+        &center,
+        "POST",
+        "/v1/auth/signup",
+        None,
+        json!({"email": "alice@example.com", "password": "password123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _) = call(
+        &center,
+        "GET",
+        "/v1/admin/overview",
+        Some(&alice_token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    center.set_admin("alice@example.com", true).unwrap();
+    let (status, me_body) = call(
+        &center,
+        "GET",
+        "/v1/auth/me",
+        Some(&alice_token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me_body["is_admin"], true);
+
+    let (status, bob_body) = call(
+        &center,
+        "POST",
+        "/v1/auth/signup",
+        None,
+        json!({"email": "bob@example.com", "password": "password123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bob_body["token"].as_str().is_some());
+
+    let (status, overview) = call(
+        &center,
+        "GET",
+        "/v1/admin/overview",
+        Some(&alice_token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(overview["total_users"], 2);
+
+    let bob_id = overview["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["email"] == "bob@example.com")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _) = call(
+        &center,
+        "DELETE",
+        &format!("/v1/admin/users/{bob_id}"),
+        Some(&alice_token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
