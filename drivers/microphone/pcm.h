@@ -1,6 +1,5 @@
 #pragma once
 #include <wdmsec.h>
-#pragma comment(lib, "wdmsec.lib")
 
 static KSPIN_LOCK pcmLock;
 static UCHAR ring[4*1920];

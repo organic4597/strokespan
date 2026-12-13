@@ -16,10 +16,13 @@ try {
     $source = Join-Path $work $prefix
     Push-Location $source
     try {
-        & git apply --check (Join-Path $PSScriptRoot 'strokespan-idd.patch')
+        & git -c core.autocrlf=false apply --check (Join-Path $PSScriptRoot 'strokespan-idd.patch')
         if ($LASTEXITCODE -ne 0) { throw 'Patch does not apply to upstream' }
-        & git apply (Join-Path $PSScriptRoot 'strokespan-idd.patch')
+        & git -c core.autocrlf=false apply (Join-Path $PSScriptRoot 'strokespan-idd.patch')
         if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
+        $inf = Join-Path $source 'StrokeSpanDisplay.inf'
+        $text = [IO.File]::ReadAllText($inf).Replace('%12%\UMDF\','%13%\').Replace('UMDriverCopy=12,UMDF','UMDriverCopy=13').Replace('IddCx0102','IddCx0104')
+        [IO.File]::WriteAllText($inf, $text, [Text.Encoding]::Unicode)
         $msbuild = (Get-Command msbuild.exe -ErrorAction Stop).Source
         & $msbuild 'IddSampleDriver.vcxproj' /t:Build /p:Configuration=Release /p:Platform=x64 /p:TargetName=StrokeSpanDisplay /p:SignMode=Off /m
         if ($LASTEXITCODE -ne 0) { throw 'MSBuild failed' }

@@ -38,7 +38,7 @@ s = s.replace('RATE               8000','RATE               48000').replace('STR
 assert '96000,' in s and '8000    // Min' not in s.replace('48000','')
 fmt.write_text(s)
 project = tablet/'TabletAudioSample.vcxproj'
-project.write_text(project.read_text().replace('>TabletAudioSample</TargetName>','>StrokeSpanMic</TargetName>'))
+project.write_text(project.read_text().replace(r'$(DDK_LIB_PATH)\portcls.lib', r'$(DDK_LIB_PATH)\wdmsec.lib;$(DDK_LIB_PATH)\portcls.lib').replace('>TabletAudioSample</TargetName>','>StrokeSpanMic</TargetName>'))
 inf = tablet/'ComponentizedAudioSample.inx'
 s = inf.read_text(encoding='utf-16')
 def section(name):
@@ -99,7 +99,7 @@ for item in ['WaveMicIn','TopologyMicIn']:
         name='SYSVAD.I.'+item+suffix
         out+='['+name+']\n'+section(name)+'\n'
 out+='[Strings]\nVendor="StrokeSpan"\nName="StrokeSpan Microphone"\n'
-for key in set(re.findall(r'%([^%\n]+)%',out))-{'Name','Vendor','13'}:
+for key in sorted(set(re.findall(r'%([^%\n]+)%',out))-{'Name','Vendor','13'}):
     if 'szPname' in key: out+=key+'="StrokeSpan Microphone"\n'
     else: out+=next(line for line in lines if line.partition('=')[0].strip()==key)+'\n'
 for f in tablet.glob('*.inx'): f.unlink()
