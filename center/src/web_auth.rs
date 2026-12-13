@@ -132,7 +132,7 @@ fn shell(title: &str, active: &str, body: &str) -> Html<String> {
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/">StrokeSpan</a>
+  <a class="brand" href="/" style="display:inline-flex;align-items:center;gap:10px"><img src="/assets/icon.png" alt="StrokeSpan" width="28" height="28" style="border-radius:7px;box-shadow:0 2px 6px rgba(15,23,42,.12)"><span>StrokeSpan</span></a>
   <nav class="nav">
     <a href="/" class="{home}">다운로드</a>
     <a href="/account" class="{acc}">내 계정</a>
@@ -183,11 +183,31 @@ async fn login_page() -> Html<String> {
       <button class="btn btn-primary btn-full" type="submit">로그인</button>
     </form>
     <div class="divider">또는</div>
-    <div class="google-box">Google 계정 연동 로그인 (다음 단계 OAuth 연동 예정)</div>
-    <div class="foot-link">계정이 없으신가요? <a href="/signup">회원가입</a></div>
+    <div id="google-slot" class="google-box">Google 계정 로그인 확인 중...</div>
+    <div class="foot-link">계정이 없으신가요? <a id="alt-auth-link" href="/signup">회원가입</a></div>
   </div>
 </main>
 <script>
+const params = new URLSearchParams(window.location.search);
+const deviceCode = params.get('device_code') || '';
+if (deviceCode) {
+  document.getElementById('alt-auth-link').href = '/signup?device_code=' + encodeURIComponent(deviceCode);
+}
+(async () => {
+  const slot = document.getElementById('google-slot');
+  try {
+    const res = await fetch('/v1/auth/providers');
+    const data = res.ok ? await res.json() : { google_enabled: false };
+    if (data.google_enabled) {
+      const href = '/v1/auth/google/start' + (deviceCode ? ('?device_code=' + encodeURIComponent(deviceCode)) : '');
+      slot.outerHTML = '<a class="btn btn-ghost btn-full" href="' + href + '">Google 계정으로 계속하기</a>';
+    } else {
+      slot.textContent = 'Google 로그인은 서버에 OAuth 클라이언트 설정 후 자동 활성화됩니다.';
+    }
+  } catch (_) {
+    slot.textContent = 'Google 로그인 상태를 확인할 수 없습니다.';
+  }
+})();
 document.getElementById('login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const msg = document.getElementById('msg');
@@ -208,6 +228,18 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
     const data = await res.json();
     localStorage.setItem('strokespan_token', data.token);
     if (data.refresh_token) localStorage.setItem('strokespan_refresh', data.refresh_token);
+    if (deviceCode) {
+      const ap = await fetch('/v1/auth/browser/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + data.token },
+        body: JSON.stringify({ device_code: deviceCode })
+      });
+      if (ap.ok) {
+        msg.textContent = '앱 인증이 완료되었습니다! 이제 StrokeSpan 앱으로 돌아가세요.';
+        msg.className = 'msg ok';
+        return;
+      }
+    }
     window.location.href = '/account';
   } catch (err) {
     msg.textContent = '서버 연결에 실패했습니다.';
@@ -237,11 +269,31 @@ async fn signup_page() -> Html<String> {
       <button class="btn btn-primary btn-full" type="submit">계정 만들기</button>
     </form>
     <div class="divider">또는</div>
-    <div class="google-box">Google 계정으로 시작하기 (다음 단계 OAuth 연동 예정)</div>
-    <div class="foot-link">이미 계정이 있으신가요? <a href="/login">로그인</a></div>
+    <div id="google-slot" class="google-box">Google 계정 로그인 확인 중...</div>
+    <div class="foot-link">이미 계정이 있으신가요? <a id="alt-auth-link" href="/login">로그인</a></div>
   </div>
 </main>
 <script>
+const params = new URLSearchParams(window.location.search);
+const deviceCode = params.get('device_code') || '';
+if (deviceCode) {
+  document.getElementById('alt-auth-link').href = '/login?device_code=' + encodeURIComponent(deviceCode);
+}
+(async () => {
+  const slot = document.getElementById('google-slot');
+  try {
+    const res = await fetch('/v1/auth/providers');
+    const data = res.ok ? await res.json() : { google_enabled: false };
+    if (data.google_enabled) {
+      const href = '/v1/auth/google/start' + (deviceCode ? ('?device_code=' + encodeURIComponent(deviceCode)) : '');
+      slot.outerHTML = '<a class="btn btn-ghost btn-full" href="' + href + '">Google 계정으로 시작하기</a>';
+    } else {
+      slot.textContent = 'Google 로그인은 서버에 OAuth 클라이언트 설정 후 자동 활성화됩니다.';
+    }
+  } catch (_) {
+    slot.textContent = 'Google 로그인 상태를 확인할 수 없습니다.';
+  }
+})();
 document.getElementById('signup-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const msg = document.getElementById('msg');
@@ -275,6 +327,18 @@ document.getElementById('signup-form').addEventListener('submit', async (e) => {
     const data = await res.json();
     localStorage.setItem('strokespan_token', data.token);
     if (data.refresh_token) localStorage.setItem('strokespan_refresh', data.refresh_token);
+    if (deviceCode) {
+      const ap = await fetch('/v1/auth/browser/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + data.token },
+        body: JSON.stringify({ device_code: deviceCode })
+      });
+      if (ap.ok) {
+        msg.textContent = '가입 및 앱 인증이 완료되었습니다! 이제 StrokeSpan 앱으로 돌아가세요.';
+        msg.className = 'msg ok';
+        return;
+      }
+    }
     window.location.href = '/account';
   } catch (err) {
     msg.textContent = '서버 연결에 실패했습니다.';

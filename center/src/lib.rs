@@ -1,3 +1,4 @@
+mod oauth;
 pub mod releases;
 mod web_auth;
 
@@ -17,7 +18,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use pencil_display::authorization::{Authority, unix_time};
+use pencil_display::authorization::Authority;
+pub(crate) use pencil_display::authorization::unix_time;
 use ring::{
     digest::{SHA256, digest},
     rand::{SecureRandom, SystemRandom},
@@ -34,7 +36,7 @@ pub struct Center {
 }
 
 #[derive(Debug)]
-struct Failure(StatusCode);
+pub(crate) struct Failure(pub(crate) StatusCode);
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         (
@@ -44,7 +46,7 @@ impl IntoResponse for Failure {
             .into_response()
     }
 }
-type Api<T> = std::result::Result<Json<T>, Failure>;
+pub(crate) type Api<T> = std::result::Result<Json<T>, Failure>;
 
 #[derive(Deserialize, Serialize)]
 pub struct Credentials {
@@ -189,6 +191,24 @@ impl Center {
                 provider TEXT NOT NULL DEFAULT 'password',
                 created_at INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS oauth_identities(
+                provider TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                email TEXT NOT NULL,
+                PRIMARY KEY(provider, subject)
+            );
+            CREATE TABLE IF NOT EXISTS oauth_states(
+                state TEXT PRIMARY KEY,
+                device_code TEXT,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS device_auth_requests(
+                code TEXT PRIMARY KEY,
+                secret_hash TEXT NOT NULL,
+                user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+                expires_at INTEGER NOT NULL
+            );
             DELETE FROM refresh_grace WHERE hash NOT IN (SELECT hash FROM refresh);")?;
         Ok(Arc::new(Self {
             db: Mutex::new(db),
@@ -303,6 +323,12 @@ impl Center {
             .route("/v1/auth/refresh", post(refresh))
             .route("/v1/auth/me", get(me))
             .route("/v1/auth/password", post(change_password))
+            .route("/v1/auth/providers", get(oauth::providers))
+            .route("/v1/auth/google/start", get(oauth::google_start))
+            .route("/v1/auth/google/callback", get(oauth::google_callback))
+            .route("/v1/auth/browser/start", post(oauth::browser_start))
+            .route("/v1/auth/browser/approve", post(oauth::browser_approve))
+            .route("/v1/auth/browser/exchange", post(oauth::browser_exchange))
             .route("/v1/admin/overview", get(admin_overview))
             .route("/v1/admin/users/{id}/role", post(admin_set_role))
             .route("/v1/admin/users/{id}", delete(admin_delete_user))
@@ -337,11 +363,13 @@ impl Center {
         Ok(())
     }
 
-    fn connection(&self) -> std::result::Result<std::sync::MutexGuard<'_, Connection>, Failure> {
+    pub(crate) fn connection(
+        &self,
+    ) -> std::result::Result<std::sync::MutexGuard<'_, Connection>, Failure> {
         self.db.lock().map_err(|_| internal("database lock"))
     }
 
-    fn owner(&self, headers: &HeaderMap) -> std::result::Result<String, Failure> {
+    pub(crate) fn owner(&self, headers: &HeaderMap) -> std::result::Result<String, Failure> {
         let token = bearer(headers).ok_or(Failure(StatusCode::UNAUTHORIZED))?;
         self.connection()?
             .query_row(
@@ -1037,7 +1065,7 @@ fn register_sync(
     }))
 }
 
-fn insert_refresh(
+pub(crate) fn insert_refresh(
     tx: &Connection,
     owner: &str,
     token: &str,
@@ -1343,7 +1371,9 @@ async fn revoke(
     .await
 }
 
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Api<T> + Send + 'static) -> Api<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Api<T> + Send + 'static,
+) -> Api<T> {
     tokio::task::spawn_blocking(work).await.map_err(|err| {
         internal(if err.is_panic() {
             "request worker panic"
@@ -1371,7 +1401,7 @@ impl From<rusqlite::Error> for Failure {
 }
 
 #[track_caller]
-fn internal(category: &'static str) -> Failure {
+pub(crate) fn internal(category: &'static str) -> Failure {
     eprintln!(
         "center: {category} failed at {}",
         std::panic::Location::caller()
@@ -1385,14 +1415,14 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .ok()?
         .strip_prefix("Bearer ")
 }
-fn hash(value: &str) -> String {
+pub(crate) fn hash(value: &str) -> String {
     digest(&SHA256, value.as_bytes())
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -1409,7 +1439,7 @@ fn random_code() -> String {
         }
     }
 }
-fn password_hash(password: &str) -> Result<String> {
+pub(crate) fn password_hash(password: &str) -> Result<String> {
     ensure!(
         (8..=1024).contains(&password.len()),
         "password must have 8..1024 UTF-8 bytes"
@@ -1422,7 +1452,7 @@ fn password_hash(password: &str) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("hash password"))
 }
 
-fn normalize_account(email: &str) -> Result<String> {
+pub(crate) fn normalize_account(email: &str) -> Result<String> {
     let email = email.trim().to_ascii_lowercase();
     ensure!(
         !email.is_empty() && email.len() <= 254 && !email.chars().any(char::is_whitespace),

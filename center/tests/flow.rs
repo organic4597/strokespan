@@ -1855,3 +1855,87 @@ async fn signup_account_password_change_and_admin_console_flow() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn browser_device_auth_and_providers_flow() {
+    let dir = std::env::temp_dir().join(format!("strokespan-oauth-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = strokespan_center::load_key(&dir.join("key")).unwrap();
+    let center = Center::open(&dir.join("db.sqlite"), &key).unwrap();
+    center.add_user("oauth@example.com", "password123").unwrap();
+
+    // 1. Providers endpoint works when Google env vars are not set
+    let (status, prov) = call(&center, "GET", "/v1/auth/providers", None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(prov["google_enabled"], false);
+
+    // 2. App starts browser device auth flow
+    let (status, started) =
+        call(&center, "POST", "/v1/auth/browser/start", None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let poll_id = started["poll_id"].as_str().unwrap().to_string();
+    let poll_secret = started["poll_secret"].as_str().unwrap().to_string();
+    assert!(started["auth_url"].as_str().unwrap().contains(&poll_id));
+
+    // 3. Exchange before approval -> 202 ACCEPTED (pending)
+    let (status, pending) = call(
+        &center,
+        "POST",
+        "/v1/auth/browser/exchange",
+        None,
+        json!({ "poll_id": poll_id, "poll_secret": poll_secret }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(pending["status"], "pending");
+
+    // 4. User logs in and approves device_code
+    let (status, login) = call(
+        &center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({ "email": "oauth@example.com", "password": "password123" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let user_token = login["token"].as_str().unwrap().to_string();
+
+    let (status, _) = call(
+        &center,
+        "POST",
+        "/v1/auth/browser/approve",
+        Some(&user_token),
+        json!({ "device_code": poll_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 5. Exchange after approval -> 200 OK with token + refresh_token + email
+    let (status, approved) = call(
+        &center,
+        "POST",
+        "/v1/auth/browser/exchange",
+        None,
+        json!({ "poll_id": poll_id, "poll_secret": poll_secret }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["email"], "oauth@example.com");
+    assert!(approved["token"].as_str().is_some());
+    assert!(approved["refresh_token"].as_str().is_some());
+
+    // 6. Replay exchange is rejected (one-time consume)
+    let (status, _) = call(
+        &center,
+        "POST",
+        "/v1/auth/browser/exchange",
+        None,
+        json!({ "poll_id": poll_id, "poll_secret": poll_secret }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -119,13 +119,50 @@ const CLIENT_ARTIFACTS: &[KnownArtifact] = &[
 
 const CHECKSUM_FILENAME: &str = "SHA256SUMS.txt";
 
+const DESKTOP_ICON_PNG: &[u8] = include_bytes!("../../assets/desktop-icon.png");
+const IPAD_ICON_PNG: &[u8] = include_bytes!("../../assets/ipad-icon.png");
+const HERO_BANNER_JPG: &[u8] = include_bytes!("../../assets/github-banner.jpg");
+
 pub fn router(catalog: ReleaseCatalog) -> Router {
     Router::new()
         .route("/", get(release_page))
         .route("/releases", get(release_page))
         .route("/api/releases/latest", get(release_manifest_json))
         .route("/downloads/{file}", get(download_artifact))
+        .route("/assets/icon.png", get(serve_desktop_icon))
+        .route("/assets/ipad-icon.png", get(serve_ipad_icon))
+        .route("/assets/hero-banner.jpg", get(serve_hero_banner))
         .with_state(catalog)
+}
+
+async fn serve_desktop_icon() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        DESKTOP_ICON_PNG,
+    )
+}
+
+async fn serve_ipad_icon() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        IPAD_ICON_PNG,
+    )
+}
+
+async fn serve_hero_banner() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        HERO_BANNER_JPG,
+    )
 }
 
 impl ReleaseCatalog {
@@ -428,10 +465,15 @@ async fn release_page(
         let desc = escape_html(asset.description);
         let filename = escape_html(asset.filename);
         let url = escape_html(&asset.download_url);
+        let icon_src = if asset.id == "ipad-ipa" {
+            "/assets/ipad-icon.png"
+        } else {
+            "/assets/icon.png"
+        };
 
         let meta_line = match (&asset.size_human, &asset.sha256) {
             (Some(size), Some(sha)) => format!(
-                r#"<div class="meta"><span>용량 <strong>{}</strong></span><span class="hash" title="{}">SHA-256: <code>{}</code></span></div>"#,
+                r#"<div class="meta"><span class="meta-size">용량 <strong>{}</strong></span><span class="hash" title="{}">SHA-256 <code>{}</code></span></div>"#,
                 escape_html(size),
                 escape_html(sha),
                 escape_html(sha),
@@ -444,7 +486,7 @@ async fn release_page(
 
         let mut actions = if asset.available {
             format!(
-                r#"<a class="btn primary" href="{url}" download="{filename}">다운로드 ({filename})</a>"#
+                r#"<a class="btn primary" href="{url}" download="{filename}">다운로드 · {filename}</a>"#
             )
         } else {
             r#"<span class="btn disabled">준비 중</span>"#.to_owned()
@@ -460,7 +502,10 @@ async fn release_page(
         cards_html.push_str(&format!(
             r#"<article class="card">
   <div class="card-top">
-    <span class="badge">{badge}</span>
+    <div class="card-head">
+      <img class="card-icon" src="{icon_src}" alt="{title}" width="44" height="44">
+      <span class="badge">{badge}</span>
+    </div>
     <h2>{title}</h2>
     <p>{desc}</p>
   </div>
@@ -490,359 +535,591 @@ async fn release_page(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
-  <title>StrokeSpan 릴리즈 및 다운로드 ({version})</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1024 1024'%3E%3Cpath fill='%23f5edda' d='M0 0h1024v1024H0z'/%3E%3Cpath fill='none' stroke='%233f372c' stroke-linecap='round' stroke-width='44' d='M793 544c-18 116-132 197-285 197-166 0-286-105-286-230 0-130 123-230 290-230 115 0 214 49 258 120'/%3E%3Cpath fill='%23211e19' d='M139 580c61-42 128-39 202-13 74 26 139 27 198-17 54-41 90-91 152-108 75-22 138-5 199 25-73-12-122 0-170 28-57 33-93 93-157 124-74 36-146 22-238-18-63-27-122-34-186-21z'/%3E%3C/svg%3E">
+  <title>StrokeSpan · {version}</title>
+  <link rel="icon" type="image/png" href="/assets/icon.png">
+  <link rel="apple-touch-icon" href="/assets/ipad-icon.png">
   <style>
     :root {{
-      --bg: #f5edda;
-      --surface: #fffdf8;
-      --ink: #211e19;
-      --muted: #5f5648;
-      --line: #ded3bc;
-      --accent: #211e19;
-      --accent-fg: #faf6ec;
-      --ok-bg: #e4f2e8;
-      --ok-fg: #1b653a;
-      --code-bg: #efe7d4;
+      --bg: #f4f6fa;
+      --bg-subtle: #edf1f8;
+      --surface: #ffffff;
+      --surface-glass: rgba(255, 255, 255, 0.82);
+      --ink: #0f172a;
+      --ink-soft: #334155;
+      --muted: #64748b;
+      --line: #dde3ee;
+      --line-strong: #cbd5e1;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --stroke-grad: linear-gradient(90deg, #38bdf8 0%, #4f7cff 52%, #8b5cf6 100%);
+      --code-bg: #f1f5f9;
+      --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 28px -14px rgba(15, 23, 42, 0.1);
+      --shadow-hero: 0 2px 4px rgba(15, 23, 42, 0.04), 0 24px 48px -20px rgba(37, 99, 235, 0.16);
     }}
     * {{ box-sizing: border-box; }}
+    html {{ scroll-behavior: smooth; }}
     body {{
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Segoe UI", sans-serif;
-      background: var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+      background:
+        radial-gradient(900px 420px at 82% -8%, rgba(56, 189, 248, 0.12), transparent 62%),
+        radial-gradient(720px 380px at 14% 4%, rgba(139, 92, 246, 0.08), transparent 60%),
+        var(--bg);
       color: var(--ink);
       line-height: 1.55;
       -webkit-font-smoothing: antialiased;
     }}
-    .wrap {{
-      max-width: 980px;
-      margin: 0 auto;
-      padding: 36px 20px 56px;
-    }}
-    header {{
-      display: flex;
-      flex-direction: column;
-      gap: 16px;
-      padding-bottom: 26px;
-      border-bottom: 1px solid var(--line);
-    }}
-    .brand {{
-      display: flex;
-      align-items: center;
-      gap: 16px;
-    }}
-    .brand svg {{
-      width: 56px;
-      height: 56px;
-      border-radius: 14px;
-      box-shadow: 0 2px 8px rgba(33, 30, 25, 0.12);
-      flex-shrink: 0;
-    }}
-    h1 {{
-      margin: 0;
-      font-size: 1.85rem;
-      letter-spacing: -0.02em;
-    }}
-    .pills {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      align-items: center;
-    }}
-    .pill {{
-      display: inline-flex;
-      align-items: center;
-      padding: 4px 11px;
-      border-radius: 999px;
-      font-size: 0.82rem;
-      font-weight: 600;
-      background: var(--code-bg);
-      color: var(--ink);
-    }}
-    .pill.ok {{
-      background: var(--ok-bg);
-      color: var(--ok-fg);
-    }}
-    .pill.muted {{
-      color: var(--muted);
-      font-weight: 500;
-    }}
-    .lead {{
-      margin: 0;
-      color: var(--muted);
-      font-size: 0.98rem;
-      max-width: 760px;
-    }}
-    .grid {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-      gap: 16px;
-      margin-top: 26px;
-    }}
-    .card {{
-      background: var(--surface);
-      border: 1px solid var(--line);
-      border-radius: 16px;
-      padding: 20px;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      gap: 16px;
-    }}
-    .badge {{
-      display: inline-block;
-      font-size: 0.76rem;
-      font-weight: 600;
-      color: var(--muted);
-      background: var(--code-bg);
-      padding: 3px 9px;
-      border-radius: 6px;
-      margin-bottom: 8px;
-    }}
-    .card h2 {{
-      margin: 0 0 6px;
-      font-size: 1.15rem;
-    }}
-    .card p {{
-      margin: 0;
-      color: var(--muted);
-      font-size: 0.9rem;
-    }}
-    .meta {{
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      font-size: 0.8rem;
-      color: var(--muted);
-      padding-top: 10px;
-      border-top: 1px dashed var(--line);
-    }}
-    .hash {{
-      overflow-wrap: anywhere;
-    }}
-    .hash code {{
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.75rem;
-      background: var(--code-bg);
-      padding: 1px 5px;
-      border-radius: 4px;
-      user-select: all;
-    }}
-    .actions {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-top: 12px;
-    }}
-    .btn {{
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 42px;
-      padding: 9px 15px;
-      border-radius: 10px;
-      font-size: 0.9rem;
-      font-weight: 600;
-      text-decoration: none;
-      transition: opacity 0.15s ease;
-    }}
-    .btn:hover {{ opacity: 0.88; }}
-    .btn.primary {{
-      background: var(--accent);
-      color: var(--accent-fg);
-    }}
-    .btn.secondary {{
-      background: var(--code-bg);
-      color: var(--ink);
-      border: 1px solid var(--line);
-    }}
-    .btn.disabled {{
-      background: var(--code-bg);
-      color: var(--muted);
-      cursor: not-allowed;
-    }}
-    .guide {{
-      margin-top: 28px;
-      background: var(--surface);
-      border: 1px solid var(--line);
-      border-radius: 16px;
-      padding: 22px;
-    }}
-    .guide h3 {{
-      margin: 0 0 12px;
-      font-size: 1.08rem;
-    }}
-    .guide ol {{
-      margin: 0;
-      padding-left: 20px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      font-size: 0.92rem;
-    }}
-    pre {{
-      margin: 8px 0 0;
-      padding: 12px 14px;
-      background: var(--code-bg);
-      border-radius: 10px;
-      overflow-x: auto;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.82rem;
-      line-height: 1.45;
-    }}
-    footer {{
-      margin-top: 28px;
-      font-size: 0.83rem;
-      color: var(--muted);
-      text-align: center;
-    }}
-    footer a {{
-      color: var(--ink);
-    }}
     .topbar {{
-      background: var(--surface);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--surface-glass);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
       border-bottom: 1px solid var(--line);
-      padding: 13px 24px;
+    }}
+    .topbar-inner {{
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 12px 24px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 16px;
     }}
     .topbar-brand {{
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
       font-weight: 700;
-      font-size: 1.05rem;
+      font-size: 1.02rem;
+      letter-spacing: -0.02em;
       color: var(--ink);
       text-decoration: none;
+    }}
+    .topbar-brand img {{
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
     }}
     .topbar-nav {{
       display: flex;
       align-items: center;
-      gap: 14px;
+      gap: 16px;
       font-size: 0.9rem;
     }}
     .topbar-nav a {{
       color: var(--muted);
       text-decoration: none;
       font-weight: 600;
+      transition: color 0.15s ease;
     }}
     .topbar-nav a:hover, .topbar-nav a.active {{
       color: var(--ink);
+    }}
+    .topbar-nav a.nav-cta {{
+      background: var(--ink);
+      color: #ffffff;
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 0.84rem;
+    }}
+    .topbar-nav a.nav-cta:hover {{
+      background: #1e293b;
+      color: #ffffff;
+    }}
+    .wrap {{
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 40px 24px 72px;
+    }}
+    .hero {{
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+      gap: 36px;
+      align-items: center;
+      padding: 12px 0 44px;
+    }}
+    .eyebrow-row {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 16px;
+    }}
+    .pill {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--ink-soft);
+    }}
+    .pill.version {{
+      background: var(--accent-soft);
+      border-color: #bfdbfe;
+      color: var(--accent);
+    }}
+    .dot {{
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--stroke-grad);
+    }}
+    h1 {{
+      margin: 0 0 14px;
+      font-size: clamp(1.95rem, 3.2vw, 2.7rem);
+      line-height: 1.16;
+      letter-spacing: -0.035em;
+      color: var(--ink);
+    }}
+    .hero-sub {{
+      margin: 0 0 22px;
+      font-size: 1rem;
+      color: var(--ink-soft);
+      max-width: 52ch;
     }}
     .hero-actions {{
       display: flex;
       flex-wrap: wrap;
       gap: 10px;
-      margin-top: 4px;
+      margin-bottom: 22px;
+    }}
+    .btn {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 11px 18px;
+      border-radius: 11px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.92rem;
+      border: 1px solid transparent;
+      transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+      cursor: pointer;
+    }}
+    .btn.primary {{
+      background: var(--accent);
+      color: #ffffff;
+      box-shadow: 0 1px 2px rgba(37, 99, 235, 0.2), 0 8px 18px -8px rgba(37, 99, 235, 0.55);
+    }}
+    .btn.primary:hover {{
+      background: var(--accent-hover);
+      transform: translateY(-1px);
+    }}
+    .btn.secondary {{
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--line-strong);
+    }}
+    .btn.secondary:hover {{
+      background: var(--bg-subtle);
+      border-color: #94a3b8;
+    }}
+    .btn.disabled {{
+      background: var(--bg-subtle);
+      color: var(--muted);
+      border-color: var(--line);
+      cursor: not-allowed;
+    }}
+    .spec-strip {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 0.83rem;
+      color: var(--muted);
+      font-weight: 500;
+    }}
+    .spec-strip span {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }}
+    .spec-strip span::before {{
+      content: "";
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: #4f7cff;
+    }}
+    .showcase {{
+      position: relative;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 22px;
+      padding: 12px;
+      box-shadow: var(--shadow-hero);
+      overflow: hidden;
+    }}
+    .showcase::before {{
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 3px;
+      background: var(--stroke-grad);
+    }}
+    .showcase img {{
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: 14px;
+      border: 1px solid rgba(15, 23, 42, 0.06);
+    }}
+    .showcase-bar {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 6px 2px;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }}
+    .showcase-bar strong {{
+      color: var(--ink);
+      font-weight: 600;
+    }}
+    .section-head {{
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin: 18px 0 18px;
+      padding-top: 28px;
+      border-top: 1px solid var(--line);
+    }}
+    .section-head h2 {{
+      margin: 0;
+      font-size: 1.32rem;
+      letter-spacing: -0.025em;
+    }}
+    .section-head p {{
+      margin: 4px 0 0;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }}
+    .grid {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }}
+    .card {{
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 18px;
+      box-shadow: var(--shadow-card);
+      transition: border-color 0.16s ease, transform 0.16s ease;
+    }}
+    .card:hover {{
+      border-color: #bfdbfe;
+      transform: translateY(-2px);
+    }}
+    .card-head {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }}
+    .card-icon {{
+      width: 44px;
+      height: 44px;
+      border-radius: 11px;
+      border: 1px solid var(--line);
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+    }}
+    .badge {{
+      display: inline-block;
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--ink-soft);
+      background: var(--bg-subtle);
+      border: 1px solid var(--line);
+      padding: 4px 10px;
+      border-radius: 999px;
+    }}
+    .card h2 {{
+      margin: 0 0 6px;
+      font-size: 1.12rem;
+      letter-spacing: -0.02em;
+    }}
+    .card p {{
+      margin: 0;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }}
+    .meta {{
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      padding: 10px 12px;
+      border-radius: 11px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      margin-bottom: 12px;
+      font-variant-numeric: tabular-nums;
+    }}
+    .meta-size strong {{ color: var(--ink); }}
+    .hash {{
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }}
+    code {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      background: var(--code-bg);
+      padding: 1px 5px;
+      border-radius: 5px;
+      color: var(--ink-soft);
+    }}
+    .actions {{
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }}
+    .actions .btn {{
+      width: 100%;
+      padding: 10px 14px;
+      font-size: 0.87rem;
     }}
     .features {{
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 12px;
-      margin: 22px 0 6px;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 8px;
     }}
     .feat {{
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 12px;
-      padding: 15px 16px;
+      border-radius: 16px;
+      padding: 18px;
+      box-shadow: var(--shadow-card);
+    }}
+    .feat-num {{
+      display: inline-block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 2px 8px;
+      border-radius: 999px;
+      margin-bottom: 10px;
     }}
     .feat strong {{
       display: block;
-      font-size: 0.95rem;
-      margin-bottom: 4px;
+      font-size: 0.96rem;
+      margin-bottom: 6px;
+      letter-spacing: -0.015em;
     }}
     .feat p {{
       margin: 0;
       font-size: 0.84rem;
       color: var(--muted);
+      line-height: 1.5;
+    }}
+    .guide {{
+      margin-top: 28px;
+      padding: 24px;
+      border-radius: 18px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow-card);
+    }}
+    .guide h3 {{
+      margin: 0 0 14px;
+      font-size: 1.05rem;
+      letter-spacing: -0.02em;
+    }}
+    .steps {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }}
+    .steps li {{
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 13px;
+      padding: 14px;
+      font-size: 0.85rem;
+      color: var(--ink-soft);
+    }}
+    .steps li strong {{
+      display: block;
+      color: var(--ink);
+      margin-bottom: 5px;
+      font-size: 0.9rem;
+    }}
+    .steps a {{
+      color: var(--accent);
+      font-weight: 600;
+      text-decoration: none;
+    }}
+    .steps a:hover {{ text-decoration: underline; }}
+    footer {{
+      margin-top: 32px;
+      padding-top: 20px;
+      border-top: 1px solid var(--line);
+      font-size: 0.83rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }}
+    footer a {{ color: var(--ink-soft); text-decoration: none; font-weight: 500; }}
+    footer a:hover {{ color: var(--accent); text-decoration: underline; }}
+    @media (max-width: 960px) {{
+      .hero {{ grid-template-columns: 1fr; gap: 24px; }}
+      .grid {{ grid-template-columns: 1fr; }}
+      .features {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+      .steps {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    }}
+    @media (max-width: 600px) {{
+      .topbar-inner {{ padding: 10px 16px; }}
+      .wrap {{ padding: 24px 16px 56px; }}
+      .features, .steps {{ grid-template-columns: 1fr; }}
     }}
   </style>
 </head>
 <body>
   <div class="topbar">
-    <a class="topbar-brand" href="/">StrokeSpan</a>
-    <nav class="topbar-nav">
-      <a href="/" class="active">다운로드</a>
-      <a href="/account">내 계정</a>
-      <a href="/admin" id="top-admin" style="display:none">관리자</a>
-      <a href="/login" id="top-login">로그인</a>
-      <a href="/signup" id="top-signup">회원가입</a>
-    </nav>
+    <div class="topbar-inner">
+      <a class="topbar-brand" href="/">
+        <img src="/assets/icon.png" alt="StrokeSpan" width="30" height="30">
+        <span>StrokeSpan</span>
+      </a>
+      <nav class="topbar-nav">
+        <a href="#downloads" class="active">다운로드</a>
+        <a href="/account">내 계정</a>
+        <a href="/admin" id="top-admin" style="display:none">관리자</a>
+        <a href="/login" id="top-login">로그인</a>
+        <a href="/signup" id="top-signup" class="nav-cta">회원가입</a>
+      </nav>
+    </div>
   </div>
+
   <main class="wrap">
-    <header>
-      <div class="brand">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" aria-hidden="true">
-          <path fill="#f5edda" d="M0 0h1024v1024H0z"/>
-          <path fill="none" stroke="#3f372c" stroke-linecap="round" stroke-width="44"
-                d="M793 544c-18 116-132 197-285 197-166 0-286-105-286-230 0-130 123-230 290-230 115 0 214 49 258 120"/>
-          <path fill="#211e19"
-                d="M139 580c61-42 128-39 202-13 74 26 139 27 198-17 54-41 90-91 152-108
-                   75-22 138-5 199 25-73-12-122 0-170 28-57 33-93 93-157 124-74 36-146 22-238-18
-                   -63-27-122-34-186-21z"/>
-        </svg>
-        <div>
-          <h1>StrokeSpan</h1>
-          <div class="pills">
-            <span class="pill">{version}</span>
-            <span class="pill ok">인증서버 정상 동작 중</span>
-            {published_badge}
-          </div>
+    <section class="hero">
+      <div>
+        <div class="eyebrow-row">
+          <span class="pill version"><span class="dot"></span>{version}</span>
+          {published_badge}
+        </div>
+        <h1>iPad와 Apple Pencil을<br>PC·Mac의 실시간 펜 디스플레이로</h1>
+        <p class="hero-sub">{notes}</p>
+        <div class="hero-actions">
+          <a class="btn primary" href="/signup" id="cta-signup">계정 만들고 시작하기</a>
+          <a class="btn secondary" href="/login" id="cta-login">로그인</a>
+          <a class="btn primary" href="/account" id="cta-account" style="display:none">내 계정 및 기기 관리</a>
+          <a class="btn secondary" href="#downloads">앱 다운로드 ↓</a>
+        </div>
+        <div class="spec-strip">
+          <span>60Hz 정밀 타이머</span>
+          <span>USB V2 6자리 · Wi-Fi</span>
+          <span>WASAPI 오디오 미러링</span>
         </div>
       </div>
-      <p class="lead">{notes} 이 서버는 로그인과 일회용 연결 티켓 발급만 처리하며, 화면 영상과 Apple Pencil 입력은 데스크톱과 iPad 사이 로컬 네트워크(또는 USB 케이블)로 직접 오갑니다.</p>
-      <div class="hero-actions" id="hero-auth">
-        <a class="btn primary" href="/signup" id="cta-signup">회원가입</a>
-        <a class="btn secondary" href="/login" id="cta-login">로그인</a>
-        <a class="btn secondary" href="/account" id="cta-account" style="display:none">내 계정 및 기기 관리</a>
-      </div>
-    </header>
 
-    <section class="features" aria-label="핵심 기능">
-      <div class="feat">
-        <strong>USB V2 6자리 직결 · 자동 재연결</strong>
-        <p>X25519·HMAC-SHA256 상호 인증과 DPAPI/Keychain 영구 페어링, 유선↔무선 자동 전환을 지원합니다.</p>
-      </div>
-      <div class="feat">
-        <strong>4단계 화질 프리셋 · 60Hz 정밀 타이머</strong>
-        <p>빠름·보통·좋음·고화질(QHD 1:1 BitBlt·HALFTONE·4:4:4) 선택과 iPad 실측 FPS 표시를 제공합니다.</p>
-      </div>
-      <div class="feat">
-        <strong>PC → iPad 실시간 오디오 미러링</strong>
-        <p>별도 드라이버 없이 Windows WASAPI Loopback으로 PC 소리를 전송하고 iPad HUD에서 음소거·볼륨을 제어합니다.</p>
-      </div>
-      <div class="feat">
-        <strong>Apple Pencil Smart 모드 · 주석</strong>
-        <p>드로잉 앱 자동 감지, 두 손가락 스크롤, 팜 리젝션, iPad 로컬 PencilKit 주석 및 PNG 공유를 지원합니다.</p>
+      <div class="showcase">
+        <img src="/assets/hero-banner.jpg" alt="StrokeSpan iPad to PC/Mac Real-Time Mirroring">
+        <div class="showcase-bar">
+          <strong>1:1 저지연 스트로크 미러링</strong>
+          <span>Windows · macOS · iPadOS</span>
+        </div>
       </div>
     </section>
 
-    <section class="grid" aria-label="플랫폼별 다운로드">
-      {cards_html}
+    <section id="downloads" aria-label="플랫폼별 다운로드">
+      <div class="section-head">
+        <div>
+          <h2>플랫폼별 최신 배포본</h2>
+          <p>모든 패키지는 동일 커밋에서 CI 검증 및 SHA-256 해시 서명을 거쳐 배포됩니다.</p>
+        </div>
+      </div>
+      <div class="grid">
+        {cards_html}
+      </div>
+    </section>
+
+    <section aria-label="핵심 기능">
+      <div class="section-head">
+        <div>
+          <h2>실제 작업 흐름에 맞춘 설계</h2>
+          <p>선 연결부터 필기, 화질, 오디오까지 지연과 번거로움을 줄였습니다.</p>
+        </div>
+      </div>
+      <div class="features">
+        <div class="feat">
+          <span class="feat-num">01</span>
+          <strong>USB V2 6자리 직결 · 자동 재연결</strong>
+          <p>X25519·HMAC-SHA256 상호 인증과 DPAPI/Keychain 영구 페어링, 유선↔무선 자동 전환을 지원합니다.</p>
+        </div>
+        <div class="feat">
+          <span class="feat-num">02</span>
+          <strong>4단계 화질 프리셋 · 60Hz 타이머</strong>
+          <p>빠름·보통·좋음·고화질(QHD 1:1 BitBlt·HALFTONE·4:4:4) 선택과 iPad 실측 FPS HUD를 제공합니다.</p>
+        </div>
+        <div class="feat">
+          <span class="feat-num">03</span>
+          <strong>PC → iPad 실시간 오디오 미러링</strong>
+          <p>별도 드라이버 없이 Windows WASAPI Loopback으로 소리를 전송하고 iPad HUD에서 음소거·볼륨을 제어합니다.</p>
+        </div>
+        <div class="feat">
+          <span class="feat-num">04</span>
+          <strong>Apple Pencil Smart 모드 · 주석</strong>
+          <p>드로잉 앱 자동 감지, 두 손가락 스크롤, 팜 리젝션, iPad 로컬 PencilKit 주석 및 PNG 공유를 지원합니다.</p>
+        </div>
+      </div>
     </section>
 
     <section class="guide">
-      <h3>빠른 시작 안내 (계정 · 데스크톱 호스트 · iPad)</h3>
-      <ol>
+      <h3>4단계 빠른 시작</h3>
+      <ol class="steps">
         <li>
-          <strong>계정 생성 및 관리</strong> — <a href="/signup">회원가입</a> 또는 앱 내 가입 탭에서 계정을 만듭니다. 등록된 PC 관리와 비밀번호 변경은 <a href="/account">내 계정</a>에서 할 수 있습니다.
+          <strong>1. 계정 생성</strong>
+          <a href="/signup">회원가입</a> 또는 앱 첫 화면에서 계정을 만듭니다. 등록된 PC와 세션은 <a href="/account">내 계정</a>에 귀속됩니다.
         </li>
         <li>
-          <strong>Windows 호스트 실행</strong> — <code>strokespan-windows-x64.zip</code> 압축 해제 후 <code>pencil-display.exe</code>를 더블클릭해 실행합니다. 상단 탭에서 <strong>USB 유선(6자리 페어링)</strong>, <strong>무선(Wi-Fi)</strong>, <strong>설정(4단계 화질 프리셋 · 오디오 미러링)</strong>을 바로 제어할 수 있습니다.
+          <strong>2. Windows 호스트</strong>
+          <code>strokespan-windows-x64.zip</code> 압축 해제 후 <code>pencil-display.exe</code>를 실행해 USB·무선·화질·오디오를 제어합니다.
         </li>
         <li>
-          <strong>macOS 호스트 설치 (Apple Silicon)</strong> — <code>strokespan-macos-arm64.dmg</code>를 열어 <code>StrokeSpan.app</code>을 응용 프로그램 폴더로 복사한 뒤 실행합니다.
+          <strong>3. macOS 호스트</strong>
+          <code>strokespan-macos-arm64.dmg</code>를 열어 <code>StrokeSpan.app</code>을 응용 프로그램 폴더로 복사합니다.
         </li>
         <li>
-          <strong>iPad 앱 연결</strong> — TrollStore로 <code>StrokeSpan-iPad.ipa</code>를 설치한 뒤 최상단 <strong>USB &amp; Wi-Fi 통합 카드</strong>에서 유선 대기(6자리) 또는 계정 로그인(<code>{origin}</code>)으로 바로 연결합니다.
+          <strong>4. iPad 연결</strong>
+          TrollStore로 <code>StrokeSpan-iPad.ipa</code>를 설치한 뒤 로그인(<code>{origin}</code>)하거나 USB 케이블로 6자리 직결합니다.
         </li>
       </ol>
     </section>
 
     <footer>
-      {checksum_link}<a href="/login">로그인</a> · <a href="/signup">회원가입</a> · <a href="/account">내 계정</a> · <a href="/admin">관리자</a> · <a href="/api/releases/latest">릴리즈 JSON</a> · <a href="/healthz">서버 상태(/healthz)</a>
+      <div>{checksum_link}<a href="/api/releases/latest">JSON 매니페스트</a></div>
+      <div>로그인 센터 · <code>{origin}</code></div>
     </footer>
   </main>
+
   <script>
   (async () => {{
     const token = localStorage.getItem('strokespan_token');
