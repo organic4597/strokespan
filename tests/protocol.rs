@@ -110,3 +110,36 @@ fn smart_stroke_tracks_lifecycle_and_scroll_maps_wheel_units() {
     assert_eq!(released[0].click, Some(ClickButton::Smart));
     assert_eq!(released[0].phase, PenPhase::Up);
 }
+
+#[test]
+fn rejected_release_keeps_each_contact_available_for_cleanup() {
+    let display = DisplayRect::new(0, 0, 100, 100).unwrap();
+    let mut stroke = Stroke::default();
+    for click in [None, Some(ClickButton::Drag), Some(ClickButton::Smart)] {
+        stroke
+            .accept(
+                PenSample {
+                    click,
+                    ..sample(PenPhase::Down)
+                },
+                display,
+            )
+            .unwrap();
+        let result = stroke.try_inject(
+            PenSample {
+                click,
+                ..sample(PenPhase::Up)
+            },
+            display,
+            |_| Err("failed"),
+        );
+        assert_eq!(result.unwrap_err(), "failed");
+    }
+    let releases = stroke.release_all();
+    assert_eq!(releases.len(), 3);
+    assert!(
+        releases
+            .iter()
+            .all(|p| p.phase == PenPhase::Up && p.pressure == 0)
+    );
+}

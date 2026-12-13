@@ -47,6 +47,7 @@ impl FrameSource for TestFrameSource {
 }
 
 struct RecordingPenSink {
+    fail_at: &'static [usize],
     events: Arc<Mutex<Vec<PixelPen>>>,
     notify: Arc<Notify>,
 }
@@ -55,11 +56,16 @@ impl PenSink for RecordingPenSink {
     fn inject(&mut self, pen: PixelPen) -> Result<()> {
         self.events.lock().unwrap().push(pen);
         self.notify.notify_waiters();
+        anyhow::ensure!(
+            !self.fail_at.contains(&self.events.lock().unwrap().len()),
+            "device unavailable"
+        );
         Ok(())
     }
 }
 
 struct TestBackend {
+    fail_at: &'static [usize],
     events: Arc<Mutex<Vec<PixelPen>>>,
     notify: Arc<Notify>,
 }
@@ -67,6 +73,7 @@ struct TestBackend {
 impl TestBackend {
     fn new() -> Self {
         Self {
+            fail_at: &[],
             events: Arc::new(Mutex::new(Vec::new())),
             notify: Arc::new(Notify::new()),
         }
@@ -80,6 +87,7 @@ impl SessionBackend for TestBackend {
 
     fn open_pen(&self) -> Result<Box<dyn PenSink>> {
         Ok(Box::new(RecordingPenSink {
+            fail_at: self.fail_at,
             events: Arc::clone(&self.events),
             notify: Arc::clone(&self.notify),
         }))
@@ -588,4 +596,94 @@ fn address_change_reissues_with_same_key() {
     let second = pencil_display::session::resume_identity_tls(&identity, "127.0.0.2").unwrap();
     assert_ne!(first.fingerprint, second.fingerprint);
     assert_eq!(first.key_der, second.key_der);
+}
+
+fn inject_script(phases: &[PenPhase], fail_at: &'static [usize]) -> (Result<()>, Vec<PixelPen>) {
+    use pencil_display::protocol::PenSample;
+    let backend = Arc::new(TestBackend {
+        fail_at,
+        ..TestBackend::new()
+    });
+    let (tx, rx) = tokio::sync::mpsc::channel(phases.len());
+    for (i, &phase) in phases.iter().enumerate() {
+        tx.try_send(PenSample {
+            phase,
+            x: i as f64 / 10.0,
+            y: 0.5,
+            pressure: 0.5,
+            tilt_x: 0.,
+            tilt_y: 0.,
+            click: None,
+            scroll_y: None,
+        })
+        .unwrap();
+    }
+    drop(tx);
+    let result = pencil_display::session::inject_samples(
+        backend.clone(),
+        DisplayRect::new(0, 0, 101, 101).unwrap(),
+        rx,
+    );
+    let attempts = backend.events.lock().unwrap().clone();
+    (result, attempts)
+}
+
+#[test]
+fn failed_down_and_move_do_not_change_cleanup_contact() {
+    use PenPhase::*;
+    let (result, attempts) = inject_script(&[Down, Move, Down, Move], &[1, 3]);
+    result.unwrap();
+    assert_eq!(
+        attempts.iter().map(|p| (p.phase, p.x)).collect::<Vec<_>>(),
+        [(Down, 0), (Down, 20), (Move, 30), (Up, 20)]
+    );
+}
+
+#[test]
+fn release_retries_before_another_down_and_on_disconnect() {
+    use PenPhase::*;
+    let (result, attempts) = inject_script(&[Down, Up, Down], &[2, 5]);
+    result.unwrap();
+    assert_eq!(
+        attempts.iter().map(|p| p.phase).collect::<Vec<_>>(),
+        [Down, Up, Up, Down, Up, Up]
+    );
+}
+
+#[test]
+fn exhausted_up_retries_stop_input_and_cleanup_at_last_good_position() {
+    use PenPhase::*;
+    let (result, attempts) = inject_script(&[Down, Up, Down], &[2, 3, 4]);
+    assert!(result.is_err());
+    assert_eq!(attempts.len(), 5);
+    assert!(attempts[1..].iter().all(|p| p.phase == Up));
+    assert_eq!(attempts.last().unwrap().x, 0);
+}
+
+#[test]
+fn a_one_shot_click_is_never_replayed_as_an_up_retry() {
+    use pencil_display::protocol::{ClickButton, PenSample};
+    let backend = Arc::new(TestBackend {
+        fail_at: &[1],
+        ..TestBackend::new()
+    });
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.try_send(PenSample {
+        phase: PenPhase::Up,
+        x: 0.,
+        y: 0.,
+        pressure: 0.,
+        tilt_x: 0.,
+        tilt_y: 0.,
+        click: Some(ClickButton::Left),
+        scroll_y: None,
+    })
+    .unwrap();
+    drop(tx);
+    let _ = pencil_display::session::inject_samples(
+        backend.clone(),
+        DisplayRect::new(0, 0, 101, 101).unwrap(),
+        rx,
+    );
+    assert_eq!(backend.events.lock().unwrap().len(), 1);
 }

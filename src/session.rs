@@ -1,5 +1,5 @@
 use std::net::{SocketAddr, SocketAddrV4, TcpListener};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,6 @@ pub const SESSION_PATH: &str = "/session";
 const INPUT_LIMIT: usize = 512;
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const SLEEP_SLICE: Duration = Duration::from_millis(50);
 
 pub trait FrameSource {
     /// Returns an encoded frame, or `None` when the display has not changed.
@@ -373,6 +372,23 @@ async fn upgrade(
         })
 }
 
+// A caller may share one physical backend between independent listeners.
+struct ConnectionBackend(Arc<dyn SessionBackend>);
+
+impl SessionBackend for ConnectionBackend {
+    fn open_capture(&self, display: DisplayRect) -> Result<Box<dyn FrameSource>> {
+        self.0.open_capture(display)
+    }
+
+    fn open_pen(&self) -> Result<Box<dyn PenSink>> {
+        self.0.open_pen()
+    }
+
+    fn audio_enabled(&self) -> bool {
+        self.0.audio_enabled()
+    }
+}
+
 struct ConnectionGuard(Arc<watch::Sender<bool>>);
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
@@ -403,33 +419,38 @@ async fn stream_until(
     let display = config.display;
     let client_timeout = config.client_timeout;
     let write_timeout = config.write_timeout;
-    let pen_backend = Arc::clone(&config.backend);
+    let backend: Arc<dyn SessionBackend> = Arc::new(ConnectionBackend(config.backend));
+    let pen_backend = Arc::clone(&backend);
     let capture = tokio::task::spawn_blocking(move || {
-        capture_frames(config.backend, display, config.interval, frame_tx)
+        capture_frames(backend, display, config.interval, frame_tx)
     });
     let mut pen =
         tokio::task::spawn_blocking(move || inject_samples(pen_backend, display, input_rx));
     let (mut writer, mut reader) = socket.split();
 
-    let pen_finished = tokio::select! {
-        _ = stopping.changed() => false,
+    let started = Instant::now();
+    let mut queue_drops = 0u64;
+    let mut pen_finished = false;
+    let reason = tokio::select! {
+        _ = stopping.changed() => "stopped",
         _ = async {
             if let Some(deadline) = deadline {
                 tokio::time::sleep(Duration::from_secs(deadline.saturating_sub(unix_time()))).await;
             } else { std::future::pending::<()>().await; }
-        } => false,
+        } => "expired",
         result = &mut pen => {
             log_worker("Pen", result);
-            true
+            pen_finished = true;
+            "input_worker"
         }
-        _ = async {
+        reason = async {
             let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
             heartbeat.tick().await;
             loop {
                 let msg = tokio::select! {
                     changed = frames.changed() => {
                         if changed.is_err() {
-                            break;
+                            break "capture_worker";
                         }
                         let Some(frame) = frames.borrow_and_update().clone() else {
                             continue;
@@ -439,27 +460,36 @@ async fn stream_until(
                     Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
                     _ = heartbeat.tick() => Message::Ping(Bytes::new()),
                 };
-                if !matches!(timeout(write_timeout, writer.send(msg)).await, Ok(Ok(()))) {
-                    break;
+                match timeout(write_timeout, writer.send(msg)).await {
+                    Ok(Ok(())) => (),
+                    Ok(Err(_)) => break "write_error",
+                    Err(_) => break "write_timeout",
                 }
             }
-        } => false,
-        _ = async {
-            while let Ok(Some(Ok(message))) = timeout(client_timeout, reader.next()).await {
+        } => reason,
+        reason = async {
+            loop {
+                let message = match timeout(client_timeout, reader.next()).await {
+                    Err(_) => break "read_timeout",
+                    Ok(None) => break "eof",
+                    Ok(Some(Err(_))) => break "read_error",
+                    Ok(Some(Ok(message))) => message,
+                };
                 match message {
                     Message::Text(text) => {
                         let Ok(sample) = serde_json::from_str::<PenSample>(text.as_str()) else {
-                            break;
+                            break "invalid_json";
                         };
-                        if !queue_sample(&input, sample, display).await {
-                            break;
+                        if !queue_sample_counted(&input, sample, display, &mut queue_drops).await {
+                            break "invalid_or_stalled_input";
                         }
                     }
                     Message::Ping(_) | Message::Pong(_) => (),
-                    Message::Close(_) | Message::Binary(_) => break,
+                    Message::Close(_) => break "client_close",
+                    Message::Binary(_) => break "unexpected_binary",
                 }
             }
-        } => false,
+        } => reason,
     };
 
     drop(input);
@@ -468,13 +498,17 @@ async fn stream_until(
         log_worker("Pen", pen.await);
     }
     log_worker("Desktop capture", capture.await);
+    eprintln!(
+        "session closed reason={reason} duration_ms={} queue_drops={queue_drops}",
+        started.elapsed().as_millis()
+    );
 }
 
 fn log_worker(worker: &str, result: Result<Result<()>, tokio::task::JoinError>) {
     match result {
         Ok(Ok(())) => (),
-        Ok(Err(error)) => eprintln!("{worker}: {error:#}"),
-        Err(error) => eprintln!("{worker}: {error}"),
+        Ok(Err(_)) => eprintln!("{worker}: device error"),
+        Err(_) => eprintln!("{worker}: task failed"),
     }
 }
 
@@ -499,6 +533,33 @@ impl Drop for HighResTimerGuard {
     }
 }
 
+// Both transports give the two blocking workers clones of the same backend.
+fn input_activity(backend: &Arc<dyn SessionBackend>) -> Arc<watch::Sender<Instant>> {
+    type Entry = (Weak<dyn SessionBackend>, Weak<watch::Sender<Instant>>);
+    static ACTIVE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let mut active = ACTIVE.lock().unwrap();
+    active.retain(|(_, signal)| signal.strong_count() > 0);
+    let key = Arc::downgrade(backend);
+    for (owner, signal) in active.iter() {
+        if owner.ptr_eq(&key)
+            && let Some(signal) = signal.upgrade()
+        {
+            return signal;
+        }
+    }
+    let signal = Arc::new(watch::channel(Instant::now()).0);
+    active.push((key, Arc::downgrade(&signal)));
+    signal
+}
+
+fn capture_interval(interval: Duration, idle: Duration) -> Duration {
+    interval.max(match idle.as_secs() {
+        0 => Duration::ZERO,
+        1..=4 => Duration::from_millis(100),
+        _ => Duration::from_millis(250),
+    })
+}
+
 pub(crate) fn capture_frames(
     backend: Arc<dyn SessionBackend>,
     display: DisplayRect,
@@ -506,34 +567,43 @@ pub(crate) fn capture_frames(
     frames: watch::Sender<Option<Bytes>>,
 ) -> Result<()> {
     let _timer_guard = HighResTimerGuard::acquire();
+    let activity = input_activity(&backend);
+    let mut wake = activity.subscribe();
     let mut capture = backend.open_capture(display)?;
-    let spin_threshold = Duration::from_millis(2);
-    let mut next_frame = Instant::now();
+    let runtime = tokio::runtime::Handle::current();
+    let mut last_change = Instant::now();
+    let mut elapsed = Duration::ZERO;
+    let mut polls = 0u64;
+    let mut encoded = 0u64;
     while !frames.is_closed() {
-        next_frame += interval;
-        if let Some(jpeg) = capture.next_jpeg()?
-            && frames.send(Some(jpeg.into())).is_err()
-        {
-            break;
-        }
-        let now = Instant::now();
-        if now >= next_frame {
-            // Frame overran budget: re-anchor deadline to avoid burst catch-up.
-            next_frame = now;
-            continue;
-        }
-        while !frames.is_closed() {
-            let remaining = next_frame.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+        let start = Instant::now();
+        let frame = capture.next_jpeg()?;
+        elapsed += start.elapsed();
+        polls += 1;
+        if let Some(jpeg) = frame {
+            last_change = Instant::now();
+            encoded += 1;
+            if frames.send(Some(jpeg.into())).is_err() {
                 break;
             }
-            if remaining > spin_threshold {
-                thread::sleep((remaining - spin_threshold).min(SLEEP_SLICE));
-            } else {
-                std::hint::spin_loop();
-            }
+        }
+        let last_input = *wake.borrow_and_update();
+        let period = capture_interval(interval, last_change.max(last_input).elapsed());
+        let remaining = period.saturating_sub(start.elapsed());
+        if !remaining.is_zero() {
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = frames.closed() => (),
+                    _ = wake.changed(), if period > interval => (),
+                    _ = tokio::time::sleep(remaining) => (),
+                }
+            });
         }
     }
+    eprintln!(
+        "capture closed polls={polls} encoded={encoded} capture_encode_us={}",
+        elapsed.as_micros()
+    );
     Ok(())
 }
 
@@ -541,6 +611,25 @@ pub(crate) async fn queue_sample(
     input: &mpsc::Sender<PenSample>,
     sample: PenSample,
     display: DisplayRect,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static USB_DROPS: AtomicU64 = AtomicU64::new(0);
+    let mut drops = 0;
+    let accepted = queue_sample_counted(input, sample, display, &mut drops).await;
+    if drops > 0 {
+        let count = USB_DROPS.fetch_add(drops, Ordering::Relaxed) + drops;
+        if count.is_power_of_two() {
+            eprintln!("USB queue_drops_process_total={count}");
+        }
+    }
+    accepted
+}
+
+async fn queue_sample_counted(
+    input: &mpsc::Sender<PenSample>,
+    sample: PenSample,
+    display: DisplayRect,
+    drops: &mut u64,
 ) -> bool {
     use crate::protocol::{ClickButton, PenPhase};
     if sample.to_pixels(display).is_none() {
@@ -552,10 +641,14 @@ pub(crate) async fn queue_sample(
     ) && sample.phase == PenPhase::Move)
         || matches!(sample.click, Some(ClickButton::Scroll))
     {
-        return matches!(
-            input.try_send(sample),
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_))
-        );
+        return match input.try_send(sample) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                *drops += 1;
+                true
+            }
+        };
     }
     matches!(
         timeout(Duration::from_secs(2), input.send(sample)).await,
@@ -581,7 +674,9 @@ async fn saturated_queue_only_skips_motion() {
     };
     assert!(queue_sample(&tx, sample, display).await);
     sample.phase = PenPhase::Move;
-    assert!(queue_sample(&tx, sample, display).await);
+    let mut drops = 0;
+    assert!(queue_sample_counted(&tx, sample, display, &mut drops).await);
+    assert_eq!(drops, 1);
     sample.phase = PenPhase::Up;
     let (queued, first) = tokio::join!(queue_sample(&tx, sample, display), rx.recv());
     assert!(queued);
@@ -594,30 +689,157 @@ pub fn inject_samples(
     display: DisplayRect,
     mut events: mpsc::Receiver<PenSample>,
 ) -> Result<()> {
+    use crate::protocol::{ClickButton, PenPhase};
+    let activity = input_activity(&backend);
     let mut device = backend.open_pen()?;
     let mut stroke = Stroke::default();
     let mut result = Ok(());
-    let mut consecutive_errors: u32 = 0;
+    let mut consecutive_errors = 0;
+    let mut dropped = 0u64;
+    let mut injected = 0u64;
     while let Some(sample) = events.blocking_recv() {
-        if let Some(pen) = stroke.accept(sample, display) {
-            match device.inject(pen) {
-                Ok(()) => {
-                    consecutive_errors = 0;
-                }
-                Err(error) => {
-                    consecutive_errors += 1;
-                    eprintln!("Pen inject transient error ({consecutive_errors}): {error:#}");
-                    if consecutive_errors >= 20 {
-                        result = Err(error);
-                        break;
-                    }
+        let release = sample.phase == PenPhase::Up
+            && matches!(
+                sample.click,
+                None | Some(ClickButton::Drag | ClickButton::Smart)
+            );
+        match stroke.try_inject(sample, display, |pen| {
+            if release {
+                retry_release(|| device.inject(pen))
+            } else {
+                device.inject(pen)
+            }
+        }) {
+            Ok(Some(_)) => {
+                injected += 1;
+                consecutive_errors = 0;
+                activity.send_replace(Instant::now());
+            }
+            Ok(None) => dropped += 1,
+            Err(error) => {
+                dropped += 1;
+                consecutive_errors += 1;
+                if release || consecutive_errors >= 20 {
+                    result = Err(error);
+                    break;
                 }
             }
         }
     }
     for pen in stroke.release_all() {
-        let release = device.inject(pen);
-        result = result.and(release);
+        result = result.and(retry_release(|| device.inject(pen)));
     }
+    eprintln!(
+        "input closed injected={injected} dropped_inputs={dropped} failed={}",
+        result.is_err()
+    );
     result
+}
+
+pub(crate) fn retry_release(mut release: impl FnMut() -> Result<()>) -> Result<()> {
+    for _ in 0..2 {
+        if release().is_ok() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    release()
+}
+
+#[cfg(test)]
+#[test]
+fn unchanged_display_backs_off_without_exceeding_configured_rate() {
+    let active = Duration::from_millis(16);
+    assert_eq!(capture_interval(active, Duration::ZERO), active);
+    assert_eq!(
+        capture_interval(active, Duration::from_secs(1)),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        capture_interval(active, Duration::from_secs(5)),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        capture_interval(Duration::from_secs(1), Duration::from_secs(5)),
+        Duration::from_secs(1)
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn idle_capture_wakes_on_successful_injection() {
+    struct Backend;
+    impl PenSink for Backend {
+        fn inject(&mut self, _: PixelPen) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl SessionBackend for Backend {
+        fn open_capture(&self, _: DisplayRect) -> Result<Box<dyn FrameSource>> {
+            unreachable!()
+        }
+        fn open_pen(&self) -> Result<Box<dyn PenSink>> {
+            Ok(Box::new(Backend))
+        }
+    }
+    let shared: Arc<dyn SessionBackend> = Arc::new(Backend);
+    let backend: Arc<dyn SessionBackend> = Arc::new(ConnectionBackend(shared.clone()));
+    let activity = input_activity(&backend);
+    let mut wake = activity.subscribe();
+    let other: Arc<dyn SessionBackend> = Arc::new(ConnectionBackend(shared));
+    let other_activity = input_activity(&other);
+    let other_wake = other_activity.subscribe();
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(
+        serde_json::from_str(
+            r#"{"phase":"down","x":0.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    drop(tx);
+    let pen = tokio::task::spawn_blocking(move || {
+        inject_samples(backend, DisplayRect::new(0, 0, 10, 10).unwrap(), rx)
+    });
+    timeout(Duration::from_secs(2), wake.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    pen.await.unwrap().unwrap();
+    assert!(!other_wake.has_changed().unwrap());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn closing_receiver_interrupts_long_capture_wait() {
+    struct Screen;
+    impl FrameSource for Screen {
+        fn next_jpeg(&mut self) -> Result<Option<Vec<u8>>> {
+            Ok(Some(vec![1]))
+        }
+    }
+    impl SessionBackend for Screen {
+        fn open_capture(&self, _: DisplayRect) -> Result<Box<dyn FrameSource>> {
+            Ok(Box::new(Screen))
+        }
+        fn open_pen(&self) -> Result<Box<dyn PenSink>> {
+            unreachable!()
+        }
+    }
+    let (tx, mut rx) = watch::channel(None);
+    let task = tokio::task::spawn_blocking(move || {
+        capture_frames(
+            Arc::new(Screen),
+            DisplayRect::new(0, 0, 10, 10).unwrap(),
+            Duration::from_secs(10),
+            tx,
+        )
+    });
+    rx.changed().await.unwrap();
+    drop(rx);
+    timeout(Duration::from_secs(1), task)
+        .await
+        .expect("capture blocked on timer")
+        .unwrap()
+        .unwrap();
 }
