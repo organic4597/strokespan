@@ -72,3 +72,18 @@
 ## 회귀와 판정
 
 드라이버 없이 기존 연결, 입력, PC→iPad 오디오와 주석을 확인한다. 동일 SHA의 3개 OS CI와 IPA 빌드 결과를 기록하고, 별도로 `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace -- --test-threads=1` 결과를 확인한다. 자동 검사와 실기기 시험은 각각 통과·실패·미검증을 기록하며, 실행하지 않은 항목은 통과로 표시하지 않는다.
+
+## 실기기 검증 기록 (2026-12-13 · v0.4.0 · 무드라이버 + VB-CABLE)
+
+- **커밋 / 릴리스**: `5ea151b` (`v0.4.0`, `iPad 0.4.0 (20)`), CI/Release Run `49115734715` (3-OS `ubuntu`/`windows`/`macos` + iPad IPA + `scripts/verify-release.py` 전부 통과), `https://strokespan.pyochang.online/` 동기화 확인(`v0.4.0`).
+- **시험 환경**: Windows x64, `NVIDIA GeForce RTX 4070 SUPER` (드라이버 `32.0.16.1088`), `DISPLAY1` 2560×1440 (8-bit SDR), `VB-Audio Virtual Cable` (`CABLE Input` / `CABLE Output`, 48kHz 2ch F32, 기본 출력 `스피커(Pebble V3)`), iPad (`0.4.0 (20)`).
+- **Windows H.264 GPU 리셋 수정 검증**:
+  - 수정 전(`v0.5.0-beta.1` @ `8ea99e3`): USB 연결 직후 `nvlddmkm` Event ID `153` (`\Device\Video3`, `GPUID: a00`) 발생 및 PC 화면 꺼짐/복구 확인.
+  - 수정 후(`5ea151b`, `bgra_copy` + `ReleaseFrame` 분리 + 4-슬롯 NV12 풀 + `LockDevice`/`Flush` + `HighResTimerGuard`): 오프라인 D3D11 VP+NVENC 벤치마크 2560×1440→1920×1080 60프레임 `164ms` (`365.9 FPS`, `in_flight=1`, `DeviceRemovedReason=0x0`), 실기기 연결 세션 동안 `nvlddmkm` `153` / `Display` `4101` 발생 **0건** 확인.
+  - 30분 연속 QHD FPS, 프레임 크기 평균/p95, 카메라 기반 화면 간 지연 중앙값/p95, RSS 최대치는 **미측정**.
+- **iPad → PC 마이크 입력 검증 (VB-CABLE WASAPI)**:
+  - `CABLE Input(VB-Audio Virtual Cable)` (`48000Hz 2ch F32`) 자동 감지 및 `MOK1` 협상 통과 (초기 `SampleFormat::U8` 선택 결함 및 iPad `Microphone.swift` 100ms 버스트 80% 패킷 손실 결함 수정 후 재검증).
+  - iPad `0.4.0 (20)`에서 설정 → `iPad microphone` → `Send microphone audio to this PC` 활성화 후 Discord 입력(`CABLE Output`) 정상 음성 수신 확인 (**통과**).
+  - 장시간 에코/음질 정량 측정 및 재연결/잠금/동의 철회 세부 시나리오는 **미검증**.
+- **0.5 커스텀 가상 드라이버 (IDD / WaveRT / VHF / MSI)**:
+  - `feat/drivers-v05` 및 `feat/streaming-v05` (`6fc7c52`) 브랜치에 보존, `v0.4.0`에서는 제외 (**미검증** 유지).
