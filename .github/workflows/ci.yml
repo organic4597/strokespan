@@ -37,6 +37,7 @@ jobs:
           security default-keychain -s "$KEYCHAIN"
           security unlock-keychain -p "ci-temp" "$KEYCHAIN"
           security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security add-generic-password -a "storage-key-v1" -s "online.pyochang.strokespan" -w "0123456789abcdef0123456789abcdef" -A "$KEYCHAIN"
       - name: Test
         run: cargo test --locked --workspace -- --test-threads=1
       - name: iPad session checks (macOS)
