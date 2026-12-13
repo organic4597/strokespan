@@ -32,7 +32,7 @@ fn default_profile_is_valid_and_uses_expected_defaults() {
     profile.validate().unwrap();
     assert_eq!(profile.center_origin, DEFAULT_CENTER_ORIGIN);
     assert_eq!(profile.listen_port, DEFAULT_LISTEN_PORT);
-    assert_eq!(profile.fps, 30);
+    assert_eq!(profile.fps, 60);
     assert_eq!(profile.max_dim, 1600);
     assert_eq!(profile.jpeg_quality, 75);
     assert!(profile.minimize_to_tray);

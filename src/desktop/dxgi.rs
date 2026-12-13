@@ -5,6 +5,7 @@
 //! parallel JPEG encoder pool. Falls back cleanly to GDI on access-lost or headless.
 
 use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -78,7 +79,7 @@ impl DxgiCapture {
                         D3D11CreateDevice(
                             &adapter,
                             D3D_DRIVER_TYPE_UNKNOWN,
-                            None,
+                            HMODULE::default(),
                             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                             Some(&feature_levels),
                             D3D11_SDK_VERSION,
