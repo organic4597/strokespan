@@ -11,7 +11,7 @@ try {
         $dir="$Stage/Drivers/$device"
         $ext=if ($device -eq 'Display') {'dll'} else {'sys'}
         signtool sign /fd SHA256 /sha1 $cert.Thumbprint "$dir/StrokeSpan$device.$ext"
-        & "$PSScriptRoot/packages/Microsoft.Windows.WDK.x64.10.0.28000.3231/c/bin/10.0.28000.0/x86/Inf2Cat.exe" "/driver:$dir" /os:10_X64 /uselocaltime
+        & "$PSScriptRoot/packages/Microsoft.Windows.WDK.x64.10.0.26100.6584/c/bin/10.0.26100.0/x86/Inf2Cat.exe" "/driver:$dir" /os:10_X64 /uselocaltime
         signtool sign /fd SHA256 /sha1 $cert.Thumbprint "$dir/StrokeSpan$device.cat"
     }
     & "$PSScriptRoot/../installer/build.ps1" -Stage $Stage

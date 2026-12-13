@@ -3,3 +3,4 @@
 *.yml text eol=lf
 *.rs text eol=lf
 *.swift text eol=lf
+*.patch text eol=lf

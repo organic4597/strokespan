@@ -13,6 +13,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/cache@v4
+        id: kits
+        with:
+          path: drivers/packages
+          key: kits-x64-${{ hashFiles('drivers/packages.config') }}
+      - name: Restore pinned Windows kits
+        if: steps.kits.outputs.cache-hit != 'true'
+        run: nuget restore drivers/packages.config -PackagesDirectory drivers/packages -NonInteractive
       - name: Build broker and x64 driver packages
         run: ./drivers/build.ps1 -Stage "$env:RUNNER_TEMP/lab"
       - uses: dtolnay/rust-toolchain@stable

@@ -4,10 +4,10 @@ $PSNativeCommandUseErrorActionPreference=$true
 $Stage=[IO.Path]::GetFullPath($Stage)
 New-Item -ItemType Directory $Stage | Out-Null
 $env:DirectoryBuildPropsPath="$PSScriptRoot\Directory.Build.props"
-$env:WindowsTargetPlatformVersion='10.0.28000.0'
+$env:WindowsTargetPlatformVersion='10.0.26100.0'
 nuget restore "$PSScriptRoot/packages.config" -PackagesDirectory "$PSScriptRoot/packages" -NonInteractive
-$wdk="$PSScriptRoot/packages/Microsoft.Windows.WDK.x64.10.0.28000.3231/c"
-$env:PATH="$wdk/tools/10.0.28000.0/x64;$wdk/bin/10.0.28000.0/x86;$env:PATH"
+$wdk="$PSScriptRoot/packages/Microsoft.Windows.WDK.x64.10.0.26100.6584/c"
+$env:PATH="$wdk/tools/10.0.26100.0/x64;$wdk/bin/10.0.26100.0/x86;$env:PATH"
 cl /std:c++17 /MT /EHsc /W4 "$PSScriptRoot/broker/broker.cpp" /Fe:"$Stage/StrokeSpanBroker.exe" advapi32.lib
 if ($LASTEXITCODE) {throw 'Broker build failed'}
 $failures=@()
