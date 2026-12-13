@@ -5,6 +5,7 @@ on:
     branches: [main, develop]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
@@ -36,10 +37,13 @@ jobs:
           "$RUNNER_TEMP/center-session-checks"
           swiftc -parse-as-library ipad/PencilDisplay/USBPairingProtocol.swift ipad/tests/USBPairingChecks.swift -o "$RUNNER_TEMP/usb-pairing-checks"
           "$RUNNER_TEMP/usb-pairing-checks"
+          swiftc -parse-as-library ipad/PencilDisplay/StreamPolicy.swift ipad/tests/StreamPolicyChecks.swift -o "$RUNNER_TEMP/stream-checks"
+          "$RUNNER_TEMP/stream-checks"
+          swiftc -parse-as-library ipad/PencilDisplay/UpdatePolicy.swift ipad/tests/UpdateChecks.swift -o "$RUNNER_TEMP/update-checks"
+          "$RUNNER_TEMP/update-checks"
 
   ipad:
-    name: iPad IPA (manual test build)
-    if: github.event_name == 'workflow_dispatch'
+    name: iPad IPA (TrollStore)
     runs-on: macos-latest
     timeout-minutes: 20
     permissions:
@@ -70,7 +74,8 @@ jobs:
           info = plistlib.loads((app / "Info.plist").read_bytes())
           assert info["CFBundleIdentifier"] == "dev.pencildisplay.ios"
           assert info["CFBundleShortVersionString"] == "0.3.0"
-          assert info["CFBundleVersion"] == "13"
+          source = plistlib.loads(pathlib.Path("ipad/PencilDisplay/Info.plist").read_bytes())
+          assert info["CFBundleVersion"] == source["CFBundleVersion"]
           assert (app / info["CFBundleExecutable"]).stat().st_size > 0
           PY
           ditto -c -k --keepParent ipa-dist/Payload ipa-dist/StrokeSpan-iPad.ipa

@@ -26,11 +26,6 @@ final class AppSettings: ObservableObject {
             syncAudio()
         }
     }
-    @Published var micMuted: Bool {
-        didSet {
-            UserDefaults.standard.set(micMuted, forKey: "settings.micMuted")
-        }
-    }
     @Published var naturalScroll: Bool {
         didSet {
             UserDefaults.standard.set(naturalScroll, forKey: "settings.naturalScroll")
@@ -49,11 +44,6 @@ final class AppSettings: ObservableObject {
             self.audioVolume = 1.0
         } else {
             self.audioVolume = max(0, min(1, defaults.float(forKey: "settings.audioVolume")))
-        }
-        if defaults.object(forKey: "settings.micMuted") == nil {
-            self.micMuted = true
-        } else {
-            self.micMuted = defaults.bool(forKey: "settings.micMuted")
         }
         if defaults.object(forKey: "settings.naturalScroll") == nil {
             self.naturalScroll = true

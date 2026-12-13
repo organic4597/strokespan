@@ -20,6 +20,8 @@ private struct DisplayScreen: View {
     @State private var showSettings = false
     @AppStorage("inputMode") private var mode: InputMode = .smart
     @State private var barCollapsed = false
+    @State private var snapshot: UIImage?
+    @State private var requestID = UUID()
     @State private var heldFrame: UIImage?
     @State private var linkText = ""
     @State private var showManualLAN = false
@@ -33,7 +35,9 @@ private struct DisplayScreen: View {
 
     var body: some View {
         Group {
-            if let frame = displayedFrame {
+            if let snapshot {
+                AnnotationCanvas(frame: snapshot) { self.snapshot = nil }
+            } else if let frame = displayedFrame {
                 stream(frame)
             } else {
                 setup
@@ -57,6 +61,7 @@ private struct DisplayScreen: View {
                 return
             }
             guard phase == .background else { return }
+            requestID = UUID()
             center.stopAutoRefresh()
             heldFrame = nil
             connection.disconnect()
@@ -65,6 +70,15 @@ private struct DisplayScreen: View {
     }
 
     // MARK: - Streaming
+
+    private var streamMetrics: String {
+        var labels = [String]()
+        if let latency = usb.active ? usb.decodeLatencyMS : connection.decodeLatencyMS {
+            labels.append("JPEG \(latency) ms")
+        }
+        if !usb.active, let rtt = connection.rttMS { labels.append("RTT \(rtt) ms") }
+        return labels.isEmpty ? mode.summary : labels.joined(separator: " · ")
+    }
 
     private func stream(_ frame: UIImage) -> some View {
         VStack(spacing: 0) {
@@ -76,7 +90,7 @@ private struct DisplayScreen: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Color.secondary.opacity(0.16), in: Capsule())
-                        Text(mode.summary)
+                        Text(streamMetrics)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -100,14 +114,11 @@ private struct DisplayScreen: View {
                     }
                     .accessibilityLabel(settings.audioMuted ? "Unmute PC audio" : "Mute PC audio")
                     Button {
-                        settings.micMuted.toggle()
+                        snapshot = frame
                     } label: {
-                        Image(systemName: settings.micMuted ? "mic.slash.fill" : "mic.fill")
-                            .font(.body)
-                            .foregroundStyle(settings.micMuted ? Color.secondary : Color.blue)
-                            .frame(width: 38, height: 44)
+                        Image(systemName: "pencil.and.outline").frame(width: 44, height: 44)
                     }
-                    .accessibilityLabel(settings.micMuted ? "Unmute microphone" : "Mute microphone")
+                    .accessibilityLabel("Annotate a local snapshot")
                     Button {
                         showSettings = true
                     } label: {
@@ -182,8 +193,8 @@ private struct DisplayScreen: View {
             }
             Text(recoveryText)
                 .font(.footnote.weight(.medium))
-            if !isConnecting && connection.hasSavedLink {
-                Button("Retry") { connection.connectSaved() }
+            if connection.canRetryCurrent {
+                Button("Retry") { connection.retryCurrent() }
                     .font(.footnote.weight(.semibold))
                     .frame(minHeight: 30)
             }
@@ -321,8 +332,8 @@ private struct DisplayScreen: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
-                if connection.hasSavedLink {
-                    Button("Retry") { connectSaved() }
+                if connection.canRetryCurrent {
+                    Button("Retry") { connection.retryCurrent() }
                         .buttonStyle(.bordered)
                         .frame(minHeight: 44)
                 }
@@ -444,6 +455,7 @@ private struct DisplayScreen: View {
                 }
             } else {
                 Button {
+                    requestID = UUID()
                     connection.disconnect()
                     heldFrame = nil
                     didAutoConnect = true
@@ -504,6 +516,8 @@ private struct DisplayScreen: View {
                     .disabled(center.busy)
 
                     Button("Sign out") {
+                        requestID = UUID()
+                        connection.disconnect()
                         Task { await center.logout() }
                     }
                     .frame(minHeight: 44)
@@ -562,11 +576,7 @@ private struct DisplayScreen: View {
                             .frame(minHeight: 44)
                             .accessibilityLabel("Desktop approval code")
                         Button("Approve & Connect") {
-                            Task {
-                                if let grant = await center.redeem() {
-                                    connectGrant(grant)
-                                }
-                            }
+                            requestGrant { await center.redeem() }
                         }
                         .buttonStyle(.borderedProminent)
                         .frame(minHeight: 44)
@@ -635,11 +645,7 @@ private struct DisplayScreen: View {
     private func hostCard(_ host: RegisteredHost) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Button {
-                Task {
-                    if let grant = await center.connectHost(host.id) {
-                        connectGrant(grant)
-                    }
-                }
+                requestGrant { await center.connectHost(host.id) }
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -722,19 +728,14 @@ private struct DisplayScreen: View {
         return "Last seen \(relative.localizedString(for: date, relativeTo: Date()))"
     }
 
-    private func connectGrant(_ grant: AuthorizedSession) {
-        let wasUsb = usb.active || usb.listening
-        heldFrame = nil
-        usb.stop()
-        if wasUsb {
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(450))
-                connection.connectAuthorized(grant) {
-                    try await center.grant(grant.host_id).link
-                }
-            }
-        } else {
-            connection.connectAuthorized(grant) {
+    private func requestGrant(_ request: @escaping @MainActor () async -> AuthorizedSession?) {
+        let id = UUID()
+        requestID = id
+        Task { @MainActor in
+            guard let grant = await request(), requestID == id, scenePhase == .active else { return }
+            heldFrame = nil
+            usb.stop()
+            connection.connectAuthorized(grant) { [center] in
                 try await center.grant(grant.host_id).link
             }
         }
@@ -743,12 +744,14 @@ private struct DisplayScreen: View {
     private func connect() {
         let text = linkText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        requestID = UUID()
         heldFrame = nil
         usb.stop()
         connection.connect(text)
     }
 
     private func connectSaved() {
+        requestID = UUID()
         heldFrame = nil
         usb.stop()
         connection.connectSaved()
@@ -779,7 +782,6 @@ private struct SettingsSheet: View {
                         Slider(value: $settings.audioVolume, in: 0...1)
                             .disabled(!settings.audioEnabled || settings.audioMuted)
                     }
-                    Toggle("Mute iPad Microphone", isOn: $settings.micMuted)
                     Text("PC system sound streams over USB and Wi-Fi via WASAPI loopback. Bundled virtual microphone driver for iPad mic → PC is designed for the next milestone.")
                         .font(.caption)
                         .foregroundStyle(.secondary)

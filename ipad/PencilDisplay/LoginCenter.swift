@@ -252,9 +252,10 @@ final class LoginCenter: ObservableObject {
             struct Asset: Decodable {
                 let id: String
                 let available: Bool
-                let install_url: String?
+                let version: String?
+                let build: Int?
             }
-            let version: String
+            let notes: String?
             let assets: [Asset]
         }
         var request = URLRequest(url: url)
@@ -263,13 +264,16 @@ final class LoginCenter: ObservableObject {
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { return }
         let currentShort = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
-        let remoteClean = manifest.version.hasPrefix("v") ? String(manifest.version.dropFirst()) : manifest.version
-        guard !remoteClean.isEmpty, remoteClean != currentShort, !remoteClean.hasPrefix(currentShort + "-") else {
+        let currentBuild = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
+        let label = UpdatePolicy.label(in: manifest.notes ?? "")
+        guard let ipa = manifest.assets.first(where: { $0.id == "ipad" && $0.available }),
+              let version = ipa.version ?? label?.0,
+              UpdatePolicy.isNewer(version, ipa.build ?? label?.1, than: currentShort, build: currentBuild) else {
             availableUpdate = nil
             return
         }
-        let ipa = manifest.assets.first(where: { $0.id == "ipad" && $0.available })
-        let installURL = ipa?.install_url.flatMap(URL.init(string:)) ?? URL(string: normalized)
-        availableUpdate = AvailableUpdate(version: manifest.version, installURL: installURL)
+        let build = (ipa.build ?? label?.1).map { " (\($0))" } ?? ""
+        let urlString = "apple-magnifier://install?url=\(normalized)/downloads/StrokeSpan-iPad.ipa"
+        availableUpdate = AvailableUpdate(version: version + build, installURL: URL(string: urlString))
     }
 }

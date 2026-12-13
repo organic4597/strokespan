@@ -9,6 +9,8 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
   build:
     name: build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -86,43 +88,41 @@ jobs:
           name: ${{ matrix.name }}
           path: ${{ matrix.archive }}
 
+  package:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Check four same-commit artifacts
+        run: |
+          set -euo pipefail
+          mkdir dist
+          (cd artifacts/ipad-test-ipa && sha256sum -c SHA256SUMS.txt && grep -Fx "Source commit: $GITHUB_SHA" BUILD-PROVENANCE.txt)
+          cp artifacts/ipad-test-ipa/StrokeSpan-iPad.ipa artifacts/linux-center-x64/*.tar.gz artifacts/windows-x64/*.zip artifacts/macos-arm64/*.dmg dist/
+          python3 scripts/verify-release.py dist
+          (cd dist && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: dist/*
+          if-no-files-found: error
   publish:
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-beta.')
-    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: package
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
-      - name: Collect release archives, carry forward verified iPad IPA, and build checksums
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          cp artifacts/*/* dist/
-          if [ ! -f dist/StrokeSpan-iPad.ipa ]; then
-            IPA_TAG=$(gh release list -R "$REPO" --limit 20 --json tagName --jq '.[].tagName' | while read -r t; do
-              if gh release view "$t" -R "$REPO" --json assets --jq '.assets[].name' | grep -qx 'StrokeSpan-iPad.ipa'; then
-                echo "$t"
-                break
-              fi
-            done)
-            if [ -n "$IPA_TAG" ]; then
-              mkdir -p prev_ipa
-              gh release download "$IPA_TAG" -R "$REPO" -p 'StrokeSpan-iPad.ipa' -p 'SHA256SUMS.txt' -D prev_ipa
-              (cd prev_ipa && grep 'StrokeSpan-iPad.ipa' SHA256SUMS.txt | sha256sum -c -)
-              cp prev_ipa/StrokeSpan-iPad.ipa dist/StrokeSpan-iPad.ipa
-            fi
-          fi
-          (cd dist && sha256sum * | sort -k2 > SHA256SUMS.txt)
+          name: verified-release
+          path: dist
+      - run: cd dist && sha256sum -c SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           fail_on_unmatched_files: true
-          draft: ${{ contains(github.ref_name, '-preview.') }}
-          prerelease: ${{ contains(github.ref_name, '-preview.') }}
           generate_release_notes: true
