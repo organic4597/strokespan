@@ -699,9 +699,76 @@ async fn release_page(
     footer a {{
       color: var(--ink);
     }}
+    .topbar {{
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+      padding: 13px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }}
+    .topbar-brand {{
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--ink);
+      text-decoration: none;
+    }}
+    .topbar-nav {{
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 0.9rem;
+    }}
+    .topbar-nav a {{
+      color: var(--muted);
+      text-decoration: none;
+      font-weight: 600;
+    }}
+    .topbar-nav a:hover, .topbar-nav a.active {{
+      color: var(--ink);
+    }}
+    .hero-actions {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 4px;
+    }}
+    .features {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin: 22px 0 6px;
+    }}
+    .feat {{
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 15px 16px;
+    }}
+    .feat strong {{
+      display: block;
+      font-size: 0.95rem;
+      margin-bottom: 4px;
+    }}
+    .feat p {{
+      margin: 0;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }}
   </style>
 </head>
 <body>
+  <div class="topbar">
+    <a class="topbar-brand" href="/">StrokeSpan</a>
+    <nav class="topbar-nav">
+      <a href="/" class="active">다운로드</a>
+      <a href="/account">내 계정</a>
+      <a href="/admin" id="top-admin" style="display:none">관리자</a>
+      <a href="/login" id="top-login">로그인</a>
+      <a href="/signup" id="top-signup">회원가입</a>
+    </nav>
+  </div>
   <main class="wrap">
     <header>
       <div class="brand">
@@ -724,25 +791,50 @@ async fn release_page(
         </div>
       </div>
       <p class="lead">{notes} 이 서버는 로그인과 일회용 연결 티켓 발급만 처리하며, 화면 영상과 Apple Pencil 입력은 데스크톱과 iPad 사이 로컬 네트워크(또는 USB 케이블)로 직접 오갑니다.</p>
+      <div class="hero-actions" id="hero-auth">
+        <a class="btn primary" href="/signup" id="cta-signup">회원가입</a>
+        <a class="btn secondary" href="/login" id="cta-login">로그인</a>
+        <a class="btn secondary" href="/account" id="cta-account" style="display:none">내 계정 및 기기 관리</a>
+      </div>
     </header>
+
+    <section class="features" aria-label="핵심 기능">
+      <div class="feat">
+        <strong>USB V2 6자리 직결 · 자동 재연결</strong>
+        <p>X25519·HMAC-SHA256 상호 인증과 DPAPI/Keychain 영구 페어링, 유선↔무선 자동 전환을 지원합니다.</p>
+      </div>
+      <div class="feat">
+        <strong>4단계 화질 프리셋 · 60Hz 정밀 타이머</strong>
+        <p>빠름·보통·좋음·고화질(QHD 1:1 BitBlt·HALFTONE·4:4:4) 선택과 iPad 실측 FPS 표시를 제공합니다.</p>
+      </div>
+      <div class="feat">
+        <strong>PC → iPad 실시간 오디오 미러링</strong>
+        <p>별도 드라이버 없이 Windows WASAPI Loopback으로 PC 소리를 전송하고 iPad HUD에서 음소거·볼륨을 제어합니다.</p>
+      </div>
+      <div class="feat">
+        <strong>Apple Pencil Smart 모드 · 주석</strong>
+        <p>드로잉 앱 자동 감지, 두 손가락 스크롤, 팜 리젝션, iPad 로컬 PencilKit 주석 및 PNG 공유를 지원합니다.</p>
+      </div>
+    </section>
 
     <section class="grid" aria-label="플랫폼별 다운로드">
       {cards_html}
     </section>
 
     <section class="guide">
-      <h3>빠른 연결 안내 (인증서버 · 데스크톱 호스트 · iPad)</h3>
+      <h3>빠른 시작 안내 (계정 · 데스크톱 호스트 · iPad)</h3>
       <ol>
         <li>
-          <strong>Windows 호스트 실행</strong> — 압축 해제 후 PC의 로컬 IPv4 주소와 모니터 번호를 지정해 실행합니다.
-          <pre>.\pencil-display.exe --listen 192.168.1.50:45902 --monitor 1 --center {origin} --email &lt;계정ID&gt; --name "작업실 PC"</pre>
+          <strong>계정 생성 및 관리</strong> — <a href="/signup">회원가입</a> 또는 앱 내 가입 탭에서 계정을 만듭니다. 등록된 PC 관리와 비밀번호 변경은 <a href="/account">내 계정</a>에서 할 수 있습니다.
         </li>
         <li>
-          <strong>macOS 호스트 설치 및 실행 (Apple Silicon)</strong> — <code>strokespan-macos-arm64.dmg</code>를 열어 <code>StrokeSpan.app</code>을 응용 프로그램 폴더로 복사한 뒤 실행합니다.
-          <pre>/Applications/StrokeSpan.app/Contents/MacOS/pencil-display --listen 192.168.1.50:45902 --monitor 1 --center {origin} --email &lt;계정ID&gt; --name "MacBook"</pre>
+          <strong>Windows 호스트 실행</strong> — <code>strokespan-windows-x64.zip</code> 압축 해제 후 <code>pencil-display.exe</code>를 더블클릭해 실행합니다. 상단 탭에서 <strong>USB 유선(6자리 페어링)</strong>, <strong>무선(Wi-Fi)</strong>, <strong>설정(4단계 화질 프리셋 · 오디오 미러링)</strong>을 바로 제어할 수 있습니다.
         </li>
         <li>
-          <strong>iPad 앱 승인 및 직접 연결</strong> — TrollStore로 <code>StrokeSpan-iPad.ipa</code> 설치 후 <em>Account login · direct local connection</em>에서 센터 주소 <code>{origin}</code>으로 로그인하고, 데스크톱에 표시된 <strong>6자리 코드</strong>를 입력하면 즉시 직접 연결됩니다.
+          <strong>macOS 호스트 설치 (Apple Silicon)</strong> — <code>strokespan-macos-arm64.dmg</code>를 열어 <code>StrokeSpan.app</code>을 응용 프로그램 폴더로 복사한 뒤 실행합니다.
+        </li>
+        <li>
+          <strong>iPad 앱 연결</strong> — TrollStore로 <code>StrokeSpan-iPad.ipa</code>를 설치한 뒤 최상단 <strong>USB &amp; Wi-Fi 통합 카드</strong>에서 유선 대기(6자리) 또는 계정 로그인(<code>{origin}</code>)으로 바로 연결합니다.
         </li>
       </ol>
     </section>
@@ -751,6 +843,23 @@ async fn release_page(
       {checksum_link}<a href="/login">로그인</a> · <a href="/signup">회원가입</a> · <a href="/account">내 계정</a> · <a href="/admin">관리자</a> · <a href="/api/releases/latest">릴리즈 JSON</a> · <a href="/healthz">서버 상태(/healthz)</a>
     </footer>
   </main>
+  <script>
+  (async () => {{
+    const token = localStorage.getItem('strokespan_token');
+    if (!token) return;
+    try {{
+      const res = await fetch('/v1/auth/me', {{ headers: {{ Authorization: 'Bearer ' + token }} }});
+      if (!res.ok) return;
+      const me = await res.json();
+      document.getElementById('top-login').style.display = 'none';
+      document.getElementById('top-signup').style.display = 'none';
+      document.getElementById('cta-login').style.display = 'none';
+      document.getElementById('cta-signup').style.display = 'none';
+      document.getElementById('cta-account').style.display = '';
+      if (me.is_admin) document.getElementById('top-admin').style.display = '';
+    }} catch (_) {{}}
+  }})();
+  </script>
 </body>
 </html>"##
     );
