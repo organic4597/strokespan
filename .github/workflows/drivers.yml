@@ -31,6 +31,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build test host and MSI
+        timeout-minutes: 20
         run: |
           cargo build --locked -p pencil-display --bin pencil-display --release
           if ($LASTEXITCODE) { throw 'Host build failed' }
