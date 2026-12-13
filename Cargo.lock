@@ -3087,6 +3087,7 @@ dependencies = [
  "axum",
  "axum-server",
  "base64 0.22.1",
+ "cc",
  "clap",
  "cpal",
  "eframe",

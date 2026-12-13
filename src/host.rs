@@ -66,6 +66,15 @@ pub(crate) struct DesktopBackend {
 }
 
 impl SessionBackend for DesktopBackend {
+    fn open_video(
+        &self,
+        display: DisplayRect,
+        codec: pencil_display::video::Codec,
+        interval: Duration,
+    ) -> Result<Box<dyn pencil_display::video::Encoder>> {
+        ensure!(!self.layered, "layered windows require GDI");
+        pencil_display::video::open(display, self.max_edge, codec, interval)
+    }
     fn open_capture(&self, display: DisplayRect) -> Result<Box<dyn FrameSource>> {
         let capture = Capture::new(display, self.max_edge, self.quality)?
             .with_layered(self.layered)

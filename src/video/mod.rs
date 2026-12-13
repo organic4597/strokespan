@@ -160,3 +160,21 @@ impl Control {
         Ok(())
     }
 }
+
+pub fn settings(width: u32, height: u32, edge: u16) -> (u32, u32, u32) {
+    let longest = width.max(height).max(1);
+    let target = u32::from(edge).min(longest);
+    let scale = |n: u32| ((u64::from(n) * u64::from(target) / u64::from(longest)) as u32) & !1;
+    let mbps = match edge {
+        ..=1280 => 6,
+        1281..=1600 => 12,
+        1601..=1920 => 20,
+        _ => 35,
+    };
+    (scale(width), scale(height), mbps * 1_000_000)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+mod native;
+#[cfg(any(windows, target_os = "macos"))]
+pub use native::open;

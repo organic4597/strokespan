@@ -45,3 +45,11 @@ fn hevc_parameter_sets_and_unknown_peers() {
     .unwrap();
     assert_eq!(bytes[4], 15);
 }
+#[test]
+fn hardware_profiles_limit_bitrate_and_even_dimensions() {
+    use pencil_display::video::settings;
+    assert_eq!(settings(2560, 1440, 1920), (1920, 1080, 20_000_000));
+    assert_eq!(settings(1440, 2560, 1280), (720, 1280, 6_000_000));
+    assert_eq!(settings(1365, 767, 1600), (1364, 766, 12_000_000));
+    assert_eq!(settings(2560, 1440, 2560), (2560, 1440, 35_000_000));
+}
