@@ -8,6 +8,7 @@ pub mod identity;
 pub mod profile;
 pub mod protocol;
 pub mod registration;
+mod scale;
 pub mod session;
 pub mod usb;
 pub mod usb_auth;

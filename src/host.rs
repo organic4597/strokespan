@@ -117,7 +117,10 @@ impl FrameSource for DesktopCapture {
     fn supports_parallel_encode(&self) -> bool {
         cfg!(windows)
     }
-    fn next_raw(&mut self, reuse: Vec<u8>) -> Result<Option<pencil_display::session::RawFrame>> {
+    fn next_raw(
+        &mut self,
+        reuse: &mut Vec<u8>,
+    ) -> Result<Option<pencil_display::session::RawFrame>> {
         self.check_topology()?;
         #[cfg(windows)]
         {

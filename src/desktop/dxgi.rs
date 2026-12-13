@@ -23,7 +23,7 @@ use windows::core::Interface;
 use crate::protocol::DisplayRect;
 
 pub enum DxgiFrame {
-    Changed,
+    Changed(u16, u16),
     Unchanged,
 }
 
@@ -99,6 +99,9 @@ impl DxgiCapture {
                     let dupl_desc = unsafe { duplication.GetDesc() };
                     let src_width = dupl_desc.ModeDesc.Width as usize;
                     let src_height = dupl_desc.ModeDesc.Height as usize;
+                    if src_width != target_w as usize || src_height != target_h as usize {
+                        bail!("rotated or resized DXGI output");
+                    }
                     if src_width == 0 || src_height == 0 {
                         bail!("DXGI output reported zero dimensions");
                     }
@@ -139,13 +142,7 @@ impl DxgiCapture {
     }
 
     /// Acquires the next changed desktop frame into `dst` (tightly packed top-down BGRA).
-    pub fn capture_into(
-        &mut self,
-        dst: &mut Vec<u8>,
-        dst_w: u16,
-        dst_h: u16,
-        high_quality_scale: bool,
-    ) -> Result<DxgiFrame> {
+    pub fn capture_into(&mut self, dst: &mut Vec<u8>) -> Result<DxgiFrame> {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         let timeout_ms = if self.has_first_frame { 0 } else { 50 };
@@ -199,80 +196,22 @@ impl DxgiCapture {
         }
         let _map_guard = MapGuard(&self.context, &self.staging);
 
-        let dst_w = usize::from(dst_w);
-        let dst_h = usize::from(dst_h);
+        let width = u16::try_from(self.src_width)?;
+        let height = u16::try_from(self.src_height)?;
         let pitch = mapped.RowPitch as usize;
-        let src_bytes = unsafe {
-            std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * self.src_height)
-        };
-
-        dst.resize(dst_w * dst_h * 4, 0);
-
-        if dst_w == self.src_width && dst_h == self.src_height {
-            let row_bytes = dst_w * 4;
-            for y in 0..dst_h {
-                let src_row = &src_bytes[y * pitch..y * pitch + row_bytes];
-                let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
-                dst_row.copy_from_slice(src_row);
-            }
-        } else if high_quality_scale {
-            // Fast 2x2 bilinear downscale for High/Ultra presets.
-            let x_ratio = ((self.src_width - 1) as u64) << 16;
-            let y_ratio = ((self.src_height - 1) as u64) << 16;
-            let x_step = x_ratio / dst_w.max(1) as u64;
-            let y_step = y_ratio / dst_h.max(1) as u64;
-            for dy in 0..dst_h {
-                let sy_fp = dy as u64 * y_step;
-                let sy0 = (sy_fp >> 16) as usize;
-                let sy1 = (sy0 + 1).min(self.src_height - 1);
-                let fy = (sy_fp & 0xFFFF) as u32;
-                let iy = 65536 - fy;
-                let row0 = sy0 * pitch;
-                let row1 = sy1 * pitch;
-                let dst_row = &mut dst[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-                for dx in 0..dst_w {
-                    let sx_fp = dx as u64 * x_step;
-                    let sx0 = (sx_fp >> 16) as usize;
-                    let sx1 = (sx0 + 1).min(self.src_width - 1);
-                    let fx = (sx_fp & 0xFFFF) as u32;
-                    let ix = 65536 - fx;
-                    let w00 = ((ix as u64 * iy as u64) >> 16) as u32;
-                    let w10 = ((fx as u64 * iy as u64) >> 16) as u32;
-                    let w01 = ((ix as u64 * fy as u64) >> 16) as u32;
-                    let w11 = ((fx as u64 * fy as u64) >> 16) as u32;
-                    let p00 = row0 + sx0 * 4;
-                    let p10 = row0 + sx1 * 4;
-                    let p01 = row1 + sx0 * 4;
-                    let p11 = row1 + sx1 * 4;
-                    let out = dx * 4;
-                    for c in 0..3 {
-                        let v = (u32::from(src_bytes[p00 + c]) * w00
-                            + u32::from(src_bytes[p10 + c]) * w10
-                            + u32::from(src_bytes[p01 + c]) * w01
-                            + u32::from(src_bytes[p11 + c]) * w11)
-                            >> 16;
-                        dst_row[out + c] = v as u8;
-                    }
-                    dst_row[out + 3] = 255;
-                }
-            }
-        } else {
-            // Ultra-fast nearest-neighbor downscale for Fast/Balanced 60 FPS presets.
-            let x_lut: Vec<usize> = (0..dst_w)
-                .map(|dx| (dx * self.src_width / dst_w) * 4)
-                .collect();
-            for dy in 0..dst_h {
-                let sy = dy * self.src_height / dst_h;
-                let src_row = &src_bytes[sy * pitch..sy * pitch + self.src_width * 4];
-                let dst_row = &mut dst[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-                for (dx, &sx) in x_lut.iter().enumerate() {
-                    let out = dx * 4;
-                    dst_row[out..out + 4].copy_from_slice(&src_row[sx..sx + 4]);
-                }
-            }
+        let row = self.src_width * 4;
+        if pitch < row || mapped.pData.is_null() {
+            bail!("invalid DXGI mapping");
         }
-
+        dst.resize(row * self.src_height, 0);
+        for (y, line) in dst.chunks_exact_mut(row).enumerate() {
+            // The mapped row padding is not part of the BGRA image.
+            let src = unsafe {
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * pitch), row)
+            };
+            line.copy_from_slice(src);
+        }
         self.has_first_frame = true;
-        Ok(DxgiFrame::Changed)
+        Ok(DxgiFrame::Changed(width, height))
     }
 }

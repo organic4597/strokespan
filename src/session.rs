@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::net::{SocketAddr, SocketAddrV4, TcpListener};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,6 +36,8 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Uncompressed top-down BGRA frame ready for parallel JPEG encoding.
 pub struct RawFrame {
     pub pixels: Vec<u8>,
+    /// Original width, height and bilinear filter when scaling is pending.
+    pub source: Option<(u16, u16, bool)>,
     pub width: u16,
     pub height: u16,
     pub quality: u8,
@@ -48,7 +50,7 @@ pub trait FrameSource {
     fn next_jpeg(&mut self) -> Result<Option<Vec<u8>>>;
     /// Optional fast path: captures raw BGRA pixels into `reuse` so the session
     /// can offload JPEG encoding across a 4-thread worker pool.
-    fn next_raw(&mut self, _reuse: Vec<u8>) -> Result<Option<RawFrame>> {
+    fn next_raw(&mut self, _reuse: &mut Vec<u8>) -> Result<Option<RawFrame>> {
         Ok(None)
     }
     fn supports_parallel_encode(&self) -> bool {
@@ -411,6 +413,15 @@ impl VideoBudget {
     fn reduction(&self) -> u8 {
         self.reduction.load(Ordering::Relaxed)
     }
+    fn record_wifi(&mut self, elapsed: Duration) {
+        if elapsed > Duration::from_millis(25) {
+            self.reduction
+                .store((self.reduction() + 5).min(20), Ordering::Relaxed);
+            self.pressure = 0;
+        } else {
+            self.record(elapsed);
+        }
+    }
     pub(crate) fn record(&mut self, elapsed: Duration) {
         self.pressure = if elapsed > self.interval {
             self.pressure.max(0) + 1
@@ -540,7 +551,7 @@ async fn stream_until(
                 };
                 let before = Instant::now();
                 match timeout(write_timeout, writer.send(msg)).await {
-                    Ok(Ok(())) => if video { budget.record(before.elapsed()); },
+                    Ok(Ok(())) => if video { budget.record_wifi(before.elapsed()); },
                     Ok(Err(_)) => break "write_error",
                     Err(_) => break "write_timeout",
                 }
@@ -633,6 +644,24 @@ struct ParallelEncoderPool {
     workers: Vec<thread::JoinHandle<()>>,
 }
 
+fn publish_jpeg(frames: &watch::Sender<Option<Bytes>>, latest: &Mutex<u64>, seq: u64, jpeg: &[u8]) {
+    // Check and publish together: an older worker can be descheduled between them.
+    let mut last = latest.lock().unwrap_or_else(|e| e.into_inner());
+    if seq > *last {
+        *last = seq;
+        let _ = frames.send(Some(Bytes::copy_from_slice(jpeg)));
+    }
+}
+
+#[test]
+fn scale_workers_cannot_rewind_display() {
+    let (tx, rx) = watch::channel(None);
+    let latest = Mutex::new(0);
+    publish_jpeg(&tx, &latest, 2, b"new");
+    publish_jpeg(&tx, &latest, 1, b"old");
+    assert_eq!(rx.borrow().as_deref(), Some(b"new".as_slice()));
+}
+
 impl ParallelEncoderPool {
     fn new(worker_count: usize, frames: watch::Sender<Option<Bytes>>) -> Self {
         let queue = Arc::new((
@@ -643,7 +672,7 @@ impl ParallelEncoderPool {
             Condvar::new(),
         ));
         let recycle: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::with_capacity(6)));
-        let latest_sent = Arc::new(AtomicU64::new(0));
+        let latest_sent = Arc::new(Mutex::new(0u64));
         let mut workers = Vec::with_capacity(worker_count);
 
         for idx in 0..worker_count {
@@ -654,6 +683,7 @@ impl ParallelEncoderPool {
             let handle = thread::Builder::new()
                 .name(format!("strokespan-enc-{idx}"))
                 .spawn(move || {
+                    let mut scaled = Vec::new();
                     let mut jpeg = Vec::with_capacity(256 * 1024);
                     loop {
                         let job = {
@@ -674,6 +704,9 @@ impl ParallelEncoderPool {
                         if frames.is_closed() {
                             break;
                         }
+                        let Some(pixels) = crate::scale::scale_bgra(&raw, &mut scaled) else {
+                            continue;
+                        };
                         jpeg.clear();
                         let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, raw.quality);
                         encoder.set_sampling_factor(if raw.chroma_444 {
@@ -682,12 +715,7 @@ impl ParallelEncoderPool {
                             jpeg_encoder::SamplingFactor::F_2_2
                         });
                         let ok = encoder
-                            .encode(
-                                &raw.pixels,
-                                raw.width,
-                                raw.height,
-                                jpeg_encoder::ColorType::Bgra,
-                            )
+                            .encode(pixels, raw.width, raw.height, jpeg_encoder::ColorType::Bgra)
                             .is_ok();
                         // Return pixel buffer to the capture thread before publishing.
                         if let Ok(mut pool) = recycle.lock()
@@ -695,8 +723,8 @@ impl ParallelEncoderPool {
                         {
                             pool.push(raw.pixels);
                         }
-                        if ok && latest_sent.fetch_max(seq, Ordering::AcqRel) < seq {
-                            let _ = frames.send(Some(Bytes::copy_from_slice(&jpeg)));
+                        if ok {
+                            publish_jpeg(&frames, &latest_sent, seq, &jpeg);
                         }
                     }
                 })
@@ -773,12 +801,15 @@ pub(crate) fn capture_frames(
     let mut polls = 0u64;
     let mut encoded = 0u64;
     let mut seq = 0u64;
+    let mut reuse = Vec::new();
     while !frames.is_closed() {
         let start = Instant::now();
         capture.reduce_quality(reduction.load(Ordering::Relaxed));
         if let Some(pool) = pool.as_ref() {
-            let buf = pool.take_buffer();
-            let raw = capture.next_raw(buf)?;
+            if reuse.capacity() == 0 {
+                reuse = pool.take_buffer();
+            }
+            let raw = capture.next_raw(&mut reuse)?;
             elapsed += start.elapsed();
             polls += 1;
             if let Some(raw) = raw {
@@ -1095,6 +1126,7 @@ async fn parallel_encoder_pool_encodes_valid_jpegs_across_workers() {
             seq,
             RawFrame {
                 pixels,
+                source: None,
                 width: 32,
                 height: 32,
                 quality: 75,
@@ -1110,4 +1142,28 @@ async fn parallel_encoder_pool_encodes_valid_jpegs_across_workers() {
     assert!(jpeg.starts_with(&[0xFF, 0xD8]));
     assert!(jpeg.ends_with(&[0xFF, 0xD9]));
     drop(pool);
+}
+
+#[test]
+fn wifi_budget_reacts_to_large_write_without_affecting_usb() {
+    let mut wifi = VideoBudget::new(Duration::from_millis(33));
+    wifi.record_wifi(Duration::from_millis(25));
+    assert_eq!(wifi.reduction(), 0);
+    wifi.record_wifi(Duration::from_millis(26));
+    assert_eq!(wifi.reduction(), 5);
+    for _ in 0..10 {
+        wifi.record_wifi(Duration::from_millis(26));
+    }
+    assert_eq!(wifi.reduction(), 20);
+    for _ in 0..20 {
+        wifi.record_wifi(Duration::from_millis(3));
+    }
+    assert_eq!(wifi.reduction(), 15);
+    let mut usb = VideoBudget::new(Duration::from_millis(16));
+    for _ in 0..2 {
+        usb.record(Duration::from_millis(26));
+    }
+    assert_eq!(usb.reduction(), 0);
+    usb.record(Duration::from_millis(26));
+    assert_eq!(usb.reduction(), 5);
 }

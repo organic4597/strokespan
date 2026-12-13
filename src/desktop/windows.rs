@@ -175,7 +175,7 @@ impl Capture {
     /// allowing `session::ParallelEncoderPool` to JPEG-encode across 4 worker threads.
     pub fn raw_if_changed(
         &mut self,
-        mut reuse: Vec<u8>,
+        reuse: &mut Vec<u8>,
     ) -> Result<Option<crate::session::RawFrame>> {
         let start = Instant::now();
         if !self.layered {
@@ -184,15 +184,17 @@ impl Capture {
                 self.next_dxgi_retry = start + Duration::from_secs(2);
             }
             if let Some(dxgi) = self.dxgi.as_mut() {
-                match dxgi.capture_into(&mut reuse, self.width, self.height, self.halftone) {
+                match dxgi.capture_into(reuse) {
                     Ok(DxgiFrame::Unchanged) => {
                         self.capture_time += start.elapsed();
                         return Ok(None);
                     }
-                    Ok(DxgiFrame::Changed) => {
+                    Ok(DxgiFrame::Changed(w, h)) => {
+                        self.has_previous = false;
                         self.capture_time += start.elapsed();
                         return Ok(Some(crate::session::RawFrame {
-                            pixels: reuse,
+                            source: Some((w, h, self.halftone)),
+                            pixels: std::mem::take(reuse),
                             width: self.width,
                             height: self.height,
                             quality: self.quality.saturating_sub(self.reduction).max(40),
@@ -258,7 +260,8 @@ impl Capture {
         reuse.copy_from_slice(pixels);
         self.capture_time += start.elapsed();
         Ok(Some(crate::session::RawFrame {
-            pixels: reuse,
+            source: None,
+            pixels: std::mem::take(reuse),
             width: self.width,
             height: self.height,
             quality: self.quality.saturating_sub(self.reduction).max(40),
