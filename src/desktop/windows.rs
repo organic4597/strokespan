@@ -8,13 +8,13 @@ use crate::protocol::{ClickButton, DisplayRect, PenPhase, PixelPen};
 use anyhow::{Context, Result, ensure};
 
 use super::Monitor;
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use windows_sys::Win32::Foundation::{CloseHandle, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW,
-    HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
-    SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, COLORONCOLOR, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC,
+    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY,
+    SelectObject, SetStretchBltMode, StretchBlt,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -139,34 +139,54 @@ impl Capture {
     pub fn jpeg_if_changed(&mut self) -> Result<Option<Vec<u8>>> {
         let (left, top) = self.rect.origin();
         let (width, height) = self.rect.size();
-        check(unsafe {
-            StretchBlt(
-                self.surface.dc.0,
-                0,
-                0,
-                i32::from(self.width),
-                i32::from(self.height),
-                self.desktop.0,
-                left,
-                top,
-                width,
-                height,
-                SRCCOPY | if self.layered { CAPTUREBLT } else { 0 },
-            )
-        })
-        .context("capture desktop")?;
+        let rop = SRCCOPY | if self.layered { CAPTUREBLT } else { 0 };
+        if i32::from(self.width) == width && i32::from(self.height) == height {
+            check(unsafe {
+                BitBlt(
+                    self.surface.dc.0,
+                    0,
+                    0,
+                    width,
+                    height,
+                    self.desktop.0,
+                    left,
+                    top,
+                    rop,
+                )
+            })
+            .context("capture desktop")?;
+        } else {
+            check(unsafe {
+                StretchBlt(
+                    self.surface.dc.0,
+                    0,
+                    0,
+                    i32::from(self.width),
+                    i32::from(self.height),
+                    self.desktop.0,
+                    left,
+                    top,
+                    width,
+                    height,
+                    rop,
+                )
+            })
+            .context("capture desktop")?;
+        }
         check(unsafe { GdiFlush() }).context("flush captured pixels")?;
 
         let byte_len = usize::from(self.width) * usize::from(self.height) * 4;
         // The selected top-down DIB owns exactly width * height BGRA pixels.
         let pixels =
             unsafe { std::slice::from_raw_parts(self.surface.bits.cast::<u8>(), byte_len) };
-        self.frame.copy_from_slice(pixels);
-        if self.has_previous && self.previous == self.frame {
+        if self.has_previous && self.previous == pixels {
             return Ok(None);
         }
-        let mut jpeg = Vec::new();
-        Encoder::new(&mut jpeg, self.quality)
+        self.frame.copy_from_slice(pixels);
+        let mut jpeg = Vec::with_capacity(192 * 1024);
+        let mut encoder = Encoder::new(&mut jpeg, self.quality);
+        encoder.set_sampling_factor(SamplingFactor::F_2_2);
+        encoder
             .encode(&self.frame, self.width, self.height, ColorType::Bgra)
             .context("encode captured desktop as JPEG")?;
         std::mem::swap(&mut self.previous, &mut self.frame);
@@ -226,8 +246,7 @@ impl CaptureSurface {
             CreateDIBSection(dc.0, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
         })?);
         let bits = non_null(bits)?;
-        check(unsafe { SetStretchBltMode(dc.0, HALFTONE) })?;
-        check(unsafe { SetBrushOrgEx(dc.0, 0, 0, null_mut()) })?;
+        check(unsafe { SetStretchBltMode(dc.0, COLORONCOLOR) })?;
         let previous_bitmap = non_null(unsafe { SelectObject(dc.0, bitmap.0) })?;
         Ok(Self {
             dc,

@@ -70,10 +70,17 @@ private struct DisplayScreen: View {
         VStack(spacing: 0) {
             if !barCollapsed {
                 HStack(spacing: 12) {
-                    Text(mode.summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 8) {
+                        Text(usb.active ? "USB · \(usb.liveFPS) fps" : "Wi-Fi · \(connection.liveFPS) fps")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.16), in: Capsule())
+                        Text(mode.summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     Spacer(minLength: 8)
                     Picker("Input mode", selection: $mode) {
                         ForEach(InputMode.allCases) { mode in
@@ -791,7 +798,7 @@ private struct SettingsSheet: View {
                     HStack {
                         Text("Version")
                         Spacer()
-                        Text("0.3.0 (Build 12)")
+                        Text("0.3.0 (Build 13)")
                             .foregroundStyle(.secondary)
                     }
                 }

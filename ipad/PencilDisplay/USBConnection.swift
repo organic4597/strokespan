@@ -85,6 +85,7 @@ final class USBConnection: ObservableObject {
     @Published private(set) var status = "USB is off."
     @Published private(set) var frame: UIImage?
     @Published private(set) var active = false
+    @Published private(set) var liveFPS: Int = 0
 
     private let store = USBPairingStore()
     private let pairingServer = USBPairingServer()
@@ -96,6 +97,8 @@ final class USBConnection: ObservableObject {
     private let queue = DispatchQueue(label: "StrokeSpan.usb")
     private var pending: [PenSample] = []
     private var writing = false
+    private var fpsFrameCount = 0
+    private var fpsWindowStart: TimeInterval = 0
 
     init() {
         refreshPairings()
@@ -216,6 +219,7 @@ final class USBConnection: ObservableObject {
                     }
                     if self.peer === connection {
                         self.peer = nil; self.frame = nil; self.active = false
+                        self.liveFPS = 0; self.fpsFrameCount = 0; self.fpsWindowStart = 0
                         self.pending.removeAll(); self.writing = false
                         self.status = "USB disconnected. Reconnect the cable or choose 바로 연결 in Windows."
                         UIApplication.shared.isIdleTimerDisabled = false
@@ -338,6 +342,7 @@ final class USBConnection: ObservableObject {
             Task { @MainActor in
                 guard self.peer === connection else { return }
                 self.frame = image
+                self.recordFrameFPS()
             }
         }
     }
@@ -401,12 +406,29 @@ final class USBConnection: ObservableObject {
     func stop() {
         stopListener()
         peer?.cancel(); peer = nil; frame = nil; active = false
+        liveFPS = 0; fpsFrameCount = 0; fpsWindowStart = 0
         pending.removeAll(); writing = false
         pairingServer.clearCode()
         code = ""; codeExpiresAt = nil; listening = false
         status = "USB is off."
         UIApplication.shared.isIdleTimerDisabled = false
         AudioMirrorPlayer.shared.stop()
+    }
+
+    private func recordFrameFPS() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if fpsWindowStart == 0 {
+            fpsWindowStart = now
+            fpsFrameCount = 1
+            return
+        }
+        fpsFrameCount += 1
+        let elapsed = now - fpsWindowStart
+        if elapsed >= 1.0 {
+            liveFPS = Int((Double(fpsFrameCount) / elapsed).rounded())
+            fpsFrameCount = 0
+            fpsWindowStart = now
+        }
     }
 
     private func stopListener() {

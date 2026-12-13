@@ -478,25 +478,60 @@ fn log_worker(worker: &str, result: Result<Result<()>, tokio::task::JoinError>) 
     }
 }
 
+struct HighResTimerGuard;
+
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::Media::timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::Media::timeEndPeriod(1);
+        }
+    }
+}
+
 pub(crate) fn capture_frames(
     backend: Arc<dyn SessionBackend>,
     display: DisplayRect,
     interval: Duration,
     frames: watch::Sender<Option<Bytes>>,
 ) -> Result<()> {
+    let _timer_guard = HighResTimerGuard::acquire();
     let mut capture = backend.open_capture(display)?;
+    let spin_threshold = Duration::from_millis(2);
+    let mut next_frame = Instant::now();
     while !frames.is_closed() {
-        let start = Instant::now();
+        next_frame += interval;
         if let Some(jpeg) = capture.next_jpeg()?
             && frames.send(Some(jpeg.into())).is_err()
         {
             break;
         }
-        let mut remaining = interval.saturating_sub(start.elapsed());
-        while !remaining.is_zero() && !frames.is_closed() {
-            let slice = remaining.min(SLEEP_SLICE);
-            thread::sleep(slice);
-            remaining = remaining.saturating_sub(slice);
+        let now = Instant::now();
+        if now >= next_frame {
+            // Frame overran budget: re-anchor deadline to avoid burst catch-up.
+            next_frame = now;
+            continue;
+        }
+        while !frames.is_closed() {
+            let remaining = next_frame.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if remaining > spin_threshold {
+                thread::sleep((remaining - spin_threshold).min(SLEEP_SLICE));
+            } else {
+                std::hint::spin_loop();
+            }
         }
     }
     Ok(())

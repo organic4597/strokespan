@@ -79,6 +79,7 @@ final class DisplayConnection: ObservableObject {
 
     @Published private(set) var status = Status.idle
     @Published private(set) var frame: UIImage?
+    @Published private(set) var liveFPS: Int = 0
     /// 0 while the user is connecting by hand, 1... while retrying.
     @Published private(set) var attempt = 0
     @Published private(set) var remoteAddress: String?
@@ -91,6 +92,8 @@ final class DisplayConnection: ObservableObject {
     private var sendTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var pending: [PenSample] = []
+    private var fpsFrameCount = 0
+    private var fpsWindowStart: TimeInterval = 0
     private var link: String?
     private var renew: (() async throws -> String)?
 
@@ -237,6 +240,7 @@ final class DisplayConnection: ObservableObject {
                         return
                     }
                     self.frame = image
+                    self.recordFrameFPS()
                     if self.status != .streaming {
                         self.status = .streaming
                         self.attempt = 0
@@ -283,6 +287,22 @@ final class DisplayConnection: ObservableObject {
         }
     }
 
+    private func recordFrameFPS() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if fpsWindowStart == 0 {
+            fpsWindowStart = now
+            fpsFrameCount = 1
+            return
+        }
+        fpsFrameCount += 1
+        let elapsed = now - fpsWindowStart
+        if elapsed >= 1.0 {
+            liveFPS = Int((Double(fpsFrameCount) / elapsed).rounded())
+            fpsFrameCount = 0
+            fpsWindowStart = now
+        }
+    }
+
     private func stop() {
         receiveTask?.cancel()
         heartbeatTask?.cancel()
@@ -296,6 +316,9 @@ final class DisplayConnection: ObservableObject {
         session = nil
         pending.removeAll(keepingCapacity: true)
         frame = nil
+        liveFPS = 0
+        fpsFrameCount = 0
+        fpsWindowStart = 0
         AudioMirrorPlayer.shared.stop()
     }
 
