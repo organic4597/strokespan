@@ -8,6 +8,7 @@ API_AVAILABLE(macos(12.3))
 @property VTCompressionSessionRef encoder;
 @property dispatch_semaphore_t ready;
 @property id pending;
+@property id last;
 @property NSData *output;
 @property BOOL failed;
 @property BOOL hevc;
@@ -127,9 +128,14 @@ int ss_next(void *ptr,int force,const uint8_t **out) {
         if (@available(macOS 12.3,*)) {
             SSVideo *ctx=(__bridge SSVideo *)ptr;
             if (ctx.failed) return -1;
-            if (dispatch_semaphore_wait(ctx.ready,dispatch_time(DISPATCH_TIME_NOW,50*NSEC_PER_MSEC))) return 0;
-            id sample;
-            @synchronized(ctx){sample=ctx.pending;ctx.pending=nil;}
+            id sample = nil;
+            if (dispatch_semaphore_wait(ctx.ready,dispatch_time(DISPATCH_TIME_NOW,50*NSEC_PER_MSEC))) {
+                if (!force || !ctx.last) return 0;
+                sample = ctx.last;
+            } else {
+                @synchronized(ctx){sample=ctx.pending;ctx.pending=nil;}
+                ctx.last = sample;
+            }
             if (!sample) return -1;
             CMSampleBufferRef buffer=(__bridge CMSampleBufferRef)sample;
             NSDictionary *opts=force?@{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES}:nil;
@@ -137,7 +143,7 @@ int ss_next(void *ptr,int force,const uint8_t **out) {
             __block NSData *result=nil;
             BOOL hevc=ctx.hevc;
             OSStatus err=VTCompressionSessionEncodeFrameWithOutputHandler(ctx.encoder,CMSampleBufferGetImageBuffer(buffer),
-                CMSampleBufferGetPresentationTimeStamp(buffer),kCMTimeInvalid,(__bridge CFDictionaryRef)opts,NULL,
+                CMClockGetTime(CMClockGetHostTimeClock()),kCMTimeInvalid,(__bridge CFDictionaryRef)opts,NULL,
                 ^(OSStatus status,VTEncodeInfoFlags flags,CMSampleBufferRef encoded){
                     if (!status && encoded) result=annexB(encoded,hevc);
                     dispatch_semaphore_signal(done);

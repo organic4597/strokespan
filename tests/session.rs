@@ -80,7 +80,27 @@ impl TestBackend {
     }
 }
 
+struct StaticScreen;
+impl pencil_display::video::Encoder for StaticScreen {
+    fn next(&mut self, force_idr: bool) -> Result<Option<Vec<u8>>> {
+        if force_idr {
+            return Ok(Some(vec![
+                0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0x80,
+            ]));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        Ok(None)
+    }
+}
 impl SessionBackend for TestBackend {
+    fn open_video(
+        &self,
+        _: DisplayRect,
+        _: pencil_display::video::Codec,
+        _: Duration,
+    ) -> Result<Box<dyn pencil_display::video::Encoder>> {
+        Ok(Box::new(StaticScreen))
+    }
     fn open_capture(&self, _display: DisplayRect) -> Result<Box<dyn FrameSource>> {
         Ok(Box::new(TestFrameSource { counter: 0 }))
     }
@@ -295,19 +315,19 @@ impl TestServer {
     }
 }
 
-async fn next_jpeg_frame(ws: &mut WebSocketStream<TlsStream<TcpStream>>) -> Vec<u8> {
+async fn next_binary_frame(ws: &mut WebSocketStream<TlsStream<TcpStream>>) -> Vec<u8> {
     timeout(TEST_TIMEOUT, async {
         while let Some(message) = ws.next().await {
             match message.expect("ws receive error") {
                 WsMessage::Binary(bytes) => return bytes.to_vec(),
                 WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
-                other => panic!("expected binary JPEG frame, got {other:?}"),
+                other => panic!("expected binary frame, got {other:?}"),
             }
         }
-        panic!("stream ended before JPEG frame arrived");
+        panic!("stream ended before binary frame arrived");
     })
     .await
-    .expect("timed out waiting for first JPEG frame")
+    .expect("timed out waiting for binary frame")
 }
 
 fn assert_valid_jpeg(bytes: &[u8]) {
@@ -335,7 +355,7 @@ async fn center_ticket_streams_directly_and_cannot_be_replayed() {
             .is_err()
     );
     let (mut client, _) = server.connect_ws(Some(&server.token)).await.unwrap();
-    assert_valid_jpeg(&next_jpeg_frame(&mut client).await);
+    assert_valid_jpeg(&next_binary_frame(&mut client).await);
     client
         .send(WsMessage::Text(
             r#"{"phase":"down","x":0.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#.into(),
@@ -371,7 +391,7 @@ async fn center_ticket_streams_directly_and_cannot_be_replayed() {
         )
         .unwrap();
     let (mut client, _) = server.connect_ws(Some(&ticket)).await.unwrap();
-    assert_valid_jpeg(&next_jpeg_frame(&mut client).await);
+    assert_valid_jpeg(&next_binary_frame(&mut client).await);
     drop(client);
     server.shutdown().await;
 }
@@ -425,7 +445,7 @@ async fn valid_session_streams_jpeg_rejects_second_client_and_allows_reconnect()
         .await
         .expect("valid client should upgrade");
     assert_eq!(response1.status(), StatusCode::SWITCHING_PROTOCOLS);
-    let first_frame = next_jpeg_frame(&mut client1).await;
+    let first_frame = next_binary_frame(&mut client1).await;
     assert_valid_jpeg(&first_frame);
 
     // 2. Heartbeat Ping receives Pong while streaming.
@@ -500,7 +520,7 @@ async fn valid_session_streams_jpeg_rejects_second_client_and_allows_reconnect()
         }
     }
     let mut client2 = reconnected.expect("reconnect should succeed after first client closes");
-    let reconnect_frame = next_jpeg_frame(&mut client2).await;
+    let reconnect_frame = next_binary_frame(&mut client2).await;
     assert_valid_jpeg(&reconnect_frame);
 
     client2.close(None).await.unwrap();
@@ -512,7 +532,7 @@ async fn invalid_pen_payload_closes_session_and_releases_slot() {
     let server = TestServer::start().await;
     let (mut client1, response) = server.connect_ws(Some(&server.token)).await.unwrap();
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
-    let _ = next_jpeg_frame(&mut client1).await;
+    let _ = next_binary_frame(&mut client1).await;
 
     // Out-of-range x (1.5) should terminate the session.
     client1
@@ -550,7 +570,7 @@ async fn invalid_pen_payload_closes_session_and_releases_slot() {
     }
     let mut client2 =
         reconnected.expect("slot should be released after invalid payload disconnect");
-    assert_valid_jpeg(&next_jpeg_frame(&mut client2).await);
+    assert_valid_jpeg(&next_binary_frame(&mut client2).await);
 
     client2.close(None).await.unwrap();
     server.shutdown().await;
@@ -686,4 +706,34 @@ fn a_one_shot_click_is_never_replayed_as_an_up_retry() {
         rx,
     );
     assert_eq!(backend.events.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn negotiated_video_recovers_on_a_static_desktop_then_returns_to_jpeg() {
+    let server = TestServer::start().await;
+    let mut request = format!("wss://{}{SESSION_PATH}", server.addr)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", server.token).parse().unwrap(),
+    );
+    request.headers_mut().insert(
+        "x-strokespan-codecs",
+        HeaderValue::from_static("hevc,h264,jpeg"),
+    );
+    let (mut socket, _) = client_async(request, server.connect_tls().await)
+        .await
+        .unwrap();
+    assert_eq!(next_binary_frame(&mut socket).await, b"VSELh264");
+    for seq in 0..=1u32 {
+        let frame = next_binary_frame(&mut socket).await;
+        assert_eq!(&frame[..5], b"VID1\x07");
+        assert_eq!(&frame[5..9], &seq.to_le_bytes());
+        let cmd = if seq == 0 { "video:idr" } else { "video:jpeg" };
+        socket.send(WsMessage::Text(cmd.into())).await.unwrap();
+    }
+    assert_valid_jpeg(&next_binary_frame(&mut socket).await);
+    socket.close(None).await.unwrap();
+    server.shutdown().await;
 }
