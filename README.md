@@ -57,7 +57,7 @@ USB와 Wi-Fi의 승인 코드는 입력 방향이 반대입니다. USB에는 로
 
 ## 문서 및 개발
 
-[사용 가이드](docs/wiki/Home.md) · [전송 구조](docs/wiki/Architecture-and-Protocol.md) · [로드맵](docs/ROADMAP.md) · [배포 정책](docs/RELEASE-POLICY.md) · [실기기 검증 기록](docs/testing/streaming-v05.md)
+[사용 가이드](docs/wiki/Home.md) · [전송 구조](docs/wiki/Architecture-and-Protocol.md) · [로드맵](docs/ROADMAP.md) · [배포 정책](docs/RELEASE-POLICY.md)
 
 ```sh
 git switch develop
