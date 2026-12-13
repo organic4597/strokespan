@@ -28,6 +28,15 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Unlock ephemeral macOS Keychain (CI)
+        if: runner.os == 'macOS'
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/strokespan-ci.keychain-db"
+          security create-keychain -p "ci-temp" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
+          security default-keychain -s "$KEYCHAIN"
+          security unlock-keychain -p "ci-temp" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
       - name: Test
         run: cargo test --locked --workspace -- --test-threads=1
       - name: iPad session checks (macOS)
