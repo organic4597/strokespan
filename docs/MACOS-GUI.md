@@ -21,11 +21,19 @@
 
 ## 2. 화면 구성과 우선순위
 
+### 시각 디자인
+
+- Mac 앱은 [iPad 앱 아이콘 원본](../ipad/PencilDisplay/Assets.xcassets/AppIcon.appiconset/AppIcon.png)을 공유한다. 원본이 바뀌면 저장소 루트에서 `swift scripts/build-macos-icon.swift`를 실행해 [Mac 아이콘](../assets/StrokeSpan.icns)을 갱신한다. 배포 작업이 이 파일을 앱 번들로 복사한다.
+- 연결 창은 중립적인 흰색과 짙은 남색을 바탕으로 아이콘의 보라색을 선택 상태와 주요 버튼에 쓴다. 분홍색은 기기 그림의 포인트로만 쓴다. 밝은 모드와 어두운 모드에 같은 정보 순서를 유지한다.
+- USB 코드는 여섯 칸으로 보이지만 하나의 입력란으로 처리한다. Wi-Fi 승인은 읽기 전용 코드와 남은 시간을 표시한다. 상단의 권한 및 진단 버튼은 연결 화면을 벗어나지 않고 사용할 수 있다.
+
+### 창 구성
+
 **권장 구성은 기본 창 A와 메뉴 막대 C의 조합이다.** 기본 창에서는 iPad를 연결하기 전에 항상 공유 대상을 볼 수 있다. 자주 쓰는 사용자는 그림 작업 중에도 메뉴 막대에서 현재 화면을 확인하고 중지할 수 있다. 첫 실행에 권한이 빠져 있을 때만 B의 순서형 안내를 쓴다. 아래는 제안이며 사용자 평가 전이다.
 
 | 시안 | 첫 화면에서 바로 할 일 | 검토할 점 |
 |---|---|---|
-| A · 연결 창 | 왼쪽에서 USB, 계정 Wi-Fi, 수동 LAN을 선택하고 오른쪽에서 대상 화면과 연결 단계를 확인 | 설정을 바꾸며 반복 연결할 때 클릭 수, 현재 공유 대상 식별 |
+| A · 연결 창 | 왼쪽에서 공유 화면과 화질을 정하고 오른쪽에서 USB, 계정 Wi-Fi, 수동 LAN 중 하나를 선택해 연결 | 설정을 바꾸며 반복 연결할 때 클릭 수, 현재 공유 대상 식별 |
 | B · 단계별 안내 | 권한 → 화면과 화질 → 연결 방법 → 연결 결과 순서로 진행 | 처음 쓰는 사람이 코드를 입력할 기기를 혼동하는지, 재방문 시 건너뛰기 |
 | C · 메뉴 막대 | 저장된 대상과 권한 상태 확인, 빠른 연결 및 공유 중지 | 긴 설명과 계정 관리가 필요할 때 기본 창으로 전환, 창이 없어도 중지 가능 |
 
@@ -72,7 +80,7 @@
 2. **제어 계층** — 새 `src/host_controller.rs`가 Tokio 작업 하나에서 명령을 직렬로 취급한다. `Idle | Starting | Usb | Account | Manual | Stopping` 중 하나만 소유하고 GUI에 읽기 전용 스냅샷을 보낸다. 기존 Windows 작업자 전면 교체는 범위 밖이다.
 3. **Mac 브리지** — 새 `macos/Bridge`의 작은 Rust staticlib가 호스트 라이브러리에 의존한다. C 헤더에 create, send, next_event, free_buffer, shutdown, destroy를 정의한다. 요청은 호출 중 복사하고 응답은 길이와 소유자를 명시한다. 해제는 생성한 쪽에서 한 번만 한다. panic은 경계에서 오류로 변환한다. macOS 최종 링크에 [build.rs](../build.rs)의 시스템 프레임워크와 ScreenCaptureKit을 포함해 네이티브 심벌을 확인한다.
 4. **Mac UI** — 새 `macos/StrokeSpan`의 App, HostStore, ConnectionView, PermissionsView, DisplaySettings, MenuBar, Diagnostics. HostStore는 메인 스레드에서 화면 상태만 바꾼다. 브리지 이벤트 대기, Keychain, 기기 검색, 캡처는 백그라운드에서 한다. 코드와 암호는 제출·취소 즉시 화면에서 지운다.
-5. **패키지** — `.github/workflows/ci.yml`에 Swift 빌드와 제어 계층 테스트를 추가한다. `.github/workflows/release.yml`의 Terminal 실행기를 GUI로 교체하고 `Contents/MacOS/pencil-display`는 유지한다. 기존 인자 호출도 CLI로 전달한다. 번들 ID `online.pyochang.strokespan.macos`, icns와 DMG 이름은 유지한다. 버전은 Cargo에서 읽는다. 서명 방식 변경에 따른 권한 재요청과 Keychain 접근을 새 설치와 업그레이드에서 모두 검증한다.
+5. **패키지** — `.github/workflows/ci.yml`에 Swift 빌드와 제어 계층 테스트를 추가한다. `.github/workflows/release.yml`의 Terminal 실행기를 GUI로 교체하고 `Contents/MacOS/pencil-display`는 유지한다. 기존 인자 호출도 CLI로 전달한다. 번들 ID `online.pyochang.strokespan.macos`, 아이콘 파일명과 DMG 이름은 유지한다. 버전은 Cargo에서 읽는다. 서명 방식 변경에 따른 권한 재요청과 Keychain 접근을 새 설치와 업그레이드에서 모두 검증한다.
 
 ### 화면과 엔진의 계약
 
