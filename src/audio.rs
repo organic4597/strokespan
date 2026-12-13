@@ -98,6 +98,7 @@ fn run_wasapi_loopback(tx: mpsc::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiv
     let stream = match sample_format {
         SampleFormat::F32 => {
             let mut acc: Vec<i16> = Vec::with_capacity(chunk_samples);
+            let mut silent_chunks: u32 = 0;
             device.build_input_stream(
                 &config,
                 move |data: &[f32], _| {
@@ -105,8 +106,16 @@ fn run_wasapi_loopback(tx: mpsc::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiv
                         let clamped = s.clamp(-1.0, 1.0);
                         acc.push((clamped * 32767.0) as i16);
                         if acc.len() >= chunk_samples {
-                            let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
-                            let _ = tx.try_send(pkt);
+                            let silent = acc.iter().all(|&v| v.saturating_abs() < 4);
+                            if silent {
+                                silent_chunks = silent_chunks.saturating_add(1);
+                            } else {
+                                silent_chunks = 0;
+                            }
+                            if silent_chunks <= 25 {
+                                let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
+                                let _ = tx.try_send(pkt);
+                            }
                             acc.clear();
                         }
                     }
@@ -117,14 +126,23 @@ fn run_wasapi_loopback(tx: mpsc::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiv
         }
         SampleFormat::I16 => {
             let mut acc: Vec<i16> = Vec::with_capacity(chunk_samples);
+            let mut silent_chunks: u32 = 0;
             device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
                     for &s in data {
                         acc.push(s);
                         if acc.len() >= chunk_samples {
-                            let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
-                            let _ = tx.try_send(pkt);
+                            let silent = acc.iter().all(|&v| v.saturating_abs() < 4);
+                            if silent {
+                                silent_chunks = silent_chunks.saturating_add(1);
+                            } else {
+                                silent_chunks = 0;
+                            }
+                            if silent_chunks <= 25 {
+                                let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
+                                let _ = tx.try_send(pkt);
+                            }
                             acc.clear();
                         }
                     }

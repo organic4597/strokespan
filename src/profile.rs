@@ -46,14 +46,14 @@ impl QualityPreset {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::Fast => "1280px · 품질 65 · 고속 스케일링 · 4:2:0 (최대 FPS 우선)",
-            Self::Balanced => "1600px · 품질 78 · 보간(HALFTONE) · 4:2:0 (균형)",
+            Self::Balanced => "1600px · 품질 78 · 고속 스케일링 · 4:2:0 (60Hz 부드러운 균형)",
             Self::High => "1920px · 품질 86 · 보간(HALFTONE) · 4:4:4 (선명한 텍스트)",
             Self::Ultra => "2560px · 품질 92 · 보간/1:1 원본 · 4:4:4 (QHD 고화질)",
         }
     }
 
     pub const fn use_halftone(self) -> bool {
-        !matches!(self, Self::Fast)
+        matches!(self, Self::High | Self::Ultra)
     }
 
     pub const fn use_444(self) -> bool {

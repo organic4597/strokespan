@@ -241,6 +241,7 @@ async fn run(
             loop {
                 let mut video = false;
                 let message = tokio::select! {
+                    biased;
                     changed = rx.changed() => {
                         if changed.is_err() { break Ok(()); }
                         let frame = rx.borrow_and_update().clone();

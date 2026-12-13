@@ -506,6 +506,7 @@ async fn stream_until(
             loop {
                 let mut video = false;
                 let msg = tokio::select! {
+                    biased;
                     changed = frames.changed() => {
                         if changed.is_err() {
                             break "capture_worker";
@@ -595,9 +596,9 @@ impl Drop for HighResTimerGuard {
 
 fn capture_interval(interval: Duration, idle: Duration) -> Duration {
     interval.max(match idle.as_secs() {
-        0 => Duration::ZERO,
-        1..=4 => Duration::from_millis(100),
-        _ => Duration::from_millis(250),
+        0..=2 => Duration::ZERO,
+        3..=9 => Duration::from_millis(33),
+        _ => Duration::from_millis(83),
     })
 }
 
@@ -631,19 +632,34 @@ pub(crate) fn capture_frames(
         }
         let last_input = *wake.borrow_and_update();
         let period = capture_interval(interval, last_change.max(last_input).elapsed());
-        let remaining = period.saturating_sub(start.elapsed());
+        let target = start + period;
+        let remaining = target.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             continue;
         }
-        let stop = runtime.block_on(async {
-            tokio::select! {
-                _ = frames.closed() => true,
-                changed = wake.changed(), if period > interval => changed.is_err(),
-                _ = tokio::time::sleep(remaining) => false,
+        if period <= interval && remaining <= Duration::from_millis(50) {
+            // Active streaming: hybrid OS sleep + short spin-wait avoids Tokio timer-wheel jitter.
+            let spin_margin = Duration::from_micros(1500);
+            if let Some(sleep_dur) = remaining.checked_sub(spin_margin) {
+                thread::sleep(sleep_dur);
             }
-        });
-        if stop {
-            break;
+            while Instant::now() < target {
+                if frames.is_closed() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        } else {
+            let stop = runtime.block_on(async {
+                tokio::select! {
+                    _ = frames.closed() => true,
+                    changed = wake.changed() => changed.is_err(),
+                    _ = tokio::time::sleep(remaining) => false,
+                }
+            });
+            if stop {
+                break;
+            }
         }
     }
     eprintln!(
@@ -790,16 +806,17 @@ pub(crate) fn retry_release(mut release: impl FnMut() -> Result<()>) -> Result<(
 fn unchanged_display_backs_off_without_exceeding_configured_rate() {
     let active = Duration::from_millis(16);
     assert_eq!(capture_interval(active, Duration::ZERO), active);
+    assert_eq!(capture_interval(active, Duration::from_secs(2)), active);
     assert_eq!(
-        capture_interval(active, Duration::from_secs(1)),
-        Duration::from_millis(100)
+        capture_interval(active, Duration::from_secs(3)),
+        Duration::from_millis(33)
     );
     assert_eq!(
-        capture_interval(active, Duration::from_secs(5)),
-        Duration::from_millis(250)
+        capture_interval(active, Duration::from_secs(10)),
+        Duration::from_millis(83)
     );
     assert_eq!(
-        capture_interval(Duration::from_secs(1), Duration::from_secs(5)),
+        capture_interval(Duration::from_secs(1), Duration::from_secs(10)),
         Duration::from_secs(1)
     );
 }
