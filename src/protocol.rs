@@ -123,36 +123,37 @@ pub struct Stroke {
 
 impl Stroke {
     pub fn accept(&mut self, sample: PenSample, display: DisplayRect) -> Option<PixelPen> {
-        let pen = sample.to_pixels(display)?;
-        match pen.click {
+        self.try_inject(sample, display, |_| Ok::<_, std::convert::Infallible>(()))
+            .unwrap()
+    }
+
+    /// A rejected transition is skipped; a device error leaves the last contact intact.
+    pub fn try_inject<E>(
+        &mut self,
+        sample: PenSample,
+        display: DisplayRect,
+        inject: impl FnOnce(PixelPen) -> Result<(), E>,
+    ) -> Result<Option<PixelPen>, E> {
+        let Some(pen) = sample.to_pixels(display) else {
+            return Ok(None);
+        };
+        let contact = match pen.click {
+            None => &mut self.pen,
+            Some(ClickButton::Drag) => &mut self.drag,
+            Some(ClickButton::Smart) => &mut self.smart,
             Some(ClickButton::Left | ClickButton::Right | ClickButton::Scroll) => {
-                // One-shot clicks and scroll ticks must not disturb stroke tracking.
-                return Some(pen);
+                inject(pen)?;
+                return Ok(Some(pen));
             }
-            Some(ClickButton::Drag) => {
-                match (self.drag.is_some(), pen.phase) {
-                    (false, PenPhase::Down) | (true, PenPhase::Move) => self.drag = Some(pen),
-                    (true, PenPhase::Up) => self.drag = None,
-                    _ => return None,
-                }
-                return Some(pen);
-            }
-            Some(ClickButton::Smart) => {
-                match (self.smart.is_some(), pen.phase) {
-                    (false, PenPhase::Down) | (true, PenPhase::Move) => self.smart = Some(pen),
-                    (true, PenPhase::Up) => self.smart = None,
-                    _ => return None,
-                }
-                return Some(pen);
-            }
-            None => {}
-        }
-        match (self.pen.is_some(), pen.phase) {
-            (false, PenPhase::Down) | (true, PenPhase::Move) => self.pen = Some(pen),
-            (true, PenPhase::Up) => self.pen = None,
-            _ => return None,
-        }
-        Some(pen)
+        };
+        let next = match (contact.is_some(), pen.phase) {
+            (false, PenPhase::Down) | (true, PenPhase::Move) => Some(pen),
+            (true, PenPhase::Up) => None,
+            _ => return Ok(None),
+        };
+        inject(pen)?;
+        *contact = next;
+        Ok(Some(pen))
     }
 
     pub fn release(&mut self) -> Option<PixelPen> {

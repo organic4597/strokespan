@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use crate::protocol::{ClickButton, DisplayRect, PenPhase, PixelPen};
 use anyhow::{Context, Result, ensure};
@@ -101,6 +102,8 @@ pub struct Capture {
     frame: Vec<u8>,
     previous: Vec<u8>,
     has_previous: bool,
+    capture_time: Duration,
+    encode_time: Duration,
 }
 
 impl Capture {
@@ -123,6 +126,8 @@ impl Capture {
             frame: vec![0; byte_len],
             previous: vec![0; byte_len],
             has_previous: false,
+            capture_time: Duration::ZERO,
+            encode_time: Duration::ZERO,
         })
     }
 
@@ -137,6 +142,7 @@ impl Capture {
 
     /// Captures the display and encodes it only when the pixels changed.
     pub fn jpeg_if_changed(&mut self) -> Result<Option<Vec<u8>>> {
+        let start = Instant::now();
         let (left, top) = self.rect.origin();
         let (width, height) = self.rect.size();
         let rop = SRCCOPY | if self.layered { CAPTUREBLT } else { 0 };
@@ -180,18 +186,32 @@ impl Capture {
         let pixels =
             unsafe { std::slice::from_raw_parts(self.surface.bits.cast::<u8>(), byte_len) };
         if self.has_previous && self.previous == pixels {
+            self.capture_time += start.elapsed();
             return Ok(None);
         }
         self.frame.copy_from_slice(pixels);
+        self.capture_time += start.elapsed();
+        let encode = Instant::now();
         let mut jpeg = Vec::with_capacity(192 * 1024);
         let mut encoder = Encoder::new(&mut jpeg, self.quality);
         encoder.set_sampling_factor(SamplingFactor::F_2_2);
         encoder
             .encode(&self.frame, self.width, self.height, ColorType::Bgra)
             .context("encode captured desktop as JPEG")?;
+        self.encode_time += encode.elapsed();
         std::mem::swap(&mut self.previous, &mut self.frame);
         self.has_previous = true;
         Ok(Some(jpeg))
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        eprintln!(
+            "desktop closed capture_us={} encode_us={}",
+            self.capture_time.as_micros(),
+            self.encode_time.as_micros()
+        );
     }
 }
 
@@ -280,20 +300,27 @@ impl PenDevice {
     }
 
     pub fn inject(&self, pen: PixelPen) -> Result<()> {
-        if let Some(button) = pen.click {
-            match button {
-                ClickButton::Smart => {
-                    if pen.phase == PenPhase::Down {
-                        self.smart_as_pen.set(is_foreground_drawing_app());
-                    }
-                    if !self.smart_as_pen.get() {
-                        return click(pen.x, pen.y, ClickButton::Drag, pen.phase, 0);
-                    }
-                    // Fall through to native WM_POINTER pen injection for drawing apps.
+        match pen.click {
+            Some(ClickButton::Smart) => {
+                let as_pen = if pen.phase == PenPhase::Down {
+                    is_foreground_drawing_app()
+                } else {
+                    self.smart_as_pen.get()
+                };
+                if as_pen {
+                    self.inject_pen(pen)?;
+                } else {
+                    click(pen.x, pen.y, ClickButton::Drag, pen.phase, 0)?;
                 }
-                other => return click(pen.x, pen.y, other, pen.phase, pen.scroll_y),
+                self.smart_as_pen.set(as_pen && pen.phase != PenPhase::Up);
+                Ok(())
             }
+            Some(button) => click(pen.x, pen.y, button, pen.phase, pen.scroll_y),
+            None => self.inject_pen(pen),
         }
+    }
+
+    fn inject_pen(&self, pen: PixelPen) -> Result<()> {
         let contact = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON;
         let (flags, button) = match pen.phase {
             PenPhase::Down => (POINTER_FLAG_DOWN | contact, POINTER_CHANGE_FIRSTBUTTON_DOWN),
@@ -461,7 +488,7 @@ fn click(x: i32, y: i32, button: ClickButton, phase: PenPhase, scroll_y: i32) ->
         }
         (ClickButton::Scroll, _) => &[position, MOUSEEVENTF_WHEEL],
     };
-    for &flags in sequence {
+    send_sequence(sequence, |flags| {
         let is_wheel = flags & MOUSEEVENTF_WHEEL != 0;
         let wheel_data = if is_wheel { scroll_y as u32 } else { 0 };
         let input = INPUT {
@@ -483,6 +510,20 @@ fn click(x: i32, y: i32, button: ClickButton, phase: PenPhase, scroll_y: i32) ->
             "inject mouse click: {}",
             io::Error::last_os_error()
         );
+        Ok(())
+    })
+}
+
+fn send_sequence(sequence: &[u32], mut send: impl FnMut(u32) -> Result<()>) -> Result<()> {
+    for &flags in sequence {
+        if let Err(error) = send(flags) {
+            // Never replay the Down half of a partially delivered click.
+            let up = flags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP);
+            if up != 0 {
+                return crate::session::retry_release(|| send(up));
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -499,4 +540,32 @@ fn non_null(pointer: *mut c_void) -> io::Result<*mut c_void> {
         return Err(io::Error::last_os_error());
     }
     Ok(pointer)
+}
+
+#[cfg(test)]
+#[test]
+fn failed_mouse_up_retries_only_the_button_release() {
+    let mut sent = Vec::new();
+    send_sequence(
+        &[
+            MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP | MOUSEEVENTF_MOVE,
+        ],
+        |flags| {
+            sent.push(flags);
+            anyhow::ensure!(sent.len() != 3, "interrupted");
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sent,
+        [
+            MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP | MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_LEFTUP
+        ]
+    );
 }
