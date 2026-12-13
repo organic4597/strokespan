@@ -11,6 +11,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  driver-lab:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feat/streaming-v05'
+    uses: ./.github/workflows/drivers.yml
+    permissions:
+      contents: read
   rust:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

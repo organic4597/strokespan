@@ -1,0 +1,39 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="StrokeSpan Driver Lab" Manufacturer="StrokeSpan" Version="0.5.0.1" UpgradeCode="B544B359-8DE5-43BA-96E9-729E2BE6DB53" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer StrokeSpan Driver Lab is installed." Schedule="afterInstallInitialize" />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="APP" Name="StrokeSpan Driver Lab">
+        <Component Id="Host" Guid="*">
+          <File Source="$(var.Stage)\pencil-display.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="Broker" Guid="*">
+          <File Source="$(var.Stage)\StrokeSpanBroker.exe" KeyPath="yes" />
+          <ServiceInstall Name="StrokeSpanBroker" DisplayName="StrokeSpan test devices" Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes" Account="LocalSystem" />
+          <ServiceControl Id="BrokerControl" Name="StrokeSpanBroker" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+        </Component>
+        <Directory Id="DRIVERS" Name="Drivers">
+          <?foreach Device in Display;Mic;Pen ?>
+            <Directory Id="Dir$(var.Device)" Name="$(var.Device)">
+              <Component Id="Files$(var.Device)" Guid="*">
+                <File Source="$(var.Stage)\Drivers\$(var.Device)\StrokeSpan$(var.Device).inf" KeyPath="yes" />
+                <File Source="$(var.Stage)\Drivers\$(var.Device)\StrokeSpan$(var.Device).cat" />
+                <?if $(var.Device) = Display ?>
+                  <File Source="$(var.Stage)\Drivers\Display\StrokeSpanDisplay.dll" />
+                <?else?>
+                  <File Source="$(var.Stage)\Drivers\$(var.Device)\StrokeSpan$(var.Device).sys" />
+                <?endif?>
+              </Component>
+            </Directory>
+          <?endforeach?>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Core" Title="StrokeSpan host" Level="1" AllowAbsent="no"><ComponentRef Id="Host" /></Feature>
+    <?foreach Device in Display;Mic;Pen ?>
+      <Feature Id="$(var.Device)" Title="StrokeSpan $(var.Device)" Level="2">
+        <ComponentRef Id="Broker" /><ComponentRef Id="Files$(var.Device)" />
+      </Feature>
+    <?endforeach?>
+  </Package>
+</Wix>
