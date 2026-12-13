@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, RichText, Stroke, vec2};
 use pencil_display::desktop::{self, Monitor};
 use pencil_display::host_runtime::{
-    AppliedSettings, DEFAULT_HEARTBEAT_INTERVAL, HostSnapshot, RunningHost, build_http_client,
-    detect_lan_ipv4,
+    AppliedSettings, ConnectionPolicy, DEFAULT_HEARTBEAT_INTERVAL, HostSnapshot, RunningHost,
+    build_http_client, detect_lan_ipv4,
 };
 use pencil_display::identity::{self, Identity};
 use pencil_display::profile::{
@@ -61,6 +61,8 @@ fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>> {
 }
 
 enum WorkerEvent {
+    LanDetected(Option<std::net::Ipv4Addr>),
+    Reauth(HostSnapshot),
     UsbProbed(Result<UsbProbe, String>),
     UsbPaired(PairingCredential),
     UsbPairingRevoked(String),
@@ -383,6 +385,19 @@ impl StrokeSpanApp {
             }
         });
 
+        let tx = events_tx.clone();
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if tx
+                    .send(WorkerEvent::LanDetected(detect_lan_ipv4()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let mut usb = UsbPanel::default();
         match usb_pairing_store::load(&data_dir) {
             Ok(pairings) => {
@@ -442,12 +457,20 @@ impl StrokeSpanApp {
         self.monitors.get(self.profile.monitor_index)
     }
 
-    fn make_backend(&self) -> Arc<DesktopBackend> {
+    fn connection_policy(&self) -> ConnectionPolicy {
+        ConnectionPolicy::new(
+            self.quitting || self.busy,
+            self.usb.worker.is_some(),
+            self.running.is_some(),
+        )
+    }
+
+    fn make_backend(profile: &Profile) -> Arc<DesktopBackend> {
         Arc::new(DesktopBackend {
-            max_edge: self.profile.max_dim as u16,
-            quality: self.profile.jpeg_quality,
+            max_edge: profile.max_dim as u16,
+            quality: profile.jpeg_quality,
             layered: false,
-            audio_mirror: self.profile.audio_mirror,
+            audio_mirror: profile.audio_mirror,
         })
     }
 
@@ -465,7 +488,7 @@ impl StrokeSpanApp {
     }
 
     fn start_saved_host(&mut self) {
-        if self.busy || self.running.is_some() || self.usb.worker.is_some() {
+        if !self.connection_policy().can_start() {
             return;
         }
         if self.settings_open {
@@ -494,16 +517,29 @@ impl StrokeSpanApp {
             return;
         }
         self.saved_profile = self.profile.clone();
+        self.launch_saved(monitor, "호스트를 시작하는 중...");
+    }
+
+    fn launch_saved(&mut self, monitor: Monitor, notice: &str) {
+        let previous = self.running.take();
         self.busy = true;
         self.error_notice = None;
-        self.status_notice = Some("호스트를 시작하는 중...".into());
+        self.status_notice = Some(notice.into());
         self.snapshot.phase = HostPhase::Preparing;
-
         let dir = self.data_dir.clone();
-        let profile = self.profile.clone();
-        let backend = self.make_backend();
+        let profile = self.saved_profile.clone();
+        let backend = Self::make_backend(&profile);
         let tx = self.events_tx.clone();
         self.rt.spawn(async move {
+            if let Some(host) = previous {
+                let rx = host.snapshot_rx();
+                host.stop().await;
+                let snapshot = rx.borrow().clone();
+                if matches!(snapshot.phase, HostPhase::ReauthRequired { .. }) {
+                    let _ = tx.send(WorkerEvent::Reauth(snapshot));
+                    return;
+                }
+            }
             match RunningHost::start_saved(
                 &dir,
                 &profile,
@@ -541,7 +577,7 @@ impl StrokeSpanApp {
     }
 
     fn restart_with_settings(&mut self) {
-        if self.busy || self.usb.worker.is_some() {
+        if !self.connection_policy().can_replace() {
             return;
         }
         if self.profile_load_failed {
@@ -561,55 +597,24 @@ impl StrokeSpanApp {
                 return;
             }
         }
-        if self.selected_monitor().is_none() {
+        let Some(monitor) = self.selected_monitor().cloned() else {
             self.error_notice = Some("선택한 모니터를 찾을 수 없습니다.".into());
             return;
-        }
+        };
         if let Err(err) = self.profile.save(&self.data_dir) {
             self.error_notice = Some(format!("설정 저장 실패: {err}"));
             return;
         }
         self.saved_profile = self.profile.clone();
-        if let Some(host) = self.running.take() {
-            let Some(monitor) = self.selected_monitor().cloned() else {
-                self.error_notice = Some("사용 가능한 모니터를 찾지 못했습니다.".into());
-                return;
-            };
-            self.busy = true;
-            self.error_notice = None;
-            self.status_notice = Some("설정을 적용하기 위해 호스트를 재시작하는 중...".into());
-            self.snapshot.phase = HostPhase::Preparing;
-
-            let dir = self.data_dir.clone();
-            let profile = self.profile.clone();
-            let backend = self.make_backend();
-            let tx = self.events_tx.clone();
-            self.rt.spawn(async move {
-                host.stop().await;
-                match RunningHost::start_saved(
-                    &dir,
-                    &profile,
-                    backend,
-                    monitor.rect,
-                    DEFAULT_HEARTBEAT_INTERVAL,
-                )
-                .await
-                {
-                    Ok(restarted) => {
-                        let _ = tx.send(WorkerEvent::Started(Box::new(restarted)));
-                    }
-                    Err(err) => {
-                        let _ = tx.send(WorkerEvent::Error(err.to_string()));
-                    }
-                }
-            });
+        if self.running.is_some() {
+            self.launch_saved(monitor, "설정을 적용하기 위해 호스트를 재시작하는 중...");
         } else {
             self.status_notice = Some("설정을 저장했습니다. 호스트 시작 시 적용됩니다.".into());
         }
     }
 
     fn begin_login(&mut self) {
-        if self.busy {
+        if !self.connection_policy().can_replace() {
             return;
         }
         if let Err(err) = self.sync_profile_listen_ip() {
@@ -646,7 +651,7 @@ impl StrokeSpanApp {
     }
 
     fn complete_registration(&mut self, session: AccountSession) {
-        if self.busy {
+        if !self.connection_policy().can_replace() {
             return;
         }
         if self.profile_load_failed {
@@ -678,7 +683,7 @@ impl StrokeSpanApp {
         let existing_running = self.running.take();
         let dir = self.data_dir.clone();
         let profile = self.profile.clone();
-        let backend = self.make_backend();
+        let backend = Self::make_backend(&self.profile);
         let adopt_id = self.selected_existing_host.clone();
         let tx = self.events_tx.clone();
 
@@ -751,7 +756,7 @@ impl StrokeSpanApp {
     }
 
     fn start_usb_action(&mut self, action: UsbConnectAction, is_auto: bool) {
-        if self.busy || self.usb.worker.is_some() {
+        if !self.connection_policy().can_replace() {
             return;
         }
         if let UsbConnectAction::Pair { code6, .. } = &action {
@@ -776,7 +781,7 @@ impl StrokeSpanApp {
         if matches!(action, UsbConnectAction::Pair { .. }) {
             self.usb.code.clear();
         }
-        let backend = self.make_backend();
+        let backend = Self::make_backend(&self.profile);
         let interval = Duration::from_secs(1) / self.profile.fps.max(1);
         let data_dir = self.data_dir.clone();
         let host = self.running.take();
@@ -790,7 +795,9 @@ impl StrokeSpanApp {
         self.busy = true;
         self.status_notice = None;
         self.error_notice = None;
-        self.snapshot = HostSnapshot::default();
+        if !matches!(self.snapshot.phase, HostPhase::ReauthRequired { .. }) {
+            self.snapshot = HostSnapshot::default();
+        }
         self.usb.worker = Some(self.rt.spawn(async move {
             let failure_tx = tx.clone();
             let worker = tokio::spawn(async move {
@@ -866,10 +873,7 @@ impl StrokeSpanApp {
     }
 
     fn maybe_auto_connect_usb(&mut self) {
-        if self.quitting
-            || self.busy
-            || self.running.is_some()
-            || self.usb.worker.is_some()
+        if !self.connection_policy().can_start()
             || self.confirm_usb_switch
             || self.confirm_settings_restart
             || self.usb.pairings_corrupt.is_some()
@@ -1195,6 +1199,26 @@ impl StrokeSpanApp {
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
+                WorkerEvent::LanDetected(ip) => {
+                    self.detected_ip = ip;
+                    if !self.confirm_usb_switch
+                        && !self.confirm_settings_restart
+                        && matches!(self.setup, SetupView::None)
+                        && self.connection_policy().should_rebind(
+                            &self.saved_profile,
+                            &self.snapshot,
+                            ip,
+                        )
+                        && let Some(monitor) =
+                            self.monitors.get(self.saved_profile.monitor_index).cloned()
+                    {
+                        self.launch_saved(monitor, "LAN 주소가 변경되어 호스트를 재시작하는 중...");
+                    }
+                }
+                WorkerEvent::Reauth(snapshot) => {
+                    self.busy = false;
+                    self.snapshot = snapshot;
+                }
                 WorkerEvent::UsbProbed(result) => {
                     self.usb.update(result);
                     self.maybe_auto_connect_usb();
@@ -1280,6 +1304,13 @@ impl StrokeSpanApp {
 
         if let Some(host) = &self.running {
             self.snapshot = host.snapshot();
+        }
+        if matches!(self.snapshot.phase, HostPhase::ReauthRequired { .. }) {
+            self.running = None;
+            self.status_notice = None;
+            if matches!(self.setup, SetupView::None) {
+                self.setup = SetupView::Credentials;
+            }
         }
 
         if self.quitting {
@@ -1901,10 +1932,11 @@ impl StrokeSpanApp {
 
                                         ui.label("LAN IPv4");
                                         ui.horizontal(|ui| {
-                                            ui.text_edit_singleline(&mut self.listen_ip_input);
+                                            ui.add(egui::TextEdit::singleline(&mut self.listen_ip_input).hint_text("자동 감지"));
                                             if ui.button("자동 감지").clicked() {
                                                 if let Some(ip) = detect_lan_ipv4() {
-                                                    self.listen_ip_input = ip.to_string();
+                                                    self.detected_ip = Some(ip);
+                                                    self.listen_ip_input.clear();
                                                     self.error_notice = None;
                                                 } else {
                                                     self.error_notice = Some(
@@ -2020,12 +2052,15 @@ impl StrokeSpanApp {
 
                     ui.label("내부 IPv4");
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut self.listen_ip_input);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.listen_ip_input)
+                                .hint_text("자동 감지"),
+                        );
                         if ui.button("재감지").clicked()
                             && let Some(ip) = detect_lan_ipv4()
                         {
                             self.detected_ip = Some(ip);
-                            self.listen_ip_input = ip.to_string();
+                            self.listen_ip_input.clear();
                         }
                     });
                     ui.end_row();

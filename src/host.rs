@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, value_parser};
 use pencil_display::desktop::{self, Capture, PenDevice};
+use pencil_display::heartbeat::{self, Beat};
 use pencil_display::protocol::{DisplayRect, PixelPen};
 use pencil_display::session::{
     BoundSessionServer, FrameSource, PenSink, SessionBackend, SessionServerOptions,
@@ -193,22 +194,27 @@ pub async fn run() -> Result<()> {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
-        let legacy = if let Some(identity) = existing.as_ref() {
-            matches!(
-                pencil_display::heartbeat::beat(
-                    &client,
-                    &pencil_display::heartbeat::Reporter {
-                        origin: origin.clone(),
-                        host_id: identity.host_id.clone(),
-                        token: identity.host_token.clone(),
-                        endpoints: vec![format!("wss://{}/session", server.address())],
-                        fingerprint: Some(server.fingerprint().to_string()),
-                        name: None,
-                    }
-                )
-                .await,
-                pencil_display::heartbeat::Beat::Unsupported
+        let legacy = if let Some(identity) = existing.as_ref().filter(|_| !options.reregister) {
+            match heartbeat::beat(
+                &client,
+                &heartbeat::Reporter {
+                    origin: origin.clone(),
+                    host_id: identity.host_id.clone(),
+                    token: identity.host_token.clone(),
+                    endpoints: vec![format!("wss://{}/session", server.address())],
+                    fingerprint: Some(server.fingerprint().to_string()),
+                    name: None,
+                },
             )
+            .await
+            {
+                Beat::Unauthorized => {
+                    heartbeat::revoke_before_serve(&server).await;
+                    anyhow::bail!(heartbeat::REAUTH_MESSAGE);
+                }
+                Beat::Unsupported => true,
+                _ => false,
+            }
         } else {
             false
         };
@@ -277,7 +283,7 @@ pub async fn run() -> Result<()> {
         .with_store(tickets.context("center mode requires a ticket store")?);
         server.use_center(verifier);
         println!("Registered host loaded. After first approval, tap its card on the iPad.");
-        let reporter = pencil_display::heartbeat::Reporter {
+        let reporter = heartbeat::Reporter {
             origin,
             host_id: identity.host_id,
             token: identity.host_token,
@@ -285,11 +291,7 @@ pub async fn run() -> Result<()> {
             fingerprint: Some(server.fingerprint().to_string()),
             name: None,
         };
-        tokio::spawn(async move {
-            if let Err(error) = pencil_display::heartbeat::run(&client, reporter).await {
-                eprintln!("{error}");
-            }
-        });
+        return heartbeat::serve(server, &client, reporter).await;
     } else {
         println!("Copy this pairing link to the iPad app:");
         println!("{}", server.pairing_link());

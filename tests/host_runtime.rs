@@ -64,6 +64,7 @@ impl SessionBackend for DummyBackend {
 }
 
 struct StubState {
+    heartbeat: StatusCode,
     approved: bool,
     approval_calls: u32,
     register_calls: Vec<Value>,
@@ -78,6 +79,7 @@ async fn start_stub_center(initial_approved: bool) -> (String, Arc<Mutex<StubSta
     let public_key = URL_SAFE_NO_PAD.encode(key.public_key().as_ref());
 
     let state = Arc::new(Mutex::new(StubState {
+        heartbeat: StatusCode::OK,
         approved: initial_approved,
         approval_calls: 0,
         register_calls: Vec::new(),
@@ -125,8 +127,8 @@ async fn start_stub_center(initial_approved: bool) -> (String, Arc<Mutex<StubSta
         .route(
             "/v1/devices/{id}/heartbeat",
             post(|State(s): State<Arc<Mutex<StubState>>>| async move {
-                let approved = s.lock().unwrap().approved;
-                (StatusCode::OK, Json(json!({"last_seen": 1000, "approved": approved})))
+                let st = s.lock().unwrap();
+                (st.heartbeat, Json(json!({"last_seen": 1000, "approved": st.approved})))
             }),
         )
         .route(
@@ -304,4 +306,182 @@ async fn adopting_existing_host_id_reuses_id_and_logs_out_temp_session() {
     assert_eq!(Identity::load(&dir.0).unwrap().unwrap().host_id, "legacy-1");
 
     host.stop().await;
+}
+
+#[tokio::test]
+async fn rejected_heartbeat_disconnects_client_and_closes_listener_until_reauth() {
+    use futures_util::StreamExt;
+    use pencil_display::authorization::{Authority, unix_time};
+    use tokio_tungstenite::{
+        Connector, connect_async_tls_with_config, tungstenite::client::IntoClientRequest,
+    };
+    let (origin, state) = start_stub_center(true).await;
+    let authority = Authority::generate().unwrap();
+    state.lock().unwrap().public_key = authority.public_key();
+    let dir = TempDir::new();
+    let profile = test_profile(&origin);
+    let display = DisplayRect::new(0, 0, 1920, 1080).unwrap();
+    let host = RunningHost::register_and_start(
+        &dir.0,
+        &profile,
+        "temp-access",
+        None,
+        Arc::new(DummyBackend),
+        display,
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap();
+    let identity = Identity::load(&dir.0).unwrap().unwrap();
+    let addr = host.snapshot().listen_addr.unwrap();
+    let ticket = authority
+        .issue(host.host_id(), &identity.fingerprint, unix_time())
+        .unwrap();
+    let mut request = format!("wss://{addr}/session")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {ticket}").parse().unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(identity.cert_der.clone().into()).unwrap();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let (mut ws, _) = connect_async_tls_with_config(
+        request,
+        None,
+        false,
+        Some(Connector::Rustls(Arc::new(config))),
+    )
+    .await
+    .unwrap();
+    let mut rx = host.snapshot_rx();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        rx.wait_for(|s| matches!(s.phase, HostPhase::Connected { .. }))
+            .await
+            .unwrap();
+        state.lock().unwrap().heartbeat = StatusCode::FORBIDDEN;
+        rx.wait_for(|s| matches!(s.phase, HostPhase::ReauthRequired { .. }))
+            .await
+            .unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if msg.is_close() {
+                break;
+            }
+        }
+        assert!(tokio::net::TcpStream::connect(&addr).await.is_err());
+    })
+    .await
+    .unwrap();
+    let _ = host.renew_approval().await;
+    assert!(matches!(
+        host.snapshot().phase,
+        HostPhase::ReauthRequired { .. }
+    ));
+    host.stop().await;
+    state.lock().unwrap().heartbeat = StatusCode::UNAUTHORIZED;
+    let host = RunningHost::start_saved(
+        &dir.0,
+        &profile,
+        Arc::new(DummyBackend),
+        display,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        host.snapshot().phase,
+        HostPhase::ReauthRequired { .. }
+    ));
+    assert!(tokio::net::TcpStream::connect(&addr).await.is_err());
+    host.stop().await;
+    assert_eq!(Identity::load(&dir.0).unwrap(), Some(identity));
+
+    state.lock().unwrap().heartbeat = StatusCode::SERVICE_UNAVAILABLE;
+    let host = RunningHost::start_saved(
+        &dir.0,
+        &profile,
+        Arc::new(DummyBackend),
+        display,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        host.snapshot().phase,
+        HostPhase::RetryingNetwork { .. }
+    ));
+    assert!(tokio::net::TcpStream::connect(&addr).await.is_ok());
+    host.stop().await;
+}
+
+#[test]
+fn connection_policy_only_rebinds_auto_wireless_on_a_new_lan_address() {
+    use pencil_display::host_runtime::{ConnectionPolicy, HostSnapshot};
+    let mut profile = Profile::default();
+    let mut snapshot = HostSnapshot {
+        phase: HostPhase::Connected { peer: None },
+        listen_addr: Some("192.168.1.10:45902".into()),
+        ..Default::default()
+    };
+    let new_ip = Some("192.168.1.11".parse().unwrap());
+    let wireless = ConnectionPolicy::new(false, false, true);
+    assert!(!wireless.can_start());
+    assert!(wireless.can_replace());
+    assert!(wireless.should_rebind(&profile, &snapshot, new_ip));
+    assert!(!wireless.should_rebind(&profile, &snapshot, None));
+    assert!(!wireless.should_rebind(&profile, &snapshot, Some("192.168.1.10".parse().unwrap())));
+    let idle = ConnectionPolicy::new(false, false, false);
+    assert!(idle.can_start());
+    assert!(!idle.should_rebind(&profile, &snapshot, new_ip));
+    for blocked in [
+        ConnectionPolicy::new(true, false, true),
+        ConnectionPolicy::new(false, true, false),
+    ] {
+        assert!(!blocked.can_start());
+        assert!(!blocked.can_replace());
+        assert!(!blocked.should_rebind(&profile, &snapshot, new_ip));
+    }
+    profile.listen_ip = Some("192.168.1.10".into());
+    assert!(!wireless.should_rebind(&profile, &snapshot, new_ip));
+    profile.listen_ip = None;
+    snapshot.phase = HostPhase::ReauthRequired {
+        reason: "rejected".into(),
+    };
+    assert!(!wireless.should_rebind(&profile, &snapshot, new_ip));
+}
+
+#[tokio::test]
+async fn cli_heartbeat_rejection_returns_reauth_error_and_releases_port() {
+    use pencil_display::heartbeat::{self, Reporter};
+    use pencil_display::session::{BoundSessionServer, SessionServerOptions};
+    let (origin, state) = start_stub_center(true).await;
+    state.lock().unwrap().heartbeat = StatusCode::UNAUTHORIZED;
+    let server = BoundSessionServer::bind(
+        SessionServerOptions::new(
+            "127.0.0.1:0".parse().unwrap(),
+            DisplayRect::new(0, 0, 1920, 1080).unwrap(),
+            Duration::from_millis(33),
+        ),
+        Arc::new(DummyBackend),
+    )
+    .unwrap();
+    let addr = server.address();
+    let reporter = Reporter {
+        origin,
+        host_id: "host-1".into(),
+        token: "revoked".into(),
+        endpoints: vec![format!("wss://{addr}/session")],
+        fingerprint: Some(server.fingerprint().into()),
+        name: None,
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        heartbeat::serve(server, &reqwest::Client::new(), reporter),
+    )
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().to_string().contains("--reregister"));
+    assert!(TcpListener::bind(addr).await.is_ok());
 }
