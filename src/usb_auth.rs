@@ -13,7 +13,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::usb::UsbStream;
-use crate::usb_pairing_store::PairingCredential;
+use crate::usb_pairing_store::{PairingCredential, PendingPairing};
 
 pub const PROTOCOL_VERSION: u8 = 2;
 
@@ -54,7 +54,7 @@ impl std::fmt::Display for UsbAuthFailure {
                 "iPad에 USB 자격을 저장하지 못했습니다. iPad 잠금을 해제하고 다시 시도하세요."
             ),
             Self::HostStorageFailed(e) => {
-                write!(f, "Windows에 USB 자격을 저장하지 못했습니다: {e}")
+                write!(f, "컴퓨터에 USB 자격을 저장하지 못했습니다: {e}")
             }
             Self::Protocol(e) => write!(f, "USB V2 인증 오류: {e}"),
         }
@@ -243,19 +243,13 @@ async fn recv_msg(socket: &mut WebSocketStream<Box<dyn UsbStream>>) -> Result<Wi
 }
 
 /// Runs V2 6-digit mutual pairing as the desktop client.
-/// Persists via `save_host` BEFORE sending `pair_finish`, and calls `rollback_host`
-/// if iPad does not confirm durable Keychain storage with `Ready`. Never downgrades to V1.
-pub async fn pair_client<SaveFn, RollbackFn>(
+/// Stage durable host storage before PairFinish; only publish after a matching Ready.
+pub async fn pair_client(
     socket: &mut WebSocketStream<Box<dyn UsbStream>>,
     code6: &str,
     device_hint: &str,
-    mut save_host: SaveFn,
-    mut rollback_host: RollbackFn,
-) -> Result<PairingCredential>
-where
-    SaveFn: FnMut(&PairingCredential) -> Result<()>,
-    RollbackFn: FnMut(&str),
-{
+    store_dir: &std::path::Path,
+) -> Result<PairingCredential> {
     ensure!(valid_pair_code(code6), UsbAuthFailure::InvalidCode);
 
     let rng = SystemRandom::new();
@@ -334,17 +328,20 @@ where
         device_hint: device_hint.to_string(),
         secret,
     };
-    if let Err(err) = save_host(&cred) {
-        let _ = send_msg(
-            socket,
-            &WireMsg::Error {
-                v: PROTOCOL_VERSION,
-                code: "host_storage_failed".into(),
-            },
-        )
-        .await;
-        bail!(UsbAuthFailure::HostStorageFailed(err.to_string()));
-    }
+    let pending = match PendingPairing::stage(store_dir, &cred) {
+        Ok(pending) => pending,
+        Err(err) => {
+            let _ = send_msg(
+                socket,
+                &WireMsg::Error {
+                    v: PROTOCOL_VERSION,
+                    code: "host_storage_failed".into(),
+                },
+            )
+            .await;
+            bail!(UsbAuthFailure::HostStorageFailed(err.to_string()));
+        }
+    };
 
     let c_proof = pair_proof(
         &auth_key,
@@ -354,39 +351,30 @@ where
         &c_nonce,
         &s_nonce,
     );
-    if let Err(err) = send_msg(
+    send_msg(
         socket,
         &WireMsg::PairFinish {
             v: PROTOCOL_VERSION,
             c_proof: to_hex(&c_proof),
         },
     )
-    .await
-    {
-        rollback_host(&pairing_id);
-        return Err(err);
-    }
+    .await?;
 
-    match recv_msg(socket).await {
-        Ok(WireMsg::Ready {
+    match recv_msg(socket).await? {
+        WireMsg::Ready {
             v,
             paired: true,
             pairing_id: ack_id,
-        }) if v == PROTOCOL_VERSION && ack_id == pairing_id => Ok(cred),
-        Ok(WireMsg::Error { code, .. }) => {
-            rollback_host(&pairing_id);
-            bail!(map_error_code(&code))
+        } if v == PROTOCOL_VERSION && ack_id == pairing_id => {
+            pending
+                .commit()
+                .map_err(|err| UsbAuthFailure::HostStorageFailed(err.to_string()))?;
+            Ok(cred)
         }
-        Ok(_) => {
-            rollback_host(&pairing_id);
-            bail!(UsbAuthFailure::Protocol(
-                "unexpected final ACK from iPad".into()
-            ))
-        }
-        Err(err) => {
-            rollback_host(&pairing_id);
-            Err(err)
-        }
+        WireMsg::Error { code, .. } => bail!(map_error_code(&code)),
+        _ => bail!(UsbAuthFailure::Protocol(
+            "unexpected final ACK from iPad".into()
+        )),
     }
 }
 

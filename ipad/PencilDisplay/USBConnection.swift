@@ -87,6 +87,8 @@ final class USBConnection: ObservableObject {
     @Published private(set) var active = false
     @Published private(set) var liveFPS: Int = 0
 
+    @Published private(set) var decodeLatencyMS: Int?
+
     private let store = USBPairingStore()
     private let pairingServer = USBPairingServer()
     private var listener: NWListener?
@@ -95,7 +97,8 @@ final class USBConnection: ObservableObject {
     private var authenticationTimer: Task<Void, Never>?
     private var expiryTimer: Task<Void, Never>?
     private let queue = DispatchQueue(label: "StrokeSpan.usb")
-    private var pending: [PenSample] = []
+    private var pending = PenQueue()
+    private var decoder: LatestFrameDecoder<UIImage?>?
     private var writing = false
     private var fpsFrameCount = 0
     private var fpsWindowStart: TimeInterval = 0
@@ -218,11 +221,8 @@ final class USBConnection: ObservableObject {
                         }
                     }
                     if self.peer === connection {
-                        self.peer = nil; self.frame = nil; self.active = false
-                        self.liveFPS = 0; self.fpsFrameCount = 0; self.fpsWindowStart = 0
-                        self.pending.removeAll(); self.writing = false
+                        self.clearStream()
                         self.status = "USB disconnected. Reconnect the cable or choose 바로 연결 in Windows."
-                        UIApplication.shared.isIdleTimerDisabled = false
                     }
                 default: break
                 }
@@ -286,6 +286,13 @@ final class USBConnection: ObservableObject {
         codeExpiresAt = pairingServer.expiresAt
         refreshPairings()
         peer = connection
+        decoder = LatestFrameDecoder { [weak self] image, ms in
+            guard let self, self.peer === connection else { return }
+            guard let image else { connection.cancel(); return }
+            self.frame = image
+            self.decodeLatencyMS = ms
+            self.recordFrameFPS()
+        }
         active = true
         status = "USB direct connection"
         write(reply, on: connection) { error in
@@ -313,79 +320,35 @@ final class USBConnection: ObservableObject {
 
     private func receive(_ connection: NWConnection) {
         connection.receiveMessage { [weak self] data, context, _, error in
-            guard let self else { return }
-            if let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata,
-               metadata.opcode == .ping || metadata.opcode == .pong {
-                self.receive(connection)
-                return
-            }
-            guard error == nil, let data, data.count <= 8 * 1024 * 1024 else {
-                Task { @MainActor in
-                    if self.peer === connection { connection.cancel() }
-                }
-                return
-            }
-            if AudioMirrorPlayer.isAudioPacket(data) {
-                AudioMirrorPlayer.shared.enqueue(packet: data)
-                self.receive(connection)
-                return
-            }
-            // Decode JPEG on the USB background queue so the main UI thread never stalls.
-            let decoded = UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
-            self.receive(connection)
-            guard let image = decoded else {
-                Task { @MainActor in
-                    if self.peer === connection { connection.cancel() }
-                }
-                return
-            }
+            let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+            let opcode = metadata?.opcode
             Task { @MainActor in
-                guard self.peer === connection else { return }
-                self.frame = image
-                self.recordFrameFPS()
+                guard let self, self.peer === connection else { return }
+                guard error == nil, opcode != .close else { connection.cancel(); return }
+                if opcode == .ping || opcode == .pong {
+                    self.receive(connection)
+                    return
+                }
+                guard let data, data.count <= 8 * 1024 * 1024 else { connection.cancel(); return }
+                if AudioMirrorPlayer.isAudioPacket(data) {
+                    AudioMirrorPlayer.shared.enqueue(packet: data)
+                } else {
+                    self.decoder?.submit(data)
+                }
+                self.receive(connection)
             }
         }
     }
 
     func send(_ sample: PenSample) {
         guard active, let peer else { return }
-        if sample.click == .scroll {
-            if pending.last?.click == .scroll,
-               let prev = pending.last?.scroll_y,
-               let cur = sample.scroll_y
-            {
-                let merged = max(-18.0, min(18.0, prev + cur))
-                pending[pending.count - 1] = PenSample(
-                    phase: .move,
-                    x: sample.x,
-                    y: sample.y,
-                    pressure: 0,
-                    tilt_x: 0,
-                    tilt_y: 0,
-                    click: .scroll,
-                    scroll_y: merged
-                )
-            } else if pending.count < 128 {
-                pending.append(sample)
-            }
-        } else if (sample.click == nil || sample.click == .drag || sample.click == .smart),
-                  sample.phase == .move
-        {
-            if pending.last?.phase == .move && pending.last?.click == sample.click {
-                pending[pending.count - 1] = sample
-            } else if pending.count < 128 {
-                pending.append(sample)
-            }
-        } else {
-            guard pending.count < 128 else { peer.cancel(); return }
-            pending.append(sample)
-        }
+        guard pending.enqueue(sample) else { peer.cancel(); return }
         drain(peer)
     }
 
     private func drain(_ connection: NWConnection) {
-        guard peer === connection, !writing, !pending.isEmpty else { return }
-        guard let data = try? JSONEncoder().encode(pending.removeFirst()) else { return }
+        guard peer === connection, !writing, let sample = pending.pop() else { return }
+        guard let data = try? JSONEncoder().encode(sample) else { connection.cancel(); return }
         writing = true
         write(data, on: connection) { [weak self] error in
             Task { @MainActor in
@@ -405,12 +368,18 @@ final class USBConnection: ObservableObject {
 
     func stop() {
         stopListener()
-        peer?.cancel(); peer = nil; frame = nil; active = false
-        liveFPS = 0; fpsFrameCount = 0; fpsWindowStart = 0
-        pending.removeAll(); writing = false
+        peer?.cancel()
+        clearStream()
         pairingServer.clearCode()
         code = ""; codeExpiresAt = nil; listening = false
         status = "USB is off."
+    }
+
+    private func clearStream() {
+        peer = nil; frame = nil; active = false
+        decoder = nil; decodeLatencyMS = nil
+        liveFPS = 0; fpsFrameCount = 0; fpsWindowStart = 0
+        pending = PenQueue(); writing = false
         UIApplication.shared.isIdleTimerDisabled = false
         AudioMirrorPlayer.shared.stop()
     }

@@ -16,19 +16,28 @@ enum SecretStore {
         return String(data: data, encoding: .utf8)
     }
 
-    static func write(_ key: String, _ value: String?) {
+    @discardableResult
+    static func write(_ key: String, _ value: String?, replace: Bool = true) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "StrokeSpan",
             kSecAttrAccount as String: key
         ]
-        SecItemDelete(query as CFDictionary)
-        if let value {
-            var item = query
-            item[kSecValueData as String] = Data(value.utf8)
-            item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            SecItemAdd(item as CFDictionary, nil)
+        guard let value else {
+            let status = SecItemDelete(query as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
         }
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(value.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        if replace {
+            let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+            if status == errSecSuccess { return true }
+            guard status == errSecItemNotFound else { return false }
+        }
+        let item = query.merging(attributes) { _, new in new }
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 }
 

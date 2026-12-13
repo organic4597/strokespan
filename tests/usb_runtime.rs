@@ -151,10 +151,17 @@ mod v2_pairing_tests {
         dir
     }
 
+    enum Ack {
+        Ready,
+        StorageFailure,
+        Mismatch,
+        Stall(tokio::sync::oneshot::Sender<()>),
+    }
+
     async fn mock_ipad_pair_server(
         expected_code: &'static str,
         pairing_id: &'static str,
-        fail_ipad_storage: bool,
+        ack: Ack,
     ) -> (
         std::net::SocketAddr,
         tokio::task::JoinHandle<Option<[u8; 32]>>,
@@ -235,7 +242,12 @@ mod v2_pairing_tests {
                 _ => return None,
             }
 
-            if fail_ipad_storage {
+            if let Ack::Stall(finished) = ack {
+                finished.send(()).unwrap();
+                let _ = ws.next().await;
+                return None;
+            }
+            if matches!(ack, Ack::StorageFailure) {
                 let err = serde_json::to_string(&WireMsg::Error {
                     v: PROTOCOL_VERSION,
                     code: "ipad_storage_failed".into(),
@@ -248,7 +260,12 @@ mod v2_pairing_tests {
             let ready = serde_json::to_string(&WireMsg::Ready {
                 v: PROTOCOL_VERSION,
                 paired: true,
-                pairing_id: pairing_id.into(),
+                pairing_id: if matches!(ack, Ack::Mismatch) {
+                    "other"
+                } else {
+                    pairing_id
+                }
+                .into(),
             })
             .unwrap();
             ws.send(Message::Text(ready.into())).await.unwrap();
@@ -330,7 +347,14 @@ mod v2_pairing_tests {
     #[tokio::test]
     async fn v2_pair_leading_zero_persists_and_resumes_cleanly() {
         let dir = temp_dir();
-        let (addr, server_handle) = mock_ipad_pair_server("004219", "pair-uuid-1", false).await;
+        let previous = usb_pairing_store::PairingCredential {
+            pairing_id: "old".into(),
+            device_hint: "ipad-serial-1".into(),
+            secret: [7; 32],
+        };
+        usb_pairing_store::save(&dir, &[previous]).unwrap();
+        let (addr, server_handle) =
+            mock_ipad_pair_server("004219", "pair-uuid-1", Ack::Ready).await;
         let stream = Box::new(tokio::net::TcpStream::connect(addr).await.unwrap());
         let (session, cred) = RunningUsbSession::pair_v2_from_stream(
             stream,
@@ -352,6 +376,7 @@ mod v2_pairing_tests {
         // Now resume with persisted credential without any 6-digit code
         let resume_addr = mock_ipad_resume_server(Some(("pair-uuid-1", server_secret))).await;
         let stream2 = Box::new(tokio::net::TcpStream::connect(resume_addr).await.unwrap());
+        let cred = usb_pairing_store::load(&dir).unwrap().pop().unwrap();
         let resumed = RunningUsbSession::resume_v2_from_stream(
             stream2,
             "ipad-serial-1".into(),
@@ -369,7 +394,8 @@ mod v2_pairing_tests {
     #[tokio::test]
     async fn v2_pair_ipad_storage_failure_rolls_back_host_store() {
         let dir = temp_dir();
-        let (addr, _server_handle) = mock_ipad_pair_server("012345", "pair-uuid-2", true).await;
+        let (addr, _server_handle) =
+            mock_ipad_pair_server("012345", "pair-uuid-2", Ack::StorageFailure).await;
         let stream = Box::new(tokio::net::TcpStream::connect(addr).await.unwrap());
         let err = RunningUsbSession::pair_v2_from_stream(
             stream,
@@ -387,9 +413,84 @@ mod v2_pairing_tests {
     }
 
     #[tokio::test]
+    async fn v2_repair_preserves_previous_store_until_matching_ready() {
+        let dir = temp_dir();
+        let previous = usb_pairing_store::PairingCredential {
+            pairing_id: "old".into(),
+            device_hint: "ipad".into(),
+            secret: [7; 32],
+        };
+        usb_pairing_store::save(&dir, std::slice::from_ref(&previous)).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (stalled, _waiting) = tokio::sync::oneshot::channel();
+        for (ack, cancel) in [
+            (Ack::StorageFailure, None),
+            (Ack::Mismatch, None),
+            (Ack::Stall(tx), Some(rx)),
+            (Ack::Stall(stalled), None),
+        ] {
+            let expect_timeout = matches!(ack, Ack::Stall(_)) && cancel.is_none();
+            let (addr, server) = mock_ipad_pair_server("000001", "new", ack).await;
+            let stream = Box::new(TcpStream::connect(addr).await.unwrap());
+            let start = RunningUsbSession::pair_v2_from_stream(
+                stream,
+                "ipad".into(),
+                "000001".into(),
+                &dir,
+                v2_backend(),
+                DisplayRect::new(0, 0, 100, 100).unwrap(),
+                Duration::from_millis(20),
+            );
+            if let Some(cancel) = cancel {
+                tokio::select! {
+                    result = cancel => result.unwrap(),
+                    _ = start => panic!("pairing ended before cancellation"),
+                }
+            } else {
+                let err = timeout(Duration::from_secs(12), start)
+                    .await
+                    .unwrap()
+                    .err()
+                    .unwrap();
+                assert_eq!(err.is::<tokio::time::error::Elapsed>(), expect_timeout);
+            }
+            server.await.unwrap();
+            assert!(usb_pairing_store::load(&dir).unwrap() == std::slice::from_ref(&previous));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_silent_websocket_peer_times_out_before_capture() {
+        let (client, _silent_peer) = tokio::io::duplex(4096);
+        let backend = v2_backend();
+        let cred = usb_pairing_store::PairingCredential {
+            pairing_id: "old".into(),
+            device_hint: "ipad".into(),
+            secret: [7; 32],
+        };
+        let start = RunningUsbSession::resume_v2_from_stream(
+            Box::new(client),
+            "ipad".into(),
+            &cred,
+            backend.clone(),
+            DisplayRect::new(0, 0, 100, 100).unwrap(),
+            Duration::from_millis(20),
+        );
+        let err = timeout(Duration::from_secs(7), start)
+            .await
+            .expect("unbounded upgrade")
+            .err()
+            .unwrap();
+        assert!(err.is::<tokio::time::error::Elapsed>());
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn v2_pair_wrong_code_and_revoked_resume_fail_without_downgrade() {
         let dir = temp_dir();
-        let (addr, _) = mock_ipad_pair_server("012345", "pair-uuid-3", false).await;
+        let (addr, _) = mock_ipad_pair_server("012345", "pair-uuid-3", Ack::Ready).await;
         let stream = Box::new(tokio::net::TcpStream::connect(addr).await.unwrap());
         let err = RunningUsbSession::pair_v2_from_stream(
             stream,

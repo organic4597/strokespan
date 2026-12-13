@@ -86,6 +86,10 @@ fn parse_devices(reply: &Dictionary) -> Result<Vec<UsbDevice>> {
 }
 
 pub async fn connect(serial: Option<&str>) -> Result<Box<dyn UsbStream>> {
+    connect_device(resolve_device(serial).await?.device_id).await
+}
+
+pub async fn resolve_device(serial: Option<&str>) -> Result<UsbDevice> {
     let UsbProbe::Ready(mut candidates) = probe_devices().await? else {
         anyhow::bail!("Apple device service unavailable. Start Apple Devices or usbmuxd");
     };
@@ -95,7 +99,7 @@ pub async fn connect(serial: Option<&str>) -> Result<Box<dyn UsbStream>> {
         "connect exactly one trusted USB iPad, or use --usb-device <serial>. Found {} matching USB devices",
         candidates.len()
     );
-    connect_device(candidates[0].device_id).await
+    Ok(candidates.swap_remove(0))
 }
 
 pub async fn connect_device(device_id: u64) -> Result<Box<dyn UsbStream>> {
