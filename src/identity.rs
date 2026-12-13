@@ -36,9 +36,13 @@ impl Identity {
         };
         let plain = unseal(&sealed)
             .with_context(|| format!("cannot decrypt identity file: {}", path.display()))?;
-        serde_json::from_slice(&plain)
-            .with_context(|| format!("identity file is corrupt: {}", path.display()))
-            .map(Some)
+        let identity: Self = serde_json::from_slice(&plain)
+            .with_context(|| format!("identity file is corrupt: {}", path.display()))?;
+        #[cfg(target_os = "macos")]
+        if sealed.starts_with(b"{") {
+            identity.save(dir)?;
+        }
+        Ok(Some(identity))
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -174,14 +178,98 @@ pub(crate) fn unseal(cipher: &[u8]) -> Result<Vec<u8>> {
     Ok(plain)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn seal(plain: &[u8]) -> Result<Vec<u8>> {
     Ok(plain.to_vec())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn unseal(cipher: &[u8]) -> Result<Vec<u8>> {
     Ok(cipher.to_vec())
+}
+
+#[cfg(target_os = "macos")]
+fn storage_key(create: bool) -> Result<[u8; 32]> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use security_framework::os::macos::{keychain::SecKeychain, passwords::find_generic_password};
+    const SERVICE: &str = "online.pyochang.strokespan";
+    const ACCOUNT: &str = "storage-key-v1";
+    let read = || find_generic_password(None, SERVICE, ACCOUNT);
+    let (data, _) = match read() {
+        Ok(found) => found,
+        Err(error) if create && error.code() == -25300 => {
+            let mut key = [0; 32];
+            SystemRandom::new()
+                .fill(&mut key)
+                .map_err(|_| anyhow::anyhow!("generate storage key"))?;
+            // Add, never replace: another launch may have won the race.
+            if let Err(error) = SecKeychain::default()?.add_generic_password(SERVICE, ACCOUNT, &key)
+                && error.code() != -25299
+            {
+                return Err(error.into());
+            }
+            read()?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    data.as_ref()
+        .try_into()
+        .context("invalid StrokeSpan Keychain key length")
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn seal(plain: &[u8]) -> Result<Vec<u8>> {
+    protected::encrypt(&storage_key(true)?, plain)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn unseal(cipher: &[u8]) -> Result<Vec<u8>> {
+    if cipher.starts_with(b"{") {
+        return Ok(cipher.to_vec());
+    }
+    protected::decrypt(&storage_key(false)?, cipher)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+mod protected {
+    use anyhow::{Result, anyhow, ensure};
+    use ring::{
+        aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
+        rand::{SecureRandom, SystemRandom},
+    };
+    const HEADER: &[u8] = b"SSK1";
+    fn key(bytes: &[u8; 32]) -> Result<LessSafeKey> {
+        Ok(LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, bytes).map_err(|_| anyhow!("invalid storage key"))?,
+        ))
+    }
+    pub(super) fn encrypt(bytes: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>> {
+        let mut iv = [0; 12];
+        SystemRandom::new()
+            .fill(&mut iv)
+            .map_err(|_| anyhow!("generate storage nonce"))?;
+        let mut body = plain.to_vec();
+        key(bytes)?
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(iv),
+                Aad::from(HEADER),
+                &mut body,
+            )
+            .map_err(|_| anyhow!("encrypt identity"))?;
+        Ok([HEADER, &iv, &body].concat())
+    }
+    pub(super) fn decrypt(bytes: &[u8; 32], cipher: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            cipher.starts_with(HEADER) && cipher.len() >= 32,
+            "invalid encrypted file"
+        );
+        let mut body = cipher[16..].to_vec();
+        let nonce = Nonce::assume_unique_for_key(cipher[4..16].try_into()?);
+        Ok(key(bytes)?
+            .open_in_place(nonce, Aad::from(HEADER), &mut body)
+            .map_err(|_| anyhow!("identity authentication failed"))?
+            .to_vec())
+    }
 }
 
 mod b64_bytes {
@@ -277,4 +365,16 @@ mod tests {
             "token-2"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn protected_file_rejects_tampering_and_wrong_keys() {
+    let key = [42; 32];
+    let mut sealed = protected::encrypt(&key, b"test only").unwrap();
+    assert_eq!(protected::decrypt(&key, &sealed).unwrap(), b"test only");
+    assert!(protected::decrypt(&[41; 32], &sealed).is_err());
+    sealed[12] ^= 1;
+    assert!(protected::decrypt(&key, &sealed).is_err());
+    assert!(protected::decrypt(&key, &sealed[..8]).is_err());
 }
