@@ -1350,7 +1350,6 @@ struct Palette {
     muted: Color32,
     accent: Color32,
     selected_bg: Color32,
-    green: Color32,
     warn: Color32,
 }
 
@@ -1366,7 +1365,6 @@ impl Palette {
             muted: Color32::from_rgb(107, 106, 102),  // #6B6A66 calm secondary
             accent: Color32::from_rgb(37, 99, 235),   // #2563EB single brand accent
             selected_bg: Color32::from_rgb(232, 238, 252), // subtle selection wash
-            green: Color32::from_rgb(22, 163, 74),    // #16A34A status dot
             warn: Color32::from_rgb(217, 119, 6),     // #D97706 amber
         }
     }
@@ -1382,7 +1380,6 @@ impl Palette {
             muted: Color32::from_rgb(158, 158, 168), // #9E9EA8 secondary
             accent: Color32::from_rgb(59, 130, 246), // #3B82F6 single brand accent
             selected_bg: Color32::from_rgb(37, 42, 54), // subtle selection wash
-            green: Color32::from_rgb(34, 197, 94), // #22C55E status dot
             warn: Color32::from_rgb(245, 158, 11), // #F59E0B amber
         }
     }
