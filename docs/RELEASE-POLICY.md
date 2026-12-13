@@ -1,6 +1,6 @@
 # 브랜치 전략·릴리스 채널과 운영 반영
 
-기준일: 2026-12-12
+기준일: 2026-12-13
 
 ## 1. GitHub 브랜치 구조 (`main` / `develop`)
 
@@ -16,7 +16,7 @@
 ## 2. 릴리스 채널
 
 - **개발 (`develop`)**: 168 개발 서버에서 구현·자동 테스트를 수행한다. 101 운영 서버에서 직접 빌드·실험하지 않는다.
-- **베타 (`vX.Y.Z-beta.N`)**: `develop` 커밋에서 같은 커밋의 4종 호스트/센터 빌드와 신규 iPad IPA를 모아 `SHA256SUMS.txt`를 생성하고 GitHub **Pre-release**로 게시한다.
+- **베타 (`vX.Y.Z-beta.N`)**: `develop` 커밋에서 같은 커밋의 호스트 2종, 센터 1종, 신규 iPad IPA를 모아 `SHA256SUMS.txt`를 생성하고 GitHub **Pre-release**로 게시한다.
   - `strokespan-release-sync.timer`가 최신 게시 릴리스(프리릴리스 포함)를 검증 후 `/home1/strokespan/data/releases`에 동기화하여 웹에서 즉시 설치·실기기 검증할 수 있게 한다.
   - 이전 릴리스의 구버전 IPA를 새 베타 기능 검증본으로 자동 이월하지 않는다.
 - **정식 (`vX.Y.Z`, `main`)**: 베타에서 실기기 핵심 시나리오가 확인된 커밋을 `main`으로 fast-forward/병합하고 정식 GitHub Release 태그를 발행한다.
