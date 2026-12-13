@@ -1,6 +1,6 @@
 # StrokeSpan 개발 로드맵
 
-기준일: 2026-12-13 · 최신 베타: `v0.3.0-beta.18` (`iPad 0.3.0 (17)`)
+기준일: 2026-12-13 · 설계 기준 베타: `v0.3.0-beta.18` (`iPad 0.3.0 (17)`)
 
 ## 완료된 기반 (`v0.3.0-beta.1` ~ `beta.18`)
 
@@ -11,20 +11,22 @@
 ## 향후 단계별 로드맵
 
 ### 1단계 · JPEG 파이프라인 완성 (`v0.3.0-beta.19`)
-- DXGI 쌍선형 축소를 4스레드 워커 풀로 이관해 유선 `좋음` 모드 **55~60 FPS** 달성
+- DXGI 쌍선형 축소를 4스레드 워커 풀로 이관해 유선 `좋음` 모드 **55~60 FPS** 목표
 - iPad `AudioMirrorPlayer` 언더런 시 자동 `pause()` + 80ms(4청크) 재버퍼링으로 무선 오디오 끊김 완화
 
 ### 2단계 · 하드웨어 H.264/HEVC 스트리밍 엔진 (`v0.4.0`)
 - Windows **Media Foundation 하드웨어 인코더(NVENC/QSV/AMF)** + D3D11 GPU 스케일링/NV12 변환
 - macOS **ScreenCaptureKit + VideoToolbox** 하드웨어 인코딩
 - iPadOS **VideoToolbox (`VTDecompressionSession`)** 하드웨어 디코딩 (`VID1` 프로토콜, JPEG 폴백 유지)
-- 목표: 프레임 크기 1/10 절감(40~80 KB), **무선 고화질 QHD 60 FPS + 오디오 무끊김**
+- 검증 목표: 고화질 평균 40~80 kB/프레임, 무선 QHD 60 FPS, 30분 오디오 드롭 0회. 압축률은 동일 장면 JPEG 대비 실측
 
 ### 3단계 · 자체 Windows 드라이버 번들 (`v0.5.0`)
 - **가상 디스플레이 (IDD · UMDF 2.0)**: iPad 비율 전용 가상 보조 모니터 생성(확장 디스플레이)
 - **가상 오디오/마이크 (WaveRT)**: `StrokeSpan Microphone` 장치 생성(iPad→PC 양방향 음성)
-- **가상 HID 펜 디지타이저 (VHF)**: 네이티브 하드웨어 펜 인식(필압·기울기·호버·UAC 호환)
-- EV 코드 서명 + WHQL 인증 또는 검증된 오픈소스 드라이버 통합 인스톨러 제공
+- **가상 HID 펜 디지타이저 (VHF)**: 네이티브 하드웨어 펜 인식(필압·기울기·호버·지우개, 앱별 검증 필요)
+- 개발·검증판: WDK 빌드와 격리 Windows용 테스트 MSI. 일반 배포용 Microsoft 서명과 인증은 별도 단계
+
+[세부 설계](superpowers/specs/2026-12-13-streaming-v05-design.md) · [작업별 검증 계획](superpowers/plans/2026-12-13-streaming-v05.md)
 
 ### 4단계 · AI 실시간 캔버스·음성 협업 진입점 (`v1.0`)
 - iPad 실시간 필기·마킹·강조 벡터 레이어의 PC 양방향 미러링
