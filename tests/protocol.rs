@@ -161,7 +161,7 @@ fn vhf_contact_hover_and_eraser_are_distinct() {
     let pen = stroke.accept(sample, display).unwrap();
     assert_eq!(
         pen.hid_report_fitted(display),
-        [1, 14, 255, 127, 0, 0, 0, 2, 231, 20]
+        [1, 15, 255, 127, 0, 0, 0, 2, 231, 20]
     );
     let lifted = stroke.release_all()[0].hid_report_fitted(display);
     assert_eq!(&lifted[0..2], &[1, 0]);

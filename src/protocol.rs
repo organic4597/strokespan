@@ -93,7 +93,7 @@ impl PixelPen {
         let flags = match (self.phase, self.click) {
             (PenPhase::Up, _) => 0,
             (_, Some(ClickButton::Hover)) => 2,
-            (_, Some(ClickButton::Eraser)) => 14,
+            (_, Some(ClickButton::Eraser)) => 15,
             _ => 3,
         };
         let [pl, ph] = if flags <= 2 {
