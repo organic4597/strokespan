@@ -22,7 +22,7 @@
 
 ### 3단계 · 자체 Windows 드라이버 번들 (`v0.5.0`)
 - **가상 디스플레이 (IDD · UMDF 2.0)**: iPad 비율 전용 가상 보조 모니터 생성(확장 디스플레이)
-- **가상 오디오/마이크 (WaveRT)**: `StrokeSpan Microphone` 장치 생성(iPad→PC 양방향 음성)
+- **가상 오디오/마이크 (WaveRT)**: `StrokeSpan Microphone` 장치 생성(iPad→PC 음성, PC별 허용 기억 및 매 연결 수동 켜기)
 - **가상 HID 펜 디지타이저 (VHF)**: 네이티브 하드웨어 펜 인식(필압·기울기·호버·지우개, 앱별 검증 필요)
 - 개발·검증판: WDK 빌드와 격리 Windows용 테스트 MSI. 일반 배포용 Microsoft 서명과 인증은 별도 단계
 
