@@ -108,3 +108,29 @@ final class LatestFrameDecoder<Output: Sendable> {
         worker.cancel()
     }
 }
+
+struct AudioQueuePolicy {
+    private(set) var generation: UInt64 = 0
+    private(set) var count = 0
+    private var startThreshold = 3
+
+    var shouldStart: Bool { count >= startThreshold }
+
+    mutating func enqueue() -> Bool {
+        guard count < 5 else { return false }
+        count += 1
+        return true
+    }
+
+    mutating func completed(generation: UInt64) {
+        guard generation == self.generation, count > 0 else { return }
+        count -= 1
+        if count == 0 { startThreshold = 4 }
+    }
+
+    mutating func reset() {
+        generation &+= 1
+        count = 0
+        startThreshold = 3
+    }
+}

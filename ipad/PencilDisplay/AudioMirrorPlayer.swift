@@ -75,8 +75,7 @@ final class AudioMirrorPlayer {
     private var isEnabled = true
     private var isMuted = false
     private var volume: Float = 1.0
-    private var queuedBuffers = 0
-    private let maxQueuedBuffers = 5
+    private var audioQueue = AudioQueuePolicy()
 
     static func isAudioPacket(_ data: Data) -> Bool {
         data.count >= 12
@@ -93,8 +92,8 @@ final class AudioMirrorPlayer {
             self.volume = max(0, min(1, volume))
             self.playerNode.volume = (enabled && !muted) ? self.volume : 0
             if !enabled {
+                self.audioQueue.reset()
                 self.playerNode.stop()
-                self.queuedBuffers = 0
             }
         }
     }
@@ -119,12 +118,8 @@ final class AudioMirrorPlayer {
             let frameCount = payloadCount / (Int(channels) * 2)
             guard frameCount > 0 else { return }
 
-            // Drop excess buffers to keep latency bounded under ~100ms.
-            if self.queuedBuffers >= self.maxQueuedBuffers {
-                return
-            }
-
             guard let format = self.ensureEngine(sampleRate: sampleRate, channels: channels),
+                  self.audioQueue.count < 5,
                   let buffer = AVAudioPCMBuffer(
                     pcmFormat: format,
                     frameCapacity: AVAudioFrameCount(frameCount)
@@ -135,26 +130,29 @@ final class AudioMirrorPlayer {
             guard let floatChannels = buffer.floatChannelData else { return }
 
             packet.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress?.advanced(by: 12) else { return }
-                let samples = base.assumingMemoryBound(to: Int16.self)
                 let chCount = Int(channels)
                 let scale: Float = 1.0 / 32768.0
                 for frame in 0..<frameCount {
                     for ch in 0..<chCount {
-                        let s = Int16(littleEndian: samples[frame * chCount + ch])
+                        let offset = 12 + (frame * chCount + ch) * 2
+                        let bits = UInt16(raw[offset]) | (UInt16(raw[offset + 1]) << 8)
+                        let s = Int16(bitPattern: bits)
                         floatChannels[ch][frame] = Float(s) * scale
                     }
                 }
             }
 
-            self.queuedBuffers += 1
-            self.playerNode.scheduleBuffer(buffer) { [weak self] in
+            guard self.audioQueue.enqueue() else { return }
+            let generation = self.audioQueue.generation
+            self.playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] type in
+                guard type == .dataPlayedBack else { return }
                 self?.queue.async {
-                    guard let self else { return }
-                    self.queuedBuffers = max(0, self.queuedBuffers - 1)
+                    guard let self, generation == self.audioQueue.generation else { return }
+                    self.audioQueue.completed(generation: generation)
+                    if self.audioQueue.count == 0 { self.playerNode.pause() }
                 }
             }
-            if !self.playerNode.isPlaying && self.queuedBuffers >= 3 {
+            if !self.playerNode.isPlaying && self.audioQueue.shouldStart {
                 self.playerNode.play()
             }
         }
@@ -162,11 +160,11 @@ final class AudioMirrorPlayer {
 
     func stop() {
         queue.async {
+            self.audioQueue.reset()
             self.playerNode.stop()
             if self.engine.isRunning {
                 self.engine.stop()
             }
-            self.queuedBuffers = 0
         }
     }
 
@@ -186,10 +184,9 @@ final class AudioMirrorPlayer {
             )
             try? AVAudioSession.sharedInstance().setActive(true)
 
-            if engine.isRunning {
-                playerNode.stop()
-                engine.stop()
-            }
+            audioQueue.reset()
+            playerNode.stop()
+            if engine.isRunning { engine.stop() }
             if !isEngineAttached {
                 engine.attach(playerNode)
                 isEngineAttached = true
@@ -201,7 +198,6 @@ final class AudioMirrorPlayer {
                 try engine.start()
                 configuredRate = sampleRate
                 configuredChannels = channels
-                queuedBuffers = 0
             } catch {
                 return nil
             }

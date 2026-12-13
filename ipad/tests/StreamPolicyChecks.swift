@@ -48,6 +48,26 @@ struct StreamPolicyChecks {
         retry.select(nil)
         precondition(!retry.accepts(authorized) && retry.target == nil)
 
+        var audio = AudioQueuePolicy()
+        let first = audio.generation
+        precondition(!audio.shouldStart)
+        for _ in 0..<2 { precondition(audio.enqueue() && !audio.shouldStart) }
+        precondition(audio.enqueue() && audio.shouldStart)
+        for _ in 0..<2 { precondition(audio.enqueue()) }
+        precondition(!audio.enqueue() && audio.count == 5)
+        for _ in 0..<5 { audio.completed(generation: first) }
+        precondition(audio.count == 0 && !audio.shouldStart)
+        for _ in 0..<3 { precondition(audio.enqueue() && !audio.shouldStart) }
+        precondition(audio.enqueue() && audio.shouldStart)
+        audio.reset()
+        let current = audio.generation
+        precondition(current != first && audio.count == 0)
+        precondition(audio.enqueue())
+        audio.completed(generation: first)
+        precondition(audio.count == 1)
+        audio.completed(generation: current)
+        precondition(audio.count == 0)
+
         var delivered: [Int] = []
         let decoder = LatestFrameDecoder<Int>(decode: { Int($0[0]) }) { value, ms in
             precondition(ms >= 0)
