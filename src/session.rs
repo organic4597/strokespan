@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::net::{SocketAddr, SocketAddrV4, TcpListener};
 use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
+    Arc, Condvar, Mutex,
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,10 +33,27 @@ const INPUT_LIMIT: usize = 512;
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Uncompressed top-down BGRA frame ready for parallel JPEG encoding.
+pub struct RawFrame {
+    pub pixels: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
+    pub quality: u8,
+    pub chroma_444: bool,
+}
+
 pub trait FrameSource {
     fn reduce_quality(&mut self, _by: u8) {}
     /// Returns an encoded frame, or `None` when the display has not changed.
     fn next_jpeg(&mut self) -> Result<Option<Vec<u8>>>;
+    /// Optional fast path: captures raw BGRA pixels into `reuse` so the session
+    /// can offload JPEG encoding across a 4-thread worker pool.
+    fn next_raw(&mut self, _reuse: Vec<u8>) -> Result<Option<RawFrame>> {
+        Ok(None)
+    }
+    fn supports_parallel_encode(&self) -> bool {
+        false
+    }
 }
 
 pub trait PenSink {
@@ -602,6 +620,140 @@ fn capture_interval(interval: Duration, idle: Duration) -> Duration {
     })
 }
 
+const ENCODE_WORKERS: usize = 4;
+
+struct EncodeQueue {
+    jobs: VecDeque<(u64, RawFrame)>,
+    closed: bool,
+}
+
+struct ParallelEncoderPool {
+    queue: Arc<(Mutex<EncodeQueue>, Condvar)>,
+    recycle: Arc<Mutex<Vec<Vec<u8>>>>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl ParallelEncoderPool {
+    fn new(worker_count: usize, frames: watch::Sender<Option<Bytes>>) -> Self {
+        let queue = Arc::new((
+            Mutex::new(EncodeQueue {
+                jobs: VecDeque::with_capacity(worker_count),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let recycle: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::with_capacity(6)));
+        let latest_sent = Arc::new(AtomicU64::new(0));
+        let mut workers = Vec::with_capacity(worker_count);
+
+        for idx in 0..worker_count {
+            let queue = Arc::clone(&queue);
+            let recycle = Arc::clone(&recycle);
+            let frames = frames.clone();
+            let latest_sent = Arc::clone(&latest_sent);
+            let handle = thread::Builder::new()
+                .name(format!("strokespan-enc-{idx}"))
+                .spawn(move || {
+                    let mut jpeg = Vec::with_capacity(256 * 1024);
+                    loop {
+                        let job = {
+                            let (lock, cvar) = &*queue;
+                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while state.jobs.is_empty() && !state.closed {
+                                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if state.closed {
+                                None
+                            } else {
+                                state.jobs.pop_front()
+                            }
+                        };
+                        let Some((seq, raw)) = job else {
+                            break;
+                        };
+                        if frames.is_closed() {
+                            break;
+                        }
+                        jpeg.clear();
+                        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, raw.quality);
+                        encoder.set_sampling_factor(if raw.chroma_444 {
+                            jpeg_encoder::SamplingFactor::F_1_1
+                        } else {
+                            jpeg_encoder::SamplingFactor::F_2_2
+                        });
+                        let ok = encoder
+                            .encode(
+                                &raw.pixels,
+                                raw.width,
+                                raw.height,
+                                jpeg_encoder::ColorType::Bgra,
+                            )
+                            .is_ok();
+                        // Return pixel buffer to the capture thread before publishing.
+                        if let Ok(mut pool) = recycle.lock()
+                            && pool.len() < 6
+                        {
+                            pool.push(raw.pixels);
+                        }
+                        if ok && latest_sent.fetch_max(seq, Ordering::AcqRel) < seq {
+                            let _ = frames.send(Some(Bytes::copy_from_slice(&jpeg)));
+                        }
+                    }
+                })
+                .expect("spawn jpeg encoder worker");
+            workers.push(handle);
+        }
+
+        Self {
+            queue,
+            recycle,
+            workers,
+        }
+    }
+
+    fn take_buffer(&self) -> Vec<u8> {
+        self.recycle
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_default()
+    }
+
+    fn submit(&self, seq: u64, raw: RawFrame) {
+        let (lock, cvar) = &*self.queue;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        // Keep queue bounded to worker count so latency never accumulates.
+        while state.jobs.len() >= ENCODE_WORKERS {
+            if let Some((_, dropped)) = state.jobs.pop_front()
+                && let Ok(mut pool) = self.recycle.lock()
+                && pool.len() < 6
+            {
+                pool.push(dropped.pixels);
+            }
+        }
+        state.jobs.push_back((seq, raw));
+        cvar.notify_one();
+    }
+}
+
+impl Drop for ParallelEncoderPool {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.jobs.clear();
+            cvar.notify_all();
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
 pub(crate) fn capture_frames(
     backend: Arc<dyn SessionBackend>,
     display: DisplayRect,
@@ -612,22 +764,39 @@ pub(crate) fn capture_frames(
 ) -> Result<()> {
     let _timer_guard = HighResTimerGuard::acquire();
     let mut capture = backend.open_capture(display)?;
+    let pool = capture
+        .supports_parallel_encode()
+        .then(|| ParallelEncoderPool::new(ENCODE_WORKERS, frames.clone()));
     let runtime = tokio::runtime::Handle::current();
     let mut last_change = Instant::now();
     let mut elapsed = Duration::ZERO;
     let mut polls = 0u64;
     let mut encoded = 0u64;
+    let mut seq = 0u64;
     while !frames.is_closed() {
         let start = Instant::now();
         capture.reduce_quality(reduction.load(Ordering::Relaxed));
-        let frame = capture.next_jpeg()?;
-        elapsed += start.elapsed();
-        polls += 1;
-        if let Some(jpeg) = frame {
-            last_change = Instant::now();
-            encoded += 1;
-            if frames.send(Some(jpeg.into())).is_err() {
-                break;
+        if let Some(pool) = pool.as_ref() {
+            let buf = pool.take_buffer();
+            let raw = capture.next_raw(buf)?;
+            elapsed += start.elapsed();
+            polls += 1;
+            if let Some(raw) = raw {
+                last_change = Instant::now();
+                encoded += 1;
+                seq += 1;
+                pool.submit(seq, raw);
+            }
+        } else {
+            let frame = capture.next_jpeg()?;
+            elapsed += start.elapsed();
+            polls += 1;
+            if let Some(jpeg) = frame {
+                last_change = Instant::now();
+                encoded += 1;
+                if frames.send(Some(jpeg.into())).is_err() {
+                    break;
+                }
             }
         }
         let last_input = *wake.borrow_and_update();
@@ -912,4 +1081,33 @@ fn slow_writes_reduce_quality_and_recovery_respects_user_limit() {
         budget.record(Duration::from_millis(2));
     }
     assert_eq!(budget.reduction(), 0);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn parallel_encoder_pool_encodes_valid_jpegs_across_workers() {
+    let (tx, mut rx) = watch::channel(None);
+    let pool = ParallelEncoderPool::new(ENCODE_WORKERS, tx);
+    for seq in 1..=8u64 {
+        let mut pixels = pool.take_buffer();
+        pixels.resize(32 * 32 * 4, (seq * 20) as u8);
+        pool.submit(
+            seq,
+            RawFrame {
+                pixels,
+                width: 32,
+                height: 32,
+                quality: 75,
+                chroma_444: false,
+            },
+        );
+    }
+    timeout(Duration::from_secs(2), rx.changed())
+        .await
+        .expect("encoder pool produced a frame")
+        .unwrap();
+    let jpeg = rx.borrow().clone().expect("jpeg bytes");
+    assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+    assert!(jpeg.ends_with(&[0xFF, 0xD9]));
+    drop(pool);
 }

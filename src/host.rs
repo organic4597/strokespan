@@ -92,11 +92,8 @@ struct DesktopCapture {
     next_topology_check: Instant,
 }
 
-impl FrameSource for DesktopCapture {
-    fn reduce_quality(&mut self, by: u8) {
-        self.capture.reduce_quality(by);
-    }
-    fn next_jpeg(&mut self) -> Result<Option<Vec<u8>>> {
+impl DesktopCapture {
+    fn check_topology(&mut self) -> Result<()> {
         let now = Instant::now();
         if now >= self.next_topology_check {
             ensure!(
@@ -105,7 +102,32 @@ impl FrameSource for DesktopCapture {
             );
             self.next_topology_check = now + Duration::from_secs(1);
         }
+        Ok(())
+    }
+}
+
+impl FrameSource for DesktopCapture {
+    fn reduce_quality(&mut self, by: u8) {
+        self.capture.reduce_quality(by);
+    }
+    fn next_jpeg(&mut self) -> Result<Option<Vec<u8>>> {
+        self.check_topology()?;
         self.capture.jpeg_if_changed()
+    }
+    fn supports_parallel_encode(&self) -> bool {
+        cfg!(windows)
+    }
+    fn next_raw(&mut self, reuse: Vec<u8>) -> Result<Option<pencil_display::session::RawFrame>> {
+        self.check_topology()?;
+        #[cfg(windows)]
+        {
+            self.capture.raw_if_changed(reuse)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = reuse;
+            Ok(None)
+        }
     }
 }
 

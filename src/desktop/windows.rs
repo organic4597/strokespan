@@ -166,6 +166,72 @@ impl Capture {
         self
     }
 
+    /// Captures raw top-down BGRA pixels into `reuse` when the display changed,
+    /// allowing `session::ParallelEncoderPool` to JPEG-encode across 4 worker threads.
+    pub fn raw_if_changed(
+        &mut self,
+        mut reuse: Vec<u8>,
+    ) -> Result<Option<crate::session::RawFrame>> {
+        let start = Instant::now();
+        let (left, top) = self.rect.origin();
+        let (width, height) = self.rect.size();
+        let rop = SRCCOPY | if self.layered { CAPTUREBLT } else { 0 };
+        if i32::from(self.width) == width && i32::from(self.height) == height {
+            check(unsafe {
+                BitBlt(
+                    self.surface.dc.0,
+                    0,
+                    0,
+                    width,
+                    height,
+                    self.desktop.0,
+                    left,
+                    top,
+                    rop,
+                )
+            })
+            .context("capture desktop")?;
+        } else {
+            check(unsafe {
+                StretchBlt(
+                    self.surface.dc.0,
+                    0,
+                    0,
+                    i32::from(self.width),
+                    i32::from(self.height),
+                    self.desktop.0,
+                    left,
+                    top,
+                    width,
+                    height,
+                    rop,
+                )
+            })
+            .context("capture desktop")?;
+        }
+        check(unsafe { GdiFlush() }).context("flush captured pixels")?;
+
+        let byte_len = usize::from(self.width) * usize::from(self.height) * 4;
+        let pixels =
+            unsafe { std::slice::from_raw_parts(self.surface.bits.cast::<u8>(), byte_len) };
+        if self.has_previous && self.previous == pixels {
+            self.capture_time += start.elapsed();
+            return Ok(None);
+        }
+        self.previous.copy_from_slice(pixels);
+        self.has_previous = true;
+        reuse.resize(byte_len, 0);
+        reuse.copy_from_slice(pixels);
+        self.capture_time += start.elapsed();
+        Ok(Some(crate::session::RawFrame {
+            pixels: reuse,
+            width: self.width,
+            height: self.height,
+            quality: self.quality.saturating_sub(self.reduction).max(40),
+            chroma_444: self.chroma_444 && self.reduction == 0,
+        }))
+    }
+
     /// Captures the display and encodes it only when the pixels changed.
     pub fn jpeg_if_changed(&mut self) -> Result<Option<Vec<u8>>> {
         let start = Instant::now();
