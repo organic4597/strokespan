@@ -90,6 +90,7 @@ final class USBConnection: ObservableObject {
     @Published private(set) var decodeLatencyMS: Int?
 
     private let store = USBPairingStore()
+    @Published private(set) var virtualPen = false
     let microphone = Microphone()
     private var authenticatedID: String?
     private let pairingServer = USBPairingServer()
@@ -240,7 +241,7 @@ final class USBConnection: ObservableObject {
                     self.failPending(connection, reply: nil, message: "USB connection closed during handshake.")
                     return
                 }
-                self.pairingServer.supportedCodecs = H264Decoder.codecs + ["mic1"]
+                self.pairingServer.supportedCodecs = H264Decoder.codecs + ["mic1", "pen1"]
                 let outcome = self.pairingServer.handleFirstMessage(data, store: self.store)
                 switch outcome {
                 case .sendAndContinue(let challenge):
@@ -340,7 +341,9 @@ final class USBConnection: ObservableObject {
                     return
                 }
                 guard let data, data.count <= 8 * 1024 * 1024 else { connection.cancel(); return }
-                if data == Data("MOK1".utf8), let id = self.authenticatedID {
+                if data == Data("POK1".utf8) {
+                    self.virtualPen = true
+                } else if data == Data("MOK1".utf8), let id = self.authenticatedID {
                     if !self.microphone.available {
                         self.microphone.connect("usb:" + id) { [weak self] packet, done in
                             guard self?.peer === connection else { done(); return }
@@ -395,6 +398,7 @@ final class USBConnection: ObservableObject {
     }
 
     private func clearStream() {
+        virtualPen = false
         microphone.disconnect()
         authenticatedID = nil
         peer = nil; frame = nil; active = false

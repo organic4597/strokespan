@@ -326,6 +326,7 @@ impl PenDevice {
                     PenPhase::Move => return post(LEFT_DRAGGED, LEFT_BUTTON, point, None),
                     PenPhase::Up => return post(LEFT_UP, LEFT_BUTTON, point, None),
                 },
+                ClickButton::Hover | ClickButton::Eraser => return Ok(()),
                 ClickButton::Smart => {
                     // Fall through to standard CGEvent pressure-capable mouse/pen injection.
                 }

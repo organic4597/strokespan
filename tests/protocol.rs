@@ -143,3 +143,27 @@ fn rejected_release_keeps_each_contact_available_for_cleanup() {
             .all(|p| p.phase == PenPhase::Up && p.pressure == 0)
     );
 }
+
+#[test]
+fn vhf_contact_hover_and_eraser_are_distinct() {
+    let display = DisplayRect::new(-100, 0, 100, 200).unwrap();
+    let mut stroke = Stroke::default();
+    let mut sample = sample(PenPhase::Move);
+    sample.click = Some(ClickButton::Hover);
+    let pen = stroke.accept(sample, display).unwrap();
+    assert_eq!(
+        pen.hid_report_fitted(display),
+        [1, 2, 255, 127, 0, 0, 0, 0, 231, 20]
+    );
+    assert!(stroke.release_all().is_empty());
+    sample.click = Some(ClickButton::Eraser);
+    sample.phase = PenPhase::Down;
+    let pen = stroke.accept(sample, display).unwrap();
+    assert_eq!(
+        pen.hid_report_fitted(display),
+        [1, 14, 255, 127, 0, 0, 0, 2, 231, 20]
+    );
+    let lifted = stroke.release_all()[0].hid_report_fitted(display);
+    assert_eq!(&lifted[0..2], &[1, 0]);
+    assert_eq!(&lifted[6..8], &[0, 0]);
+}

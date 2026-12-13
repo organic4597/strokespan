@@ -79,6 +79,7 @@ final class DisplayConnection: ObservableObject {
     @Published private(set) var attempt = 0
     @Published private(set) var remoteAddress: String?
 
+    @Published private(set) var virtualPen = false
     let microphone = Microphone()
     private var registeredHost: String?
     private let defaults = UserDefaults.standard
@@ -208,6 +209,7 @@ final class DisplayConnection: ObservableObject {
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         let micID = registeredHost.map { "account:" + $0 } ?? "tls:" + pairing.fingerprint
         var request = URLRequest(url: pairing.endpoint)
+        request.setValue("PEN1", forHTTPHeaderField: "X-StrokeSpan-Pen")
         request.setValue("MIC1", forHTTPHeaderField: "X-StrokeSpan-Mic")
         request.setValue((H264Decoder.codecs + ["jpeg"]).joined(separator: ","), forHTTPHeaderField: "X-StrokeSpan-Codecs")
         request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
@@ -248,6 +250,7 @@ final class DisplayConnection: ObservableObject {
                         self.fail("The PC sent an image this iPad cannot read.")
                         return
                     }
+                    if data == Data("POK1".utf8) { self.virtualPen = true; continue }
                     if data == Data("MOK1".utf8) {
                         guard !self.microphone.available else { continue }
                         self.microphone.connect(micID) { [weak self] packet, done in
@@ -321,6 +324,7 @@ final class DisplayConnection: ObservableObject {
     }
 
     private func stop() {
+        virtualPen = false
         microphone.disconnect()
         receiveTask?.cancel()
         heartbeatTask?.cancel()

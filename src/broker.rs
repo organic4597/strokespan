@@ -15,3 +15,13 @@ pub(crate) fn open(mic: bool) -> Option<File> {
 pub(crate) fn open(_: bool) -> Option<File> {
     None
 }
+
+pub(crate) async fn pen(offered: bool) -> Option<File> {
+    if !offered {
+        return None;
+    }
+    tokio::task::spawn_blocking(|| open(false))
+        .await
+        .ok()
+        .flatten()
+}

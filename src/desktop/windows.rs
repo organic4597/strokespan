@@ -623,6 +623,7 @@ fn click(x: i32, y: i32, button: ClickButton, phase: PenPhase, scroll_y: i32) ->
         (ClickButton::Drag | ClickButton::Smart, PenPhase::Up) => {
             &[position, position | MOUSEEVENTF_LEFTUP]
         }
+        (ClickButton::Hover | ClickButton::Eraser, _) => return Ok(()),
         (ClickButton::Scroll, _) => &[position, MOUSEEVENTF_WHEEL],
     };
     send_sequence(sequence, |flags| {

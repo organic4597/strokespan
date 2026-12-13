@@ -21,6 +21,8 @@ private struct DisplayScreen: View {
     @State private var isSignUpMode = false
     @State private var useUSBWithoutAccount = false
     @AppStorage("inputMode") private var mode: InputMode = .smart
+    @State private var erasing = false
+    private var virtualPen: Bool { usb.active ? usb.virtualPen : connection.virtualPen }
     @State private var barCollapsed = false
     @State private var snapshot: UIImage?
     @State private var requestID = UUID()
@@ -56,6 +58,8 @@ private struct DisplayScreen: View {
         .onChange(of: center.signedIn) { signedIn in
             if signedIn { useUSBWithoutAccount = false }
         }
+        .onChange(of: virtualPen) { _ in erasing = false }
+        .onChange(of: mode) { _ in erasing = false }
         .onChange(of: connection.status) { status in
             UIApplication.shared.isIdleTimerDisabled = status == .streaming || usb.active
         }
@@ -116,6 +120,14 @@ private struct DisplayScreen: View {
                     .pickerStyle(.segmented)
                     .controlSize(.large)
                     .frame(width: 220)
+                    if virtualPen && mode == .pen {
+                        Button { erasing.toggle() } label: {
+                            Image(systemName: erasing ? "eraser.fill" : "eraser")
+                                .frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("Eraser")
+                        .accessibilityValue(erasing ? "On" : "Off")
+                    }
                     Button {
                         settings.audioMuted.toggle()
                     } label: {
@@ -166,6 +178,7 @@ private struct DisplayScreen: View {
             PencilSurface(
                 frame: frame,
                 mode: mode,
+                virtualPen: virtualPen, erasing: erasing,
                 send: { sample in
                     if usb.active { usb.send(sample) } else { connection.send(sample) }
                 },

@@ -253,11 +253,13 @@ async fn recv_msg(socket: &mut WebSocketStream<Box<dyn UsbStream>>) -> Result<Wi
 pub struct Media {
     pub codecs: Vec<crate::video::Codec>,
     pub microphone: bool,
+    pub pen: bool,
 }
 impl From<Vec<String>> for Media {
     fn from(items: Vec<String>) -> Self {
         Self {
             codecs: crate::video::offers(&items.join(",")),
+            pen: items.iter().any(|item| item == "pen1"),
             microphone: items.iter().any(|item| item == "mic1"),
         }
     }
@@ -286,7 +288,13 @@ pub async fn pair_client(
     send_msg(
         socket,
         &WireMsg::PairHello {
-            codecs: vec!["h264".into(), "hevc".into(), "jpeg".into(), "mic1".into()],
+            codecs: vec![
+                "h264".into(),
+                "hevc".into(),
+                "jpeg".into(),
+                "mic1".into(),
+                "pen1".into(),
+            ],
             v: PROTOCOL_VERSION,
             c_pub: to_hex(&c_pub),
             c_nonce: to_hex(&c_nonce),
@@ -413,7 +421,13 @@ pub async fn resume_client(
     send_msg(
         socket,
         &WireMsg::ResumeHello {
-            codecs: vec!["h264".into(), "hevc".into(), "jpeg".into(), "mic1".into()],
+            codecs: vec![
+                "h264".into(),
+                "hevc".into(),
+                "jpeg".into(),
+                "mic1".into(),
+                "pen1".into(),
+            ],
             v: PROTOCOL_VERSION,
             pairing_id: cred.pairing_id.clone(),
             c_nonce: to_hex(&c_nonce),

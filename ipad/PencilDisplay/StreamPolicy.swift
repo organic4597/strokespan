@@ -2,7 +2,7 @@ import Foundation
 
 struct PenSample: Encodable {
     enum Phase: String, Encodable { case down, move, up }
-    enum Click: String, Encodable { case left, right, drag, smart, scroll }
+    enum Click: String, Encodable { case left, right, drag, smart, scroll, hover, eraser }
 
     var phase: Phase
     let x: Double
@@ -35,7 +35,7 @@ struct PenQueue {
                 samples[samples.count - 1] = merged
                 return true
             }
-            if sample.click == .drag {
+            if sample.click == .drag || sample.click == .hover {
                 samples[samples.count - 1] = sample
                 return true
             }

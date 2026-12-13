@@ -47,6 +47,8 @@ pub enum ClickButton {
     Drag,
     Smart,
     Scroll,
+    Hover,
+    Eraser,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -75,6 +77,44 @@ pub struct PixelPen {
     pub tilt_y: i32,
     pub click: Option<ClickButton>,
     pub scroll_y: i32,
+}
+
+impl PixelPen {
+    pub fn hid_report_fitted(self, display: DisplayRect) -> [u8; 10] {
+        let (left, top) = display.origin();
+        let (width, height) = display.size();
+        let axis = |value: i32, origin: i32, size: i32| {
+            let span = i64::from(size - 1).max(1);
+            (((i64::from(value) - i64::from(origin)).clamp(0, span) * 32767 / span) as u16)
+                .to_le_bytes()
+        };
+        let [xl, xh] = axis(self.x, left, width);
+        let [yl, yh] = axis(self.y, top, height);
+        let flags = match (self.phase, self.click) {
+            (PenPhase::Up, _) => 0,
+            (_, Some(ClickButton::Hover)) => 2,
+            (_, Some(ClickButton::Eraser)) => 14,
+            _ => 3,
+        };
+        let [pl, ph] = if flags <= 2 {
+            0u16
+        } else {
+            self.pressure.min(1024) as u16
+        }
+        .to_le_bytes();
+        [
+            1,
+            flags,
+            xl,
+            xh,
+            yl,
+            yh,
+            pl,
+            ph,
+            self.tilt_x.clamp(-90, 90) as u8,
+            self.tilt_y.clamp(-90, 90) as u8,
+        ]
+    }
 }
 
 impl PenSample {
@@ -138,7 +178,14 @@ impl Stroke {
             return Ok(None);
         };
         let contact = match pen.click {
-            None => &mut self.pen,
+            Some(ClickButton::Hover) => {
+                if self.pen.is_some() || self.smart.is_some() || pen.phase == PenPhase::Down {
+                    return Ok(None);
+                }
+                inject(pen)?;
+                return Ok(Some(pen));
+            }
+            None | Some(ClickButton::Eraser) => &mut self.pen,
             Some(ClickButton::Drag) => &mut self.drag,
             Some(ClickButton::Smart) => &mut self.smart,
             Some(ClickButton::Left | ClickButton::Right | ClickButton::Scroll) => {
@@ -161,7 +208,6 @@ impl Stroke {
             return Some(PixelPen {
                 phase: PenPhase::Up,
                 pressure: 0,
-                click: None,
                 ..active
             });
         }
@@ -197,7 +243,6 @@ impl Stroke {
             out.push(PixelPen {
                 phase: PenPhase::Up,
                 pressure: 0,
-                click: None,
                 ..active
             });
         }

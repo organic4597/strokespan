@@ -5,6 +5,8 @@ import UIKit
 struct PencilSurface: UIViewControllerRepresentable {
     let frame: UIImage
     let mode: InputMode
+    let virtualPen: Bool
+    let erasing: Bool
     let send: (PenSample) -> Void
     let onCycleMode: () -> Void
 
@@ -16,6 +18,8 @@ struct PencilSurface: UIViewControllerRepresentable {
         controller.pencilView.imageView.image = frame
         controller.pencilView.send = send
         controller.pencilView.onCycleMode = onCycleMode
+        controller.pencilView.virtualPen = virtualPen
+        controller.pencilView.erasing = erasing
         controller.pencilView.mode = mode
     }
 }
@@ -44,6 +48,8 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     private let maxFingerRadius: CGFloat = 28.0
     private let writingGuardSeconds: TimeInterval = 1.2
 
+    var virtualPen = false
+    var erasing = false
     var mode: InputMode = .smart {
         didSet {
             guard mode != oldValue else { return }
@@ -129,6 +135,10 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         pencilInteraction.delegate = self
         addInteraction(pencilInteraction)
 
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        hover.cancelsTouchesInView = false
+        addGestureRecognizer(hover)
         addGestureRecognizer(scrollGesture)
         updateFingerRecognizers()
 
@@ -219,6 +229,16 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         releasePencil()
     }
 
+    @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
+        guard virtualPen, mode == .pen, activePencil == nil, !imageRegion.isEmpty else { return }
+        let point = gesture.location(in: self)
+        let inside = imageRegion.contains(point) && (gesture.state == .began || gesture.state == .changed)
+        send?(PenSample(phase: inside ? .move : .up,
+                        x: unit((point.x - imageRegion.minX) / imageRegion.width),
+                        y: unit((point.y - imageRegion.minY) / imageRegion.height),
+                        pressure: 0, tilt_x: 0, tilt_y: 0, click: .hover))
+    }
+
     private func publish(_ touch: UITouch, phase: PenSample.Phase) {
         let location = touch.location(in: self)
         let region = imageRegion
@@ -238,7 +258,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
 
         let clickKind: PenSample.Click? = switch mode {
         case .smart: .smart
-        case .pen: nil
+        case .pen: phase == .down ? (virtualPen && erasing ? .eraser : nil) : lastPoint?.click
         case .tap: .drag
         }
         let isMouseOnly = mode == .tap
