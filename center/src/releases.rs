@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
+    io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
 };
 
 use axum::{
@@ -10,22 +13,40 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use ring::digest::{SHA256, digest};
+use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
+use tokio_util::io::ReaderStream;
 
 #[derive(Clone, Default)]
 pub struct ReleaseCatalog {
     dir: Option<PathBuf>,
+    cache: Arc<tokio::sync::Mutex<Option<CachedManifest>>>,
 }
 
-#[derive(Deserialize)]
+struct CachedManifest {
+    files: Vec<Option<FileStamp>>,
+    manifest: ReleaseManifest,
+}
+
+#[derive(PartialEq)]
+struct FileStamp {
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+#[derive(Default, Deserialize)]
 struct StoredReleaseMeta {
     version: Option<String>,
     published_at: Option<String>,
     notes: Option<String>,
+    ipa_version: Option<String>,
+    ipa_build: Option<i64>,
+    ipa_protocol: Option<i64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ReleaseManifest {
     pub version: String,
     pub published_at: Option<String>,
@@ -35,7 +56,7 @@ pub struct ReleaseManifest {
     pub checksums_url: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ReleaseAsset {
     pub id: &'static str,
     pub filename: &'static str,
@@ -48,6 +69,12 @@ pub struct ReleaseAsset {
     pub sha256: Option<String>,
     pub download_url: String,
     pub install_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<i64>,
 }
 
 struct KnownArtifact {
@@ -103,12 +130,63 @@ pub fn router(catalog: ReleaseCatalog) -> Router {
 
 impl ReleaseCatalog {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            ..Self::default()
+        }
+    }
+
+    fn stamps(&self) -> Vec<Option<FileStamp>> {
+        CLIENT_ARTIFACTS
+            .iter()
+            .map(|a| a.filename)
+            .chain(["release.json", CHECKSUM_FILENAME])
+            .map(|name| {
+                let meta = self.dir.as_ref()?.join(name).metadata().ok()?;
+                Some(FileStamp {
+                    size: meta.len(),
+                    modified: meta.modified().ok()?,
+                    #[cfg(unix)]
+                    inode: std::os::unix::fs::MetadataExt::ino(&meta),
+                })
+            })
+            .collect()
+    }
+
+    async fn manifest(self, headers: &HeaderMap) -> Result<ReleaseManifest, StatusCode> {
+        let origin = infer_origin(headers);
+        // Queue concurrent misses before entering the blocking pool.
+        let mut cache = self.cache.clone().lock_owned().await;
+        let manifest = tokio::task::spawn_blocking(move || {
+            let files = self.stamps();
+            if let Some(hit) = cache.as_ref()
+                && hit.files == files
+            {
+                return hit.manifest.clone();
+            }
+            let manifest = self.read_manifest();
+            if files == self.stamps() {
+                *cache = Some(CachedManifest {
+                    files,
+                    manifest: manifest.clone(),
+                });
+            }
+            manifest
+        })
+        .await
+        .map_err(|_| {
+            eprintln!("center: release manifest worker failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        Ok(manifest.with_origin(origin))
     }
 
     pub fn build_manifest(&self, headers: &HeaderMap) -> ReleaseManifest {
-        let origin = infer_origin(headers);
-        let (version, published_at, notes) = self.read_meta();
+        self.read_manifest().with_origin(infer_origin(headers))
+    }
+
+    fn read_manifest(&self) -> ReleaseManifest {
+        let meta = self.read_meta();
         let checksum_map = self.read_checksums();
 
         let assets = CLIENT_ARTIFACTS
@@ -124,14 +202,7 @@ impl ReleaseCatalog {
                     None => (None, None),
                 };
                 let download_url = format!("/downloads/{}", spec.filename);
-                let install_url = if spec.is_ipad_ipa && available && !origin.is_empty() {
-                    Some(format!(
-                        "apple-magnifier://install?url={origin}/downloads/{}",
-                        spec.filename
-                    ))
-                } else {
-                    None
-                };
+                let ipad = spec.is_ipad_ipa.then_some(&meta);
                 ReleaseAsset {
                     id: spec.id,
                     filename: spec.filename,
@@ -143,7 +214,10 @@ impl ReleaseCatalog {
                     size_human: size_bytes.map(format_size),
                     sha256,
                     download_url,
-                    install_url,
+                    install_url: None,
+                    version: ipad.and_then(|m| m.ipa_version.clone()),
+                    build: ipad.and_then(|m| m.ipa_build),
+                    protocol: ipad.and_then(|m| m.ipa_protocol),
                 }
             })
             .collect();
@@ -154,54 +228,54 @@ impl ReleaseCatalog {
             .filter(|dir| dir.join(CHECKSUM_FILENAME).is_file())
             .map(|_| format!("/downloads/{CHECKSUM_FILENAME}"));
 
-        let center_origin = if origin.is_empty() {
-            "https://strokespan.pyochang.online".to_owned()
-        } else {
-            origin
-        };
-
         ReleaseManifest {
-            version,
-            published_at,
-            notes,
-            center_origin,
+            version: meta.version
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION"))),
+            published_at: meta.published_at.filter(|v| !v.trim().is_empty()),
+            notes: meta.notes.filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
+                "계정 로그인 센터 인증, 로컬 직접 스트리밍 및 USB 유선 연결을 포함한 배포본입니다.".to_owned()
+            }),
+            center_origin: "https://strokespan.pyochang.online".to_owned(),
             assets,
             checksums_url,
         }
     }
 
-    fn read_meta(&self) -> (String, Option<String>, String) {
-        let default_version = format!("v{}", env!("CARGO_PKG_VERSION"));
-        let default_notes =
-            "계정 로그인 센터 인증, 로컬 직접 스트리밍 및 USB 유선 연결을 포함한 배포본입니다."
-                .to_owned();
-        let Some(dir) = self.dir.as_deref() else {
-            return (default_version, None, default_notes);
+    fn read_meta(&self) -> StoredReleaseMeta {
+        let Some(raw) = self.sidecar("release.json") else {
+            return StoredReleaseMeta::default();
         };
-        let Ok(raw) = std::fs::read_to_string(dir.join("release.json")) else {
-            return (default_version, None, default_notes);
-        };
-        let Ok(parsed) = serde_json::from_str::<StoredReleaseMeta>(&raw) else {
-            return (default_version, None, default_notes);
-        };
-        let version = parsed
-            .version
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or(default_version);
-        let published_at = parsed.published_at.filter(|v| !v.trim().is_empty());
-        let notes = parsed
-            .notes
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or(default_notes);
-        (version, published_at, notes)
+        serde_json::from_str(&raw).unwrap_or_else(|err| {
+            eprintln!(
+                "center: release.json {:?} at line {}",
+                err.classify(),
+                err.line()
+            );
+            StoredReleaseMeta::default()
+        })
+    }
+
+    fn sidecar(&self, name: &'static str) -> Option<String> {
+        const LIMIT: u64 = 1024 * 1024;
+        let path = self.dir.as_ref()?.join(name);
+        let mut raw = String::new();
+        match std::fs::File::open(path).and_then(|f| f.take(LIMIT + 1).read_to_string(&mut raw)) {
+            Ok(n) if n as u64 <= LIMIT => Some(raw),
+            Ok(_) => {
+                eprintln!("center: {name} exceeds metadata limit");
+                None
+            }
+            Err(err) => {
+                log_io(name, &err);
+                None
+            }
+        }
     }
 
     fn read_checksums(&self) -> HashMap<String, String> {
         let mut map = HashMap::new();
-        let Some(dir) = self.dir.as_deref() else {
-            return map;
-        };
-        let Ok(raw) = std::fs::read_to_string(dir.join(CHECKSUM_FILENAME)) else {
+        let Some(raw) = self.sidecar(CHECKSUM_FILENAME) else {
             return map;
         };
         for line in raw.lines() {
@@ -215,16 +289,30 @@ impl ReleaseCatalog {
         }
         map
     }
+}
 
-    pub fn read_download(&self, requested: &str) -> Option<(&'static str, &'static str, Vec<u8>)> {
-        let dir = self.dir.as_deref()?;
-        if requested == CHECKSUM_FILENAME {
-            let bytes = std::fs::read(dir.join(CHECKSUM_FILENAME)).ok()?;
-            return Some((CHECKSUM_FILENAME, "text/plain; charset=utf-8", bytes));
+impl ReleaseManifest {
+    fn with_origin(mut self, origin: String) -> Self {
+        if !origin.is_empty() {
+            if let Some(ipad) = self
+                .assets
+                .iter_mut()
+                .find(|a| a.id == "ipad" && a.available)
+            {
+                ipad.install_url = Some(format!(
+                    "apple-magnifier://install?url={origin}{}",
+                    ipad.download_url
+                ));
+            }
+            self.center_origin = origin;
         }
-        let spec = CLIENT_ARTIFACTS.iter().find(|a| a.filename == requested)?;
-        let bytes = std::fs::read(dir.join(spec.filename)).ok()?;
-        Some((spec.filename, spec.content_type, bytes))
+        self
+    }
+}
+
+fn log_io(name: &str, err: &std::io::Error) {
+    if err.kind() != std::io::ErrorKind::NotFound {
+        eprintln!("center: release {name}: {:?}", err.kind());
     }
 }
 
@@ -237,8 +325,20 @@ fn inspect_file(path: &Path, checksums: &HashMap<String, String>) -> Option<(u64
     let hash = match checksums.get(name) {
         Some(existing) => existing.clone(),
         None => {
-            let bytes = std::fs::read(path).ok()?;
-            digest(&SHA256, &bytes)
+            let mut file = std::fs::File::open(path)
+                .inspect_err(|e| log_io(name, e))
+                .ok()?;
+            let mut hasher = Context::new(&SHA256);
+            let mut buf = [0; 65536];
+            loop {
+                let n = file.read(&mut buf).inspect_err(|e| log_io(name, e)).ok()?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            hasher
+                .finish()
                 .as_ref()
                 .iter()
                 .map(|b| format!("{b:02x}"))
@@ -305,8 +405,8 @@ fn escape_html(input: &str) -> String {
 async fn release_page(
     State(catalog): State<ReleaseCatalog>,
     headers: HeaderMap,
-) -> impl IntoResponse {
-    let manifest = catalog.build_manifest(&headers);
+) -> Result<impl IntoResponse, StatusCode> {
+    let manifest = catalog.manifest(&headers).await?;
     let version = escape_html(&manifest.version);
     let notes = escape_html(&manifest.notes);
     let origin = escape_html(&manifest.center_origin);
@@ -655,34 +755,57 @@ async fn release_page(
 </html>"##
     );
 
-    ([(header::CACHE_CONTROL, "no-store")], Html(html))
+    Ok(([(header::CACHE_CONTROL, "no-store")], Html(html)))
 }
 
 async fn release_manifest_json(
     State(catalog): State<ReleaseCatalog>,
     headers: HeaderMap,
-) -> impl IntoResponse {
-    (
+) -> Result<impl IntoResponse, StatusCode> {
+    Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(catalog.build_manifest(&headers)),
-    )
+        Json(catalog.manifest(&headers).await?),
+    ))
 }
 
 async fn download_artifact(
     State(catalog): State<ReleaseCatalog>,
     UrlPath(file): UrlPath<String>,
 ) -> Response {
-    let Some((filename, content_type, bytes)) = catalog.read_download(&file) else {
-        return (StatusCode::NOT_FOUND, "Release artifact not found.").into_response();
+    let missing = || (StatusCode::NOT_FOUND, "Release artifact not found.").into_response();
+    let Some(dir) = catalog.dir else {
+        return missing();
     };
+    let (filename, content_type) = if file == CHECKSUM_FILENAME {
+        (CHECKSUM_FILENAME, "text/plain; charset=utf-8")
+    } else if let Some(spec) = CLIENT_ARTIFACTS.iter().find(|a| a.filename == file) {
+        (spec.filename, spec.content_type)
+    } else {
+        return missing();
+    };
+    let Ok(input) = tokio::fs::File::open(dir.join(filename))
+        .await
+        .inspect_err(|e| log_io(filename, e))
+    else {
+        return missing();
+    };
+    let Ok(meta) = input.metadata().await.inspect_err(|e| log_io(filename, e)) else {
+        return missing();
+    };
+    if !meta.is_file() {
+        return missing();
+    }
+    let stream =
+        ReaderStream::with_capacity(tokio::io::AsyncReadExt::take(input, meta.len()), 65536);
     let disposition = format!("attachment; filename=\"{filename}\"");
     (
         [
+            (header::CONTENT_LENGTH, meta.len().to_string()),
             (header::CONTENT_TYPE, content_type.to_owned()),
             (header::CONTENT_DISPOSITION, disposition),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         ],
-        bytes,
+        axum::body::Body::from_stream(stream),
     )
         .into_response()
 }
