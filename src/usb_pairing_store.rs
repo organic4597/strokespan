@@ -1,6 +1,9 @@
-//! Windows-only storage for USB pairing credentials. Pairing and authentication
+//! Host storage for USB pairing credentials. Pairing and authentication
 //! are intentionally separate: a discovery serial is never proof of identity.
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -60,10 +63,14 @@ pub fn load(dir: &Path) -> Result<Vec<PairingCredential>> {
     Ok(file.pairings)
 }
 
-/// Atomically replace a DPAPI-protected store. A failed write leaves the old
+/// Atomically replace a sealed store. A failed write leaves the old
 /// file untouched; the caller must not report a completed two-sided pairing
 /// until both peers have acknowledged durable storage.
 pub fn save(dir: &Path, pairings: &[PairingCredential]) -> Result<()> {
+    save_to(dir, FILE, pairings)
+}
+
+fn save_to(dir: &Path, name: &str, pairings: &[PairingCredential]) -> Result<()> {
     validate(pairings)?;
     let file = PairingFile {
         version: VERSION,
@@ -72,15 +79,53 @@ pub fn save(dir: &Path, pairings: &[PairingCredential]) -> Result<()> {
     let plain = serde_json::to_vec(&file)?;
     let protected = seal(&plain).context("protect USB pairing store")?;
     fs::create_dir_all(dir).context("create USB pairing store directory")?;
-    write_atomic(&dir.join(FILE), &protected)
+    write_atomic(&dir.join(name), &protected)
 }
 
-pub fn upsert(dir: &Path, cred: PairingCredential) -> Result<Vec<PairingCredential>> {
-    let mut list = load(dir)?;
-    list.retain(|item| item.pairing_id != cred.pairing_id && item.device_hint != cred.device_hint);
-    list.push(cred);
-    save(dir, &list)?;
-    Ok(list)
+/// Keep the live store intact even if the pairing future is dropped while awaiting Ready.
+pub(crate) struct PendingPairing {
+    path: PathBuf,
+    previous: Vec<PairingCredential>,
+}
+
+impl PendingPairing {
+    pub(crate) fn stage(dir: &Path, cred: &PairingCredential) -> Result<Self> {
+        let previous = load(dir)?;
+        ensure!(
+            previous
+                .iter()
+                .all(|item| item.pairing_id != cred.pairing_id
+                    || item.device_hint == cred.device_hint),
+            "USB pairing identifier belongs to another device"
+        );
+        let mut next = previous.clone();
+        next.retain(|item| item.device_hint != cred.device_hint);
+        next.push(cred.clone());
+        let name = format!(".{FILE}.{}.pending", uuid::Uuid::new_v4());
+        save_to(dir, &name, &next)?;
+        Ok(Self {
+            path: dir.join(name),
+            previous,
+        })
+    }
+
+    pub(crate) fn commit(self) -> Result<()> {
+        let dir = self
+            .path
+            .parent()
+            .context("missing USB pairing directory")?;
+        ensure!(
+            load(dir)? == self.previous,
+            "USB pairing store changed during pairing"
+        );
+        fs::rename(&self.path, dir.join(FILE)).context("commit USB pairing store")
+    }
+}
+
+impl Drop for PendingPairing {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 pub fn remove(dir: &Path, pairing_id: &str) -> Result<Vec<PairingCredential>> {

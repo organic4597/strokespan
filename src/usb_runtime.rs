@@ -13,7 +13,7 @@ use crate::protocol::{DisplayRect, PenSample};
 use crate::session::{SessionBackend, capture_frames, inject_samples, queue_sample};
 use crate::usb::{self, UsbStream};
 use crate::usb_auth;
-use crate::usb_pairing_store::{self, PairingCredential};
+use crate::usb_pairing_store::PairingCredential;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum UsbPhase {
@@ -98,23 +98,10 @@ impl RunningUsbSession {
         display: DisplayRect,
         interval: Duration,
     ) -> Result<(Self, PairingCredential)> {
-        let (mut socket, _) = tokio_tungstenite::client_async_with_config(
-            "ws://localhost/usb",
-            stream,
-            Some(WebSocketConfig::default().max_message_size(Some(4096))),
-        )
-        .await?;
+        let mut socket = v2_socket(stream).await?;
         let cred = timeout(
             Duration::from_secs(10),
-            usb_auth::pair_client(
-                &mut socket,
-                &code6,
-                &serial,
-                |c| usb_pairing_store::upsert(store_dir, c.clone()).map(|_| ()),
-                |id| {
-                    let _ = usb_pairing_store::remove(store_dir, id);
-                },
-            ),
+            usb_auth::pair_client(&mut socket, &code6, &serial, store_dir),
         )
         .await
         .context("USB V2 pairing timed out")??;
@@ -150,12 +137,7 @@ impl RunningUsbSession {
         display: DisplayRect,
         interval: Duration,
     ) -> Result<Self> {
-        let (mut socket, _) = tokio_tungstenite::client_async_with_config(
-            "ws://localhost/usb",
-            stream,
-            Some(WebSocketConfig::default().max_message_size(Some(4096))),
-        )
-        .await?;
+        let mut socket = v2_socket(stream).await?;
         timeout(
             Duration::from_secs(10),
             usb_auth::resume_client(&mut socket, cred),
@@ -196,6 +178,20 @@ impl RunningUsbSession {
 }
 
 type Socket = WebSocketStream<Box<dyn UsbStream>>;
+
+async fn v2_socket(stream: Box<dyn UsbStream>) -> Result<Socket> {
+    let (socket, _) = timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::client_async_with_config(
+            "ws://localhost/usb",
+            stream,
+            Some(WebSocketConfig::default().max_message_size(Some(4096))),
+        ),
+    )
+    .await
+    .context("USB WebSocket handshake timed out")??;
+    Ok(socket)
+}
 
 async fn authenticate(stream: Box<dyn UsbStream>, token: String) -> Result<Socket> {
     let (mut socket, _) = tokio_tungstenite::client_async_with_config(
