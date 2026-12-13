@@ -32,8 +32,25 @@ final class H264Decoder {
 
     deinit { if let session { VTDecompressionSessionInvalidate(session) } }
 
+    private let lossPending = DispatchSemaphore(value: 1)
+
+    private func requestIDR() {
+        guard !failed, !requested else { return }
+        requested = true
+        sequence = VideoSequence()
+        Task { @MainActor [weak self] in self?.control("video:idr") }
+    }
+
     func submit(_ data: Data) {
-        guard slots.wait(timeout: .now()) == .success else { return }
+        guard slots.wait(timeout: .now()) == .success else {
+            if lossPending.wait(timeout: .now()) == .success {
+                queue.async { [weak self] in
+                    self?.requestIDR()
+                    self?.lossPending.signal()
+                }
+            }
+            return
+        }
         queue.async { [weak self] in
             guard let self else { return }
             let start = CACurrentMediaTime()
@@ -43,10 +60,7 @@ final class H264Decoder {
             }
             guard self.sequence.accept(packet) else {
                 self.slots.signal()
-                if !self.requested {
-                    self.requested = true
-                    Task { @MainActor [weak self] in self?.control("video:idr") }
-                }
+                self.requestIDR()
                 return
             }
             self.requested = false

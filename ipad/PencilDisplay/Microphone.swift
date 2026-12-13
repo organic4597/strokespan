@@ -10,7 +10,7 @@ final class Microphone: ObservableObject {
     @Published private(set) var issue: String?
     private let policy = MicrophonePolicy()
     private var peer: String?
-    private var generation = UUID()
+    private(set) var generation = UUID()
     private var send: ((Data, @escaping () -> Void) -> Void)?
     private var engine: AVAudioEngine?
     private var sending = false
@@ -58,6 +58,7 @@ final class Microphone: ObservableObject {
         guard available, !active, !pending else { return }
         if remember { policy.allow() }
         guard policy.allowed else { return }
+        generation = UUID()
         let token = generation
         pending = true
         issue = nil

@@ -27,16 +27,35 @@ struct VideoPacket {
         }
         var pos = 17
         var units: [Data] = []
+        var actual: UInt8 = 0
         while pos < bytes.count {
             let prefix = startCode(pos)
             guard prefix != 0 else { return nil }
             let start = pos + prefix
             pos = start
             while pos < bytes.count && startCode(pos) == 0 { pos += 1 }
-            guard pos - start >= (codec == .hevc ? 2 : 1), units.count < 256 else { return nil }
+            guard pos - start >= (codec == .hevc ? 3 : 2), units.count < 256,
+                  bytes[start] & 128 == 0 else { return nil }
+            if codec == .h264 {
+                switch bytes[start] & 31 {
+                case 5: actual |= 1
+                case 7: actual |= 2
+                case 8: actual |= 4
+                default: break
+                }
+            } else {
+                guard bytes[start + 1] & 7 != 0 else { return nil }
+                switch (bytes[start] >> 1) & 63 {
+                case 19, 20: actual |= 1
+                case 33: actual |= 2
+                case 34: actual |= 4
+                case 32: actual |= 8
+                default: break
+                }
+            }
             units.append(Data(bytes[start..<pos]))
         }
-        guard !units.isEmpty else { return nil }
+        guard !units.isEmpty, actual == flags else { return nil }
         nals = units
     }
 }

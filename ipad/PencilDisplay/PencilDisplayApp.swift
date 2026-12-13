@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -69,10 +70,18 @@ private struct DisplayScreen: View {
         .sheet(isPresented: $showSettings) {
             SettingsSheet(settings: settings, mode: $mode, mic: usb.active ? usb.microphone : connection.microphone)
         }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
+            connection.microphone.stop()
+            usb.microphone.stop()
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 Task { await center.restore(); await center.checkForUpdates() }
                 return
+            }
+            if phase == .inactive {
+                if connection.microphone.active { connection.microphone.stop() }
+                if usb.microphone.active { usb.microphone.stop() }
             }
             guard phase == .background else { return }
             connection.microphone.stop()
@@ -969,6 +978,7 @@ private struct SettingsSheet: View {
     @Binding var mode: InputMode
     @ObservedObject var mic: Microphone
     @State private var confirmMic = false
+    @State private var promptSession: UUID?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -997,11 +1007,13 @@ private struct SettingsSheet: View {
                             set: { on in
                                 if !on { mic.stop() }
                                 else if mic.allowed { mic.turnOn() }
-                                else { confirmMic = true }
+                                else { promptSession = mic.generation; confirmMic = true }
                             }))
                             .disabled(mic.pending)
                             .alert("Allow this PC to receive microphone audio?", isPresented: $confirmMic) {
-                                Button("Allow and turn on") { mic.turnOn(remember: true) }
+                                Button("Allow and turn on") {
+                                    if promptSession == mic.generation { mic.turnOn(remember: true) }
+                                }
                                 Button("Cancel", role: .cancel) {}
                             } message: {
                                 Text("This iPad remembers your permission. The microphone starts off every time you connect.")

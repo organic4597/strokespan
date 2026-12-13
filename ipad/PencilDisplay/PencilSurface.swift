@@ -15,7 +15,7 @@ struct PencilSurface: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: PencilSurfaceController, context: Context) {
-        controller.pencilView.imageView.image = frame
+        controller.pencilView.display(frame)
         controller.pencilView.send = send
         controller.pencilView.onCycleMode = onCycleMode
         controller.pencilView.virtualPen = virtualPen
@@ -39,7 +39,32 @@ final class PencilSurfaceController: UIViewController {
 }
 
 final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
-    let imageView = UIImageView()
+    private let imageView = UIImageView()
+    private let video = AVSampleBufferDisplayLayer()
+    private var current: UIImage?
+
+    func display(_ image: UIImage) {
+        guard current !== image else { return }
+        current = image
+        if let buffer = image.ciImage?.pixelBuffer {
+            var format: CMVideoFormatDescription?
+            var sample: CMSampleBuffer?
+            var timing = CMSampleTimingInfo(duration: .invalid,
+                presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+            if video.status == .failed || !video.isReadyForMoreMediaData { video.flush() }
+            if CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer,
+                formatDescriptionOut: &format) == noErr, let format,
+               CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer,
+                formatDescription: format, sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample {
+                imageView.image = nil
+                video.isHidden = false
+                video.enqueue(sample)
+                return
+            }
+        }
+        if !video.isHidden { video.flushAndRemoveImage(); video.isHidden = true }
+        imageView.image = image
+    }
     var send: ((PenSample) -> Void)?
     var onCycleMode: (() -> Void)?
 
@@ -118,6 +143,9 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         imageView.contentMode = .scaleAspectFit
         imageView.backgroundColor = .black
         addSubview(imageView)
+        video.videoGravity = .resizeAspect
+        video.isHidden = true
+        imageView.layer.addSublayer(video)
 
         pointer.frame = CGRect(x: 0, y: 0, width: pointerDiameter, height: pointerDiameter)
         pointer.layer.cornerRadius = pointerDiameter / 2
@@ -192,6 +220,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
             releaseFingerDrag()
         }
         imageView.frame = bounds
+        video.frame = imageView.bounds
     }
 
     // MARK: - Pen input
@@ -442,7 +471,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     // MARK: - Geometry
 
     private var imageRegion: CGRect {
-        guard let image = imageView.image else { return .zero }
+        guard let image = current else { return .zero }
         return AVMakeRect(aspectRatio: image.size, insideRect: bounds)
     }
 
