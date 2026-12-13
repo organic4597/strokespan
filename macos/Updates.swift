@@ -24,17 +24,29 @@ struct Release: Decodable {
     }
 
     func newer(than installed: String) -> Bool {
-        func components(_ value: String) -> [UInt]? {
-            let fields = value.dropFirst(value.hasPrefix("v") ? 1 : 0)
-                .split(separator: ".", omittingEmptySubsequences: false)
+        func parse(_ value: String) -> (numbers: [UInt], beta: UInt?)? {
+            let text = value.hasPrefix("v") ? String(value.dropFirst()) : value
+            let parts = text.components(separatedBy: "-beta.")
+            guard parts.count <= 2 else { return nil }
+            let fields = parts[0].split(separator: ".", omittingEmptySubsequences: false)
             guard fields.count == 3, fields.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return nil }
             let numbers = fields.compactMap { UInt($0) }
-            return numbers.count == 3 ? numbers : nil
+            guard numbers.count == 3 else { return nil }
+            if parts.count == 2 {
+                guard !parts[1].isEmpty, parts[1].utf8.allSatisfy({ (48...57).contains($0) }), let beta = UInt(parts[1]) else { return nil }
+                return (numbers, beta)
+            }
+            return (numbers, nil)
         }
-        let base = installed.components(separatedBy: "-beta.")
-        guard let current = components(base[0]), let next = components(version) else { return false }
-        if current == next { return base.count == 2 && UInt(base[1]) != nil }
-        return current.lexicographicallyPrecedes(next)
+        guard let current = parse(installed), let next = parse(version) else { return false }
+        // Stable installations only receive stable updates. Beta installations may receive either.
+        if current.beta == nil && next.beta != nil { return false }
+        if current.numbers != next.numbers { return current.numbers.lexicographicallyPrecedes(next.numbers) }
+        switch (current.beta, next.beta) {
+        case let (.some(old), .some(new)): return old < new
+        case (.some, .none): return true
+        default: return false
+        }
     }
 
     static func latest() async throws -> Release {
@@ -86,7 +98,7 @@ struct Release: Decodable {
                 busy = false
                 guard release.mac != nil else { throw URLError(.resourceUnavailable) }
                 guard release.newer(than: version) else {
-                    note = "새 정식 버전이 없습니다."
+                    note = "새 버전이 없습니다."
                     if manual { alert(note, "현재 버전은 \(version)입니다.") }
                     return
                 }

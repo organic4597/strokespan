@@ -54,6 +54,11 @@ type CGEventRef = *mut c_void;
 type CGContextRef = *mut c_void;
 type CGColorSpaceRef = *mut c_void;
 
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGGetActiveDisplayList(
@@ -108,7 +113,7 @@ pub(crate) fn screen_allowed() -> bool {
 }
 
 pub(crate) fn input_allowed() -> bool {
-    unsafe { CGPreflightPostEventAccess() != 0 }
+    unsafe { AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() != 0 }
 }
 
 pub(crate) fn display_rect(id: u32) -> Result<DisplayRect> {

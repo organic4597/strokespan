@@ -9,7 +9,7 @@ struct PermissionsView: View {
             Divider()
             permission("손쉬운 사용", "iPad에서 Mac을 조작할 때만 필요합니다.", host.inputAllowed, screen: false)
             Toggle("iPad에서 Mac 조작 허용", isOn: $host.prefs.input).disabled(host.active)
-            Text("권한을 변경한 뒤에도 상태가 바뀌지 않으면 앱을 완전히 종료하고 다시 여세요.")
+            Text("화면 기록을 허용한 뒤에는 ⌘Q로 앱을 완전히 종료하고 다시 여세요. 여러 StrokeSpan이 표시되면 현재 설치한 앱의 권한을 켜 주세요.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button("권한 다시 확인") { host.refresh() }
         }
@@ -26,7 +26,13 @@ struct PermissionsView: View {
                 Label("허용됨", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
             } else {
                 Button("허용하기") {
-                    let approved = screen ? CGRequestScreenCaptureAccess() : CGRequestPostEventAccess()
+                    let approved: Bool
+                    if screen {
+                        approved = CGRequestScreenCaptureAccess()
+                    } else {
+                        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                        approved = AXIsProcessTrustedWithOptions(options) || CGPreflightPostEventAccess()
+                    }
                     if !approved {
                         let pane = screen ? "ScreenCapture" : "Accessibility"
                         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane) {

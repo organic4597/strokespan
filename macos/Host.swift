@@ -133,6 +133,7 @@ func decode<T: Decodable>(_ pointer: UnsafeMutablePointer<CChar>?) -> T? {
                 showingLogin = false
             case 1: loginError = "계정과 비밀번호를 확인하세요."
             case 3: loginError = "로그인 시도가 많습니다. 잠시 후 다시 시도하세요."
+            case 4: loginError = "로그인 정보를 안전하게 저장하지 못했습니다. Mac 키체인 접근을 확인하세요."
             default: loginError = "로그인 센터에 연결할 수 없습니다. 네트워크를 확인하세요."
             }
         }
@@ -218,7 +219,7 @@ func decode<T: Decodable>(_ pointer: UnsafeMutablePointer<CChar>?) -> T? {
         if screens != current { screens = current }
         if prefs.screenKey.isEmpty, current.count == 1 { prefs.screenKey = current[0].key }
         let capture = CGPreflightScreenCaptureAccess()
-        let input = CGPreflightPostEventAccess()
+        let input = AXIsProcessTrusted() || CGPreflightPostEventAccess()
         if capture != screenAllowed { screenAllowed = capture }
         if input != inputAllowed { inputAllowed = input }
         if active && (initialScreen != screen || !allowed) {
@@ -308,7 +309,7 @@ func decode<T: Decodable>(_ pointer: UnsafeMutablePointer<CChar>?) -> T? {
 
     func tick() {
         if !active {
-            if Date().timeIntervalSince(lastScan) >= 3 { scan() }
+            if Date().timeIntervalSince(lastScan) >= 3 { refresh(); scan() }
             return
         }
         if Date().timeIntervalSince(lastScan) >= 3 {
