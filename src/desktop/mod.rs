@@ -8,6 +8,8 @@
 use crate::protocol::DisplayRect;
 
 #[cfg(windows)]
+mod dxgi;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::{Capture, PenDevice, initialize, monitors};

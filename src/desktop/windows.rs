@@ -9,6 +9,7 @@ use crate::protocol::{ClickButton, DisplayRect, PenPhase, PixelPen};
 use anyhow::{Context, Result, ensure};
 
 use super::Monitor;
+use super::dxgi::{DxgiCapture, DxgiFrame};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use windows_sys::Win32::Foundation::{CloseHandle, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -102,6 +103,8 @@ pub struct Capture {
     layered: bool,
     halftone: bool,
     chroma_444: bool,
+    dxgi: Option<DxgiCapture>,
+    next_dxgi_retry: Instant,
     frame: Vec<u8>,
     previous: Vec<u8>,
     has_previous: bool,
@@ -132,6 +135,8 @@ impl Capture {
             layered: false,
             halftone: true,
             chroma_444: quality >= 85,
+            dxgi: DxgiCapture::new(rect).ok(),
+            next_dxgi_retry: Instant::now() + Duration::from_secs(2),
             frame: vec![0; byte_len],
             previous: vec![0; byte_len],
             has_previous: false,
@@ -173,6 +178,35 @@ impl Capture {
         mut reuse: Vec<u8>,
     ) -> Result<Option<crate::session::RawFrame>> {
         let start = Instant::now();
+        if !self.layered {
+            if self.dxgi.is_none() && start >= self.next_dxgi_retry {
+                self.dxgi = DxgiCapture::new(self.rect).ok();
+                self.next_dxgi_retry = start + Duration::from_secs(2);
+            }
+            if let Some(dxgi) = self.dxgi.as_mut() {
+                match dxgi.capture_into(&mut reuse, self.width, self.height, self.halftone) {
+                    Ok(DxgiFrame::Unchanged) => {
+                        self.capture_time += start.elapsed();
+                        return Ok(None);
+                    }
+                    Ok(DxgiFrame::Changed) => {
+                        self.capture_time += start.elapsed();
+                        return Ok(Some(crate::session::RawFrame {
+                            pixels: reuse,
+                            width: self.width,
+                            height: self.height,
+                            quality: self.quality.saturating_sub(self.reduction).max(40),
+                            chroma_444: self.chroma_444 && self.reduction == 0,
+                        }));
+                    }
+                    Err(err) => {
+                        eprintln!("DXGI capture lost ({err}); falling back to GDI");
+                        self.dxgi = None;
+                        self.next_dxgi_retry = start + Duration::from_secs(2);
+                    }
+                }
+            }
+        }
         let (left, top) = self.rect.origin();
         let (width, height) = self.rect.size();
         let rop = SRCCOPY | if self.layered { CAPTUREBLT } else { 0 };

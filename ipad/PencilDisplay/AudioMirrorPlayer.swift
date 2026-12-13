@@ -154,7 +154,7 @@ final class AudioMirrorPlayer {
                     self.queuedBuffers = max(0, self.queuedBuffers - 1)
                 }
             }
-            if !self.playerNode.isPlaying {
+            if !self.playerNode.isPlaying && self.queuedBuffers >= 3 {
                 self.playerNode.play()
             }
         }

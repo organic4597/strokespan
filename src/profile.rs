@@ -119,7 +119,7 @@ impl Default for Profile {
             listen_ip: None,
             listen_port: DEFAULT_LISTEN_PORT,
             monitor_index: 0,
-            fps: 30,
+            fps: 60,
             max_dim: 1600,
             jpeg_quality: 75,
             minimize_to_tray: true,

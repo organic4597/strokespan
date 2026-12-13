@@ -485,7 +485,7 @@ async fn stream_until(
     }
     let _ = config.connected.send(true);
     let _connected_guard = ConnectionGuard(Arc::clone(&config.connected));
-    let (audio_tx, mut audio_rx) = mpsc::channel(8);
+    let (audio_tx, mut audio_rx) = mpsc::channel(16);
     let _audio_guard = if config.backend.audio_enabled() {
         crate::audio::spawn_loopback_capture(audio_tx)
     } else {
@@ -525,6 +525,7 @@ async fn stream_until(
                 let mut video = false;
                 let msg = tokio::select! {
                     biased;
+                    Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
                     changed = frames.changed() => {
                         if changed.is_err() {
                             break "capture_worker";
@@ -535,7 +536,6 @@ async fn stream_until(
                         video = true;
                         Message::Binary(frame)
                     }
-                    Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
                     _ = heartbeat.tick() => Message::Ping(Bytes::new()),
                 };
                 let before = Instant::now();

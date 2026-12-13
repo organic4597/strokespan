@@ -218,7 +218,7 @@ async fn run(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let mut drops = 0;
-    let (audio_tx, mut audio_rx) = mpsc::channel(8);
+    let (audio_tx, mut audio_rx) = mpsc::channel(16);
     let _audio_guard = if backend.audio_enabled() {
         crate::audio::spawn_loopback_capture(audio_tx)
     } else {
@@ -242,6 +242,7 @@ async fn run(
                 let mut video = false;
                 let message = tokio::select! {
                     biased;
+                    Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
                     changed = rx.changed() => {
                         if changed.is_err() { break Ok(()); }
                         let frame = rx.borrow_and_update().clone();
@@ -249,7 +250,6 @@ async fn run(
                         video = true;
                         Message::Binary(bytes)
                     }
-                    Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
                     _ = heartbeat.tick() => Message::Ping(Default::default()),
                 };
                 let before = std::time::Instant::now();

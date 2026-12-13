@@ -971,7 +971,7 @@ private struct SettingsSheet: View {
                     HStack {
                         Text("Version")
                         Spacer()
-                        Text("0.3.0 (Build 16)")
+                        Text("0.3.0 (Build 17)")
                             .foregroundStyle(.secondary)
                     }
                 }
