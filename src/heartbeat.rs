@@ -1,6 +1,44 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::session::{BoundSessionServer, SessionControl};
 use serde_json::json;
+
+pub const REAUTH_MESSAGE: &str = "Host authorization rejected. Sign in again with --center, --email and --reregister; the saved identity was kept.";
+const UNSUPPORTED_MESSAGE: &str = "This center has no heartbeat support. Restart with --center and --email for legacy registration; the saved identity was kept.";
+
+pub(crate) async fn revoke(
+    handle: &axum_server::Handle<std::net::SocketAddr>,
+    control: &SessionControl,
+) {
+    handle.shutdown();
+    control.stop().await;
+}
+
+pub async fn revoke_before_serve(server: &BoundSessionServer) {
+    revoke(&server.handle(), &server.control).await;
+}
+
+pub async fn serve(
+    server: BoundSessionServer,
+    client: &reqwest::Client,
+    reporter: Reporter,
+) -> anyhow::Result<()> {
+    let handle = server.handle();
+    let control = server.control.clone();
+    let serving = server.serve();
+    tokio::pin!(serving);
+    tokio::select! {
+        result = &mut serving => result,
+        result = report(client, reporter) => {
+            if let Err(rejected) = result {
+                let _ = tokio::join!(revoke(&handle, &control), serving);
+                return Err(rejected);
+            }
+            eprintln!("{UNSUPPORTED_MESSAGE}");
+            serving.await
+        }
+    }
+}
 
 const INTERVAL: Duration = Duration::from_secs(30);
 
@@ -83,6 +121,12 @@ pub async fn beat(client: &reqwest::Client, reporter: &Reporter) -> Beat {
 
 /// Reports until the center rejects the token. Never deletes the identity.
 pub async fn run(client: &reqwest::Client, reporter: Reporter) -> anyhow::Result<()> {
+    report(client, reporter).await?;
+    anyhow::bail!(UNSUPPORTED_MESSAGE)
+}
+
+// Only an explicit rejection is terminal for the session; legacy centers lack heartbeat.
+async fn report(client: &reqwest::Client, reporter: Reporter) -> anyhow::Result<()> {
     let mut attempt = 0;
     loop {
         match beat(client, &reporter).await {
@@ -90,12 +134,8 @@ pub async fn run(client: &reqwest::Client, reporter: Reporter) -> anyhow::Result
                 attempt = 0;
                 tokio::time::sleep(INTERVAL + jitter()).await;
             }
-            Beat::Unauthorized => anyhow::bail!(
-                "Host authorization rejected. Sign in again with --center, --email and --reregister; the saved identity was kept."
-            ),
-            Beat::Unsupported => anyhow::bail!(
-                "This center has no heartbeat support. Restart with --center and --email for legacy registration; the saved identity was kept."
-            ),
+            Beat::Unauthorized => anyhow::bail!(REAUTH_MESSAGE),
+            Beat::Unsupported => return Ok(()),
             Beat::Retry => {
                 attempt += 1;
                 tokio::time::sleep(next_delay(attempt) + jitter()).await;

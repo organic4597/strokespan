@@ -52,6 +52,62 @@ impl Default for HostSnapshot {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionPolicy {
+    Idle,
+    Wireless,
+    Blocked,
+}
+
+impl ConnectionPolicy {
+    pub fn new(busy: bool, usb_active: bool, wireless_active: bool) -> Self {
+        if busy || usb_active {
+            Self::Blocked
+        } else if wireless_active {
+            Self::Wireless
+        } else {
+            Self::Idle
+        }
+    }
+
+    pub fn can_start(self) -> bool {
+        self == Self::Idle
+    }
+
+    // A confirmed switch must stop the previous wireless host before starting its replacement.
+    pub fn can_replace(self) -> bool {
+        self != Self::Blocked
+    }
+
+    pub fn should_rebind(
+        self,
+        profile: &Profile,
+        snapshot: &HostSnapshot,
+        detected: Option<Ipv4Addr>,
+    ) -> bool {
+        let Some(ip) = detected else { return false };
+        self == Self::Wireless
+            && profile
+                .listen_ip
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && is_allowed_private_ipv4(ip)
+            && !ip.is_loopback()
+            && matches!(
+                snapshot.phase,
+                HostPhase::WaitingForIpad
+                    | HostPhase::Connected { .. }
+                    | HostPhase::PendingApproval { .. }
+                    | HostPhase::RetryingNetwork { .. }
+            )
+            && snapshot
+                .listen_addr
+                .as_deref()
+                .and_then(|s| s.parse::<SocketAddrV4>().ok())
+                .is_some_and(|addr| *addr.ip() != ip)
+    }
+}
+
 /// Detects the machine primary private LAN IPv4 address using a non-transmitting UDP route lookup.
 /// Returns `None` if no valid non-loopback private/Tailscale IPv4 address is found.
 pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
@@ -113,7 +169,6 @@ pub struct RunningHost {
     control: crate::session::SessionControl,
     server_handle: axum_server::Handle<std::net::SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
-    server_task: JoinHandle<()>,
     monitor_task: JoinHandle<()>,
 }
 
@@ -175,6 +230,9 @@ impl RunningHost {
         };
 
         let initial_beat = heartbeat::beat(&client, &reporter).await;
+        if initial_beat == Beat::Unauthorized {
+            heartbeat::revoke_before_serve(&server).await;
+        }
         let (initial_phase, initial_approved, initial_error) = match initial_beat {
             Beat::Ok {
                 approved: Some(false),
@@ -363,10 +421,12 @@ impl RunningHost {
         let mut connected_rx = server.connected_rx();
         let listen_addr = server.address().to_string();
 
+        let rejected = matches!(initial_phase, HostPhase::ReauthRequired { .. });
+        let server = (!rejected).then_some(server);
         let initial_snapshot = HostSnapshot {
             phase: initial_phase,
             host_id: Some(identity.host_id.clone()),
-            listen_addr: Some(listen_addr),
+            listen_addr: (!rejected).then_some(listen_addr),
             approved: initial_approved,
             last_error: initial_error,
             applied_settings: Some(AppliedSettings {
@@ -382,6 +442,7 @@ impl RunningHost {
 
         let server_snapshot_tx = Arc::clone(&snapshot_tx);
         let server_task = tokio::spawn(async move {
+            let Some(server) = server else { return };
             if let Err(error) = server.serve().await {
                 server_snapshot_tx.send_modify(|snap| {
                     snap.phase = HostPhase::Error {
@@ -392,6 +453,8 @@ impl RunningHost {
             }
         });
 
+        let bg_control = control.clone();
+        let bg_handle = server_handle.clone();
         let bg_client = client.clone();
         let bg_snapshot_tx = Arc::clone(&snapshot_tx);
         let monitor_task = tokio::spawn(async move {
@@ -451,12 +514,17 @@ impl RunningHost {
                                 next_beat = tokio::time::Instant::now() + heartbeat_interval;
                             }
                             Beat::Unauthorized => {
+                                heartbeat::revoke(&bg_handle, &bg_control).await;
+                                let _ = server_task.await;
                                 bg_snapshot_tx.send_modify(|snap| {
+                                    snap.listen_addr = None;
+                                    snap.approved = None;
                                     snap.phase = HostPhase::ReauthRequired {
                                         reason: "Host authorization was rejected by the center. Sign in again to re-authorize.".into(),
                                     };
                                     snap.last_error = Some("Host authorization rejected".into());
                                 });
+                                return;
                             }
                             Beat::Unsupported => {
                                 bg_snapshot_tx.send_modify(|snap| {
@@ -483,6 +551,7 @@ impl RunningHost {
                     }
                 }
             }
+            let _ = server_task.await;
         });
 
         Self {
@@ -493,7 +562,6 @@ impl RunningHost {
             control,
             server_handle,
             shutdown_tx,
-            server_task,
             monitor_task,
         }
     }
@@ -522,9 +590,10 @@ impl RunningHost {
             .graceful_shutdown(Some(Duration::from_secs(2)));
         self.control.stop().await;
         let _ = self.monitor_task.await;
-        let _ = self.server_task.await;
         self.snapshot_tx.send_modify(|snap| {
-            snap.phase = HostPhase::Stopped;
+            if !matches!(snap.phase, HostPhase::ReauthRequired { .. }) {
+                snap.phase = HostPhase::Stopped;
+            }
         });
     }
 }
@@ -548,6 +617,12 @@ impl ApprovalRenewer {
         )
         .await?;
         self.snapshot_tx.send_modify(|snap| {
+            if matches!(
+                snap.phase,
+                HostPhase::ReauthRequired { .. } | HostPhase::Stopped
+            ) {
+                return;
+            }
             snap.last_error = None;
             snap.approved = Some(approval.approved);
             if approval.approved {
