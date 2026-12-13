@@ -59,8 +59,11 @@ private struct DisplayScreen: View {
         .onChange(of: connection.status) { status in
             UIApplication.shared.isIdleTimerDisabled = status == .streaming || usb.active
         }
+        .overlay(alignment: .bottom) {
+            MicrophoneStopButton(mic: usb.active ? usb.microphone : connection.microphone)
+        }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(settings: settings, mode: $mode)
+            SettingsSheet(settings: settings, mode: $mode, mic: usb.active ? usb.microphone : connection.microphone)
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
@@ -68,6 +71,8 @@ private struct DisplayScreen: View {
                 return
             }
             guard phase == .background else { return }
+            connection.microphone.stop()
+            usb.microphone.stop()
             requestID = UUID()
             center.stopAutoRefresh()
             heldFrame = nil
@@ -81,7 +86,7 @@ private struct DisplayScreen: View {
     private var streamMetrics: String {
         var labels = [String]()
         if let latency = usb.active ? usb.decodeLatencyMS : connection.decodeLatencyMS {
-            labels.append("JPEG \(latency) ms")
+            labels.append("Decode \(latency) ms")
         }
         if !usb.active, let rtt = connection.rttMS { labels.append("RTT \(rtt) ms") }
         return labels.isEmpty ? mode.summary : labels.joined(separator: " · ")
@@ -448,6 +453,7 @@ private struct DisplayScreen: View {
             Button("Remove", role: .destructive) {
                 let id = host.id
                 hostPendingDelete = nil
+                connection.microphone.revoke("account:" + id)
                 Task { await center.deleteHost(id) }
             }
             Button("Cancel", role: .cancel) {
@@ -930,9 +936,26 @@ private struct DisplayScreen: View {
 }
 
 
+private struct MicrophoneStopButton: View {
+    @ObservedObject var mic: Microphone
+
+    var body: some View {
+        if mic.active {
+            Button { mic.stop() } label: {
+                Label("Stop sharing microphone", systemImage: "mic.slash.fill")
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .padding(.bottom, 8)
+        }
+    }
+}
+
 private struct SettingsSheet: View {
     @ObservedObject var settings: AppSettings
     @Binding var mode: InputMode
+    @ObservedObject var mic: Microphone
+    @State private var confirmMic = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -953,9 +976,32 @@ private struct SettingsSheet: View {
                         Slider(value: $settings.audioVolume, in: 0...1)
                             .disabled(!settings.audioEnabled || settings.audioMuted)
                     }
-                    Text("PC system sound streams over USB and Wi-Fi via WASAPI loopback. Bundled virtual microphone driver for iPad mic → PC is designed for the next milestone.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                }
+                Section("iPad microphone") {
+                    if mic.available {
+                        Toggle("Send microphone audio to this PC", isOn: Binding(
+                            get: { mic.active },
+                            set: { on in
+                                if !on { mic.stop() }
+                                else if mic.allowed { mic.turnOn() }
+                                else { confirmMic = true }
+                            }))
+                            .disabled(mic.pending)
+                            .alert("Allow this PC to receive microphone audio?", isPresented: $confirmMic) {
+                                Button("Allow and turn on") { mic.turnOn(remember: true) }
+                                Button("Cancel", role: .cancel) {}
+                            } message: {
+                                Text("This iPad remembers your permission. The microphone starts off every time you connect.")
+                            }
+                        if mic.pending { ProgressView("Waiting for microphone access") }
+                        if let issue = mic.issue { Text(issue) }
+                        if mic.allowed {
+                            Button("Forget microphone permission", role: .destructive) { mic.revoke() }
+                        }
+                    } else {
+                        Text("Connect to a PC with the StrokeSpan Microphone driver to share audio.")
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section("Input & Gestures") {

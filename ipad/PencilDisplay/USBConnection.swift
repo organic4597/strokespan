@@ -90,6 +90,8 @@ final class USBConnection: ObservableObject {
     @Published private(set) var decodeLatencyMS: Int?
 
     private let store = USBPairingStore()
+    let microphone = Microphone()
+    private var authenticatedID: String?
     private let pairingServer = USBPairingServer()
     private var listener: NWListener?
     private var peer: NWConnection?
@@ -112,6 +114,8 @@ final class USBConnection: ObservableObject {
     }
 
     func revokePairing(_ pairingID: String) {
+        microphone.revoke("usb:" + pairingID)
+        if authenticatedID == pairingID { stop() }
         try? store.delete(pairingID: pairingID)
         refreshPairings()
     }
@@ -236,7 +240,7 @@ final class USBConnection: ObservableObject {
                     self.failPending(connection, reply: nil, message: "USB connection closed during handshake.")
                     return
                 }
-                self.pairingServer.supportedCodecs = H264Decoder.codecs
+                self.pairingServer.supportedCodecs = H264Decoder.codecs + ["mic1"]
                 let outcome = self.pairingServer.handleFirstMessage(data, store: self.store)
                 switch outcome {
                 case .sendAndContinue(let challenge):
@@ -250,7 +254,8 @@ final class USBConnection: ObservableObject {
                             self.receiveSecondHandshakeMessage(connection)
                         }
                     }
-                case .authenticated(let reply, _, _):
+                case .authenticated(let reply, let id, _):
+                    self.authenticatedID = id
                     self.completeHandshake(connection, reply: reply)
                 case .failed(let reply, _, let message):
                     self.failPending(connection, reply: reply, message: message)
@@ -269,7 +274,8 @@ final class USBConnection: ObservableObject {
                 }
                 let outcome = self.pairingServer.handleSecondMessage(data, store: self.store)
                 switch outcome {
-                case .authenticated(let reply, _, _):
+                case .authenticated(let reply, let id, _):
+                    self.authenticatedID = id
                     self.completeHandshake(connection, reply: reply)
                 case .failed(let reply, _, let message):
                     self.failPending(connection, reply: reply, message: message)
@@ -334,7 +340,16 @@ final class USBConnection: ObservableObject {
                     return
                 }
                 guard let data, data.count <= 8 * 1024 * 1024 else { connection.cancel(); return }
-                if AudioMirrorPlayer.isAudioPacket(data) {
+                if data == Data("MOK1".utf8), let id = self.authenticatedID {
+                    if !self.microphone.available {
+                        self.microphone.connect("usb:" + id) { [weak self] packet, done in
+                            guard self?.peer === connection else { done(); return }
+                            let context = NWConnection.ContentContext(identifier: "StrokeSpan.mic",
+                                metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
+                            connection.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { _ in done() })
+                        }
+                    }
+                } else if AudioMirrorPlayer.isAudioPacket(data) {
                     AudioMirrorPlayer.shared.enqueue(packet: data)
                 } else {
                     self.decoder?.submit(data)
@@ -380,6 +395,8 @@ final class USBConnection: ObservableObject {
     }
 
     private func clearStream() {
+        microphone.disconnect()
+        authenticatedID = nil
         peer = nil; frame = nil; active = false
         decoder = nil; decodeLatencyMS = nil
         liveFPS = 0; fpsFrameCount = 0; fpsWindowStart = 0

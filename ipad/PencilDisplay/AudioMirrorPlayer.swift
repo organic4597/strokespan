@@ -177,11 +177,9 @@ final class AudioMirrorPlayer {
         ) else { return nil }
 
         if configuredRate != sampleRate || configuredChannels != channels || !engine.isRunning {
-            try? AVAudioSession.sharedInstance().setCategory(
-                .playback,
-                mode: .default,
-                options: [.mixWithOthers]
-            )
+            if AVAudioSession.sharedInstance().category != .playAndRecord {
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
             try? AVAudioSession.sharedInstance().setActive(true)
 
             audioQueue.reset()

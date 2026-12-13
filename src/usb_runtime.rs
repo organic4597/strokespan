@@ -67,7 +67,14 @@ impl RunningUsbSession {
             .await
             .context("USB authentication timed out")??;
         let (stop, cancel) = oneshot::channel();
-        let task = tokio::spawn(run(socket, backend, display, interval, cancel, vec![]));
+        let task = tokio::spawn(run(
+            socket,
+            backend,
+            display,
+            interval,
+            cancel,
+            usb_auth::Media::default(),
+        ));
         Ok(Self {
             stop,
             task,
@@ -215,7 +222,7 @@ async fn run(
     display: DisplayRect,
     interval: Duration,
     cancel: oneshot::Receiver<()>,
-    codecs: Vec<crate::video::Codec>,
+    media: usb_auth::Media,
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let mut drops = 0;
@@ -233,12 +240,15 @@ async fn run(
         capture,
         pen,
         mut budget,
-    } = Workers::start(backend, display, interval, codecs);
+    } = Workers::start(backend, display, interval, media.codecs);
     let (mut writer, mut reader) = socket.split();
+    let mut microphone = crate::audio::Microphone::open(media.microphone).await;
+    let mic_ready = microphone.ready();
     let outcome: Result<()> = tokio::select! {
         _ = cancel => Ok(()),
         _ = input.closed() => Ok(()),
         result = async {
+            if mic_ready {timeout(Duration::from_secs(4),writer.send(Message::Binary(axum::body::Bytes::from_static(b"MOK1")))).await??;}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
             heartbeat.tick().await;
             loop {
@@ -264,6 +274,7 @@ async fn run(
         result = async {
             loop {
                 match timeout(Duration::from_secs(20), reader.next()).await? {
+                    Some(Ok(Message::Binary(data)))=>ensure!(microphone.accept(&data),"unexpected binary packet"),
                     Some(Ok(Message::Text(text))) => {
                         ensure!(text.len()<=512,"oversized USB control");
                         if control.handle(text.as_str()){continue;}

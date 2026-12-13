@@ -79,6 +79,8 @@ final class DisplayConnection: ObservableObject {
     @Published private(set) var attempt = 0
     @Published private(set) var remoteAddress: String?
 
+    let microphone = Microphone()
+    private var registeredHost: String?
     private let defaults = UserDefaults.standard
     private var session: URLSession?
     private var socket: URLSessionWebSocketTask?
@@ -121,11 +123,13 @@ final class DisplayConnection: ObservableObject {
     }
 
     func connect(_ text: String) {
+        registeredHost = nil
         select(PairingLink(text) == nil ? nil : .manual(text))
         start(text)
     }
 
     func connectAuthorized(_ grant: AuthorizedSession, renew: @escaping @MainActor () async throws -> String) {
+        registeredHost = grant.host_id
         select(.authorized(renew))
         start(grant.link)
     }
@@ -151,6 +155,7 @@ final class DisplayConnection: ObservableObject {
     }
 
     func forget() {
+        if let savedLink, let link = PairingLink(savedLink) { microphone.revoke("tls:" + link.fingerprint) }
         disconnect()
         defaults.removeObject(forKey: Self.pairingKey)
         guard SecretStore.write(Self.pairingKey, nil) else {
@@ -201,7 +206,9 @@ final class DisplayConnection: ObservableObject {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        let micID = registeredHost.map { "account:" + $0 } ?? "tls:" + pairing.fingerprint
         var request = URLRequest(url: pairing.endpoint)
+        request.setValue("MIC1", forHTTPHeaderField: "X-StrokeSpan-Mic")
         request.setValue((H264Decoder.codecs + ["jpeg"]).joined(separator: ","), forHTTPHeaderField: "X-StrokeSpan-Codecs")
         request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
         let socket = session.webSocketTask(with: request)
@@ -240,6 +247,14 @@ final class DisplayConnection: ObservableObject {
                     guard case let .data(data) = message else {
                         self.fail("The PC sent an image this iPad cannot read.")
                         return
+                    }
+                    if data == Data("MOK1".utf8) {
+                        guard !self.microphone.available else { continue }
+                        self.microphone.connect(micID) { [weak self] packet, done in
+                            guard self?.socket === socket else { done(); return }
+                            socket.send(.data(packet)) { _ in done() }
+                        }
+                        continue
                     }
                     if AudioMirrorPlayer.isAudioPacket(data) {
                         AudioMirrorPlayer.shared.enqueue(packet: data)
@@ -306,6 +321,7 @@ final class DisplayConnection: ObservableObject {
     }
 
     private func stop() {
+        microphone.disconnect()
         receiveTask?.cancel()
         heartbeatTask?.cancel()
         sendTask?.cancel()

@@ -391,9 +391,15 @@ async fn upgrade(
         .and_then(|v| v.to_str().ok())
         .map(crate::video::offers)
         .unwrap_or_default();
+    let mic = headers.get("x-strokespan-mic").is_some_and(|v| v == "MIC1");
+    let limit = if mic {
+        crate::audio::MIC_SIZE
+    } else {
+        INPUT_LIMIT
+    };
     socket
-        .max_frame_size(INPUT_LIMIT)
-        .max_message_size(INPUT_LIMIT)
+        .max_frame_size(limit)
+        .max_message_size(limit)
         .on_upgrade(move |socket| async move {
             if let Some(deadline) = deadline {
                 // Do not cancel stream cleanup: ending the reader is handled by the
@@ -402,9 +408,9 @@ async fn upgrade(
                 config.client_timeout = config
                     .client_timeout
                     .min(Duration::from_secs(deadline.saturating_sub(unix_time())));
-                stream_until(socket, config, permit, Some(deadline), codecs).await;
+                stream_until(socket, config, permit, Some(deadline), codecs, mic).await;
             } else {
-                stream_until(socket, config, permit, None, codecs).await;
+                stream_until(socket, config, permit, None, codecs, mic).await;
             }
         })
 }
@@ -525,6 +531,7 @@ async fn stream_until(
     _permit: OwnedSemaphorePermit,
     deadline: Option<u64>,
     codecs: Vec<crate::video::Codec>,
+    mic: bool,
 ) {
     let mut stopping = config.control.stopping.subscribe();
     if *stopping.borrow() {
@@ -552,6 +559,8 @@ async fn stream_until(
     } = Workers::start(config.backend, display, config.interval, codecs);
     let (mut writer, mut reader) = socket.split();
 
+    let mut microphone = crate::audio::Microphone::open(mic).await;
+    let mic_ready = microphone.ready();
     let started = Instant::now();
     let mut queue_drops = 0u64;
     let mut pen_finished = false;
@@ -568,6 +577,7 @@ async fn stream_until(
             "input_worker"
         }
         reason = async {
+            if mic_ready && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"MOK1")))).await,Ok(Ok(()))) {return "mic_ack_failed";}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
             heartbeat.tick().await;
             loop {
@@ -606,6 +616,7 @@ async fn stream_until(
                 };
                 match message {
                     Message::Text(text) => {
+                        if text.len()>INPUT_LIMIT {break "oversized_input";}
                         if control.handle(text.as_str()){continue;}
                         let Ok(sample) = serde_json::from_str::<PenSample>(text.as_str()) else {
                             break "invalid_json";
@@ -616,7 +627,7 @@ async fn stream_until(
                     }
                     Message::Ping(_) | Message::Pong(_) => (),
                     Message::Close(_) => break "client_close",
-                    Message::Binary(_) => break "unexpected_binary",
+                    Message::Binary(data) => if !microphone.accept(&data){ break "unexpected_binary"; },
                 }
             }
         } => reason,

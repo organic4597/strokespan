@@ -1,0 +1,78 @@
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+#include <sddl.h>
+#include <string>
+#include <thread>
+
+static SERVICE_STATUS_HANDLE service;
+static HANDLE stopping;
+static SERVICE_STATUS state={SERVICE_WIN32_OWN_PROCESS,SERVICE_START_PENDING};
+static void publish(DWORD value){
+    state.dwCurrentState=value;
+    state.dwControlsAccepted=value==SERVICE_RUNNING?SERVICE_ACCEPT_STOP:0;
+    SetServiceStatus(service,&state);
+}
+static void WINAPI control(DWORD code){
+    if(code==SERVICE_CONTROL_STOP){publish(SERVICE_STOP_PENDING);SetEvent(stopping);}
+}
+static bool host(HANDLE pipe){
+    ULONG pid=0;DWORD session=0;
+    if(!GetNamedPipeClientProcessId(pipe,&pid)||!ProcessIdToSessionId(pid,&session)||session!=WTSGetActiveConsoleSessionId())return false;
+    HANDLE client=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!client)return false;
+    wchar_t path[32768],self[32768];DWORD n=32768;
+    bool ok=QueryFullProcessImageNameW(client,0,path,&n)&&GetModuleFileNameW(nullptr,self,32768);
+    CloseHandle(client);
+    if(!ok)return false;
+    std::wstring folder(self);
+    auto expected=folder.substr(0,folder.rfind(L'\\')+1)+L"pencil-display.exe";
+    return _wcsicmp(expected.c_str(),path)==0;
+}
+static void channel(const wchar_t* name,const wchar_t* device,DWORD size){
+    PSECURITY_DESCRIPTOR sd=nullptr;
+    if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GRGW;;;IU)",SDDL_REVISION_1,&sd,nullptr))return;
+    SECURITY_ATTRIBUTES acl={sizeof(acl),sd,FALSE};
+    HANDLE pipe=CreateNamedPipeW(name,PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_MESSAGE|PIPE_READMODE_MESSAGE|PIPE_NOWAIT|PIPE_REJECT_REMOTE_CLIENTS,1,16,8192,0,&acl);
+    LocalFree(sd);
+    if(pipe==INVALID_HANDLE_VALUE)return;
+    while(WaitForSingleObject(stopping,10)==WAIT_TIMEOUT){
+        if(!ConnectNamedPipe(pipe,nullptr)){
+            auto e=GetLastError();
+            if(e==ERROR_NO_DATA) DisconnectNamedPipe(pipe);
+            if(e!=ERROR_PIPE_CONNECTED)continue;
+        }
+        if(!host(pipe)){DisconnectNamedPipe(pipe);continue;}
+        HANDLE target=CreateFileW(device,GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);
+        if(target==INVALID_HANDLE_VALUE){DisconnectNamedPipe(pipe);continue;}
+        DWORD n=0,session=WTSGetActiveConsoleSessionId(); BYTE payload[1920];
+        if(WriteFile(pipe,"OK",2,&n,nullptr)&&n==2){
+            while(WaitForSingleObject(stopping,1)==WAIT_TIMEOUT && session==WTSGetActiveConsoleSessionId()){
+                if(!ReadFile(pipe,payload,size,&n,nullptr)){
+                    if(GetLastError()==ERROR_NO_DATA)continue;
+                    break;
+                }
+                if(n!=size || !WriteFile(target,payload,size,&n,nullptr)||n!=size)break;
+            }
+        }
+        SecureZeroMemory(payload,sizeof(payload));
+        CloseHandle(target);DisconnectNamedPipe(pipe);
+    }
+    CloseHandle(pipe);
+}
+static void WINAPI run(DWORD,LPWSTR*){
+    stopping=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    service=RegisterServiceCtrlHandlerW(L"StrokeSpanBroker",control);
+    if(!stopping||!service)return;
+    std::thread mic(channel,L"\\\\.\\pipe\\StrokeSpanMic",L"\\\\.\\StrokeSpanMic",1920);
+    std::thread pen(channel,L"\\\\.\\pipe\\StrokeSpanPen",L"\\\\.\\StrokeSpanPen",10);
+    publish(SERVICE_RUNNING);
+    WaitForSingleObject(stopping,INFINITE);mic.join();pen.join();
+    publish(SERVICE_STOPPED);CloseHandle(stopping);
+}
+int wmain(){
+    wchar_t name[]=L"StrokeSpanBroker";
+    SERVICE_TABLE_ENTRYW table[]={{name,run},{nullptr,nullptr}};
+    return StartServiceCtrlDispatcherW(table)?0:1;
+}

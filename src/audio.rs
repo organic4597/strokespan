@@ -185,6 +185,40 @@ pub fn spawn_loopback_capture(_tx: mpsc::Sender<Bytes>) -> Option<AudioCaptureGu
     None
 }
 
+pub(crate) const MIC_SIZE: usize = 1932;
+fn mic_pcm(packet: &[u8]) -> Option<&[u8]> {
+    if packet.len() != MIC_SIZE {
+        return None;
+    }
+    packet.strip_prefix(b"MIC1\x80\xbb\0\0\x01\0\x01\0")
+}
+pub(crate) struct Microphone(Option<std::fs::File>);
+impl Microphone {
+    pub(crate) async fn open(offered: bool) -> Self {
+        if !offered {
+            return Self(None);
+        }
+        Self(
+            tokio::task::spawn_blocking(|| crate::broker::open(true))
+                .await
+                .ok()
+                .flatten(),
+        )
+    }
+    pub(crate) fn ready(&self) -> bool {
+        self.0.is_some()
+    }
+    pub(crate) fn accept(&mut self, data: &[u8]) -> bool {
+        use std::io::Write;
+        let Some(pcm) = mic_pcm(data) else {
+            return false;
+        };
+        self.0
+            .as_mut()
+            .is_some_and(|pipe| pipe.write(pcm).ok() == Some(pcm.len()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,4 +233,17 @@ mod tests {
         assert_eq!(payload.len(), samples.len() * 2);
         assert!(decode_pcm16_header(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3, 4, 5, 6, 7]).is_none());
     }
+}
+
+#[test]
+fn mic_packet_is_exactly_one_20ms_mono_chunk() {
+    let mut packet = b"MIC1\x80\xbb\0\0\x01\0\x01\0".to_vec();
+    packet.resize(1932, 0);
+    assert_eq!(mic_pcm(&packet).unwrap().len(), 1920);
+    assert!(mic_pcm(&packet[..1931]).is_none());
+    packet[8] = 2;
+    assert!(mic_pcm(&packet).is_none());
+    packet[8] = 1;
+    packet[0] = b'A';
+    assert!(mic_pcm(&packet).is_none());
 }

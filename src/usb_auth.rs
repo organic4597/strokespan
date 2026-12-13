@@ -249,13 +249,27 @@ async fn recv_msg(socket: &mut WebSocketStream<Box<dyn UsbStream>>) -> Result<Wi
 }
 
 /// Runs V2 6-digit mutual pairing as the desktop client.
+#[derive(Default)]
+pub struct Media {
+    pub codecs: Vec<crate::video::Codec>,
+    pub microphone: bool,
+}
+impl From<Vec<String>> for Media {
+    fn from(items: Vec<String>) -> Self {
+        Self {
+            codecs: crate::video::offers(&items.join(",")),
+            microphone: items.iter().any(|item| item == "mic1"),
+        }
+    }
+}
+
 /// Stage durable host storage before PairFinish; only publish after a matching Ready.
 pub async fn pair_client(
     socket: &mut WebSocketStream<Box<dyn UsbStream>>,
     code6: &str,
     device_hint: &str,
     store_dir: &std::path::Path,
-) -> Result<(PairingCredential, Vec<crate::video::Codec>)> {
+) -> Result<(PairingCredential, Media)> {
     ensure!(valid_pair_code(code6), UsbAuthFailure::InvalidCode);
 
     let rng = SystemRandom::new();
@@ -272,7 +286,7 @@ pub async fn pair_client(
     send_msg(
         socket,
         &WireMsg::PairHello {
-            codecs: vec!["h264".into(), "hevc".into(), "jpeg".into()],
+            codecs: vec!["h264".into(), "hevc".into(), "jpeg".into(), "mic1".into()],
             v: PROTOCOL_VERSION,
             c_pub: to_hex(&c_pub),
             c_nonce: to_hex(&c_nonce),
@@ -377,7 +391,7 @@ pub async fn pair_client(
             pending
                 .commit()
                 .map_err(|err| UsbAuthFailure::HostStorageFailed(err.to_string()))?;
-            Ok((cred, crate::video::offers(&codecs.join(","))))
+            Ok((cred, Media::from(codecs)))
         }
         WireMsg::Error { code, .. } => bail!(map_error_code(&code)),
         _ => bail!(UsbAuthFailure::Protocol(
@@ -390,7 +404,7 @@ pub async fn pair_client(
 pub async fn resume_client(
     socket: &mut WebSocketStream<Box<dyn UsbStream>>,
     cred: &PairingCredential,
-) -> Result<Vec<crate::video::Codec>> {
+) -> Result<Media> {
     let rng = SystemRandom::new();
     let mut c_nonce = [0u8; 16];
     rng.fill(&mut c_nonce)
@@ -399,7 +413,7 @@ pub async fn resume_client(
     send_msg(
         socket,
         &WireMsg::ResumeHello {
-            codecs: vec!["h264".into(), "hevc".into(), "jpeg".into()],
+            codecs: vec!["h264".into(), "hevc".into(), "jpeg".into(), "mic1".into()],
             v: PROTOCOL_VERSION,
             pairing_id: cred.pairing_id.clone(),
             c_nonce: to_hex(&c_nonce),
@@ -460,9 +474,7 @@ pub async fn resume_client(
             v,
             paired: true,
             pairing_id,
-        } if v == PROTOCOL_VERSION && pairing_id == cred.pairing_id => {
-            Ok(crate::video::offers(&codecs.join(",")))
-        }
+        } if v == PROTOCOL_VERSION && pairing_id == cred.pairing_id => Ok(Media::from(codecs)),
         WireMsg::Error { code, .. } => bail!(map_error_code(&code)),
         _ => bail!(UsbAuthFailure::Protocol("unexpected resume ACK".into())),
     }

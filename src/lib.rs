@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod authorization;
+mod broker;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod desktop;
 pub mod heartbeat;
