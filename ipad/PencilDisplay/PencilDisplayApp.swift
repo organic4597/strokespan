@@ -19,6 +19,7 @@ private struct DisplayScreen: View {
     @StateObject private var settings = AppSettings.shared
     @State private var showSettings = false
     @State private var isSignUpMode = false
+    @State private var useUSBWithoutAccount = false
     @AppStorage("inputMode") private var mode: InputMode = .smart
     @State private var barCollapsed = false
     @State private var snapshot: UIImage?
@@ -40,6 +41,8 @@ private struct DisplayScreen: View {
                 AnnotationCanvas(frame: snapshot) { self.snapshot = nil }
             } else if let frame = displayedFrame {
                 stream(frame)
+            } else if !center.signedIn && !useUSBWithoutAccount {
+                authLanding
             } else {
                 setup
             }
@@ -49,6 +52,9 @@ private struct DisplayScreen: View {
         }
         .onChange(of: usb.active) { active in
             if active { heldFrame = nil }
+        }
+        .onChange(of: center.signedIn) { signedIn in
+            if signedIn { useUSBWithoutAccount = false }
         }
         .onChange(of: connection.status) { status in
             UIApplication.shared.isIdleTimerDisabled = status == .streaming || usb.active
@@ -219,6 +225,132 @@ private struct DisplayScreen: View {
         }
     }
 
+    // MARK: - Dedicated Login / Sign Up Landing
+
+    private var authLanding: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("StrokeSpan")
+                            .font(.largeTitle.bold())
+                        Text(isSignUpMode ? "Create your account to connect Windows, macOS, and iPad." : "Sign in to connect your PCs wirelessly or over USB.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.title3)
+                            .frame(width: 40, height: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("Settings")
+                }
+
+                VStack(alignment: .leading, spacing: 14) {
+                    Picker("Auth Mode", selection: $isSignUpMode) {
+                        Text("Sign in").tag(false)
+                        Text("Sign up").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+
+                    TextField("https://strokespan.pyochang.online", text: $center.address)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("Login center address")
+
+                    TextField("Account / Email", text: $center.email)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("Account")
+
+                    SecureField(isSignUpMode ? "Password (min 8 chars)" : "Password", text: $center.password)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("Account password")
+                        .onSubmit {
+                            if !isSignUpMode { Task { await center.login() } }
+                        }
+
+                    if isSignUpMode {
+                        SecureField("Confirm Password", text: $center.confirmPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minHeight: 44)
+                            .accessibilityLabel("Confirm password")
+                            .onSubmit {
+                                Task { await center.signup() }
+                            }
+                    }
+
+                    if let error = center.error {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Button {
+                        Task {
+                            if isSignUpMode {
+                                await center.signup()
+                            } else {
+                                await center.login()
+                            }
+                        }
+                    } label: {
+                        if center.busy {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                        } else {
+                            Text(isSignUpMode ? "Create Account" : "Sign in")
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .frame(minHeight: 44)
+                    .disabled(
+                        center.busy
+                            || center.email.isEmpty
+                            || center.password.isEmpty
+                            || (isSignUpMode && center.confirmPassword.isEmpty)
+                    )
+
+                    Text("You stay signed in for 30 days without use; after that, sign in again.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(20)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+
+                VStack(spacing: 10) {
+                    Divider()
+                    Button {
+                        useUSBWithoutAccount = true
+                    } label: {
+                        Label("Continue with USB cable only (no account)", systemImage: "cable.connector")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .frame(minHeight: 44)
+                }
+            }
+            .frame(maxWidth: 460, alignment: .leading)
+            .padding(24)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
     // MARK: - Home / Account Setup
 
     private var setup: some View {
@@ -233,14 +365,23 @@ private struct DisplayScreen: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Label("Settings", systemImage: "gearshape")
-                            .font(.subheadline.weight(.medium))
+                    HStack(spacing: 8) {
+                        if !center.signedIn {
+                            Button("Sign in") {
+                                useUSBWithoutAccount = false
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .frame(minHeight: 40)
+                        }
+                        Button {
+                            showSettings = true
+                        } label: {
+                            Label("Settings", systemImage: "gearshape")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .frame(minHeight: 40)
                     }
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: 40)
                 }
 
                 statusRow
@@ -830,7 +971,7 @@ private struct SettingsSheet: View {
                     HStack {
                         Text("Version")
                         Spacer()
-                        Text("0.3.0 (Build 15)")
+                        Text("0.3.0 (Build 16)")
                             .foregroundStyle(.secondary)
                     }
                 }
