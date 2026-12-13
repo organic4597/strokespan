@@ -171,7 +171,7 @@ mod v2_pairing_tests {
         let host = async {
             let (mut socket, _) =
                 tokio_tungstenite::client_async("ws://localhost/usb", stream).await?;
-            let cred = pair_client(&mut socket, "004219", "ipad", &dir).await?;
+            let (cred, _) = pair_client(&mut socket, "004219", "ipad", &dir).await?;
             resume_client(&mut socket, &cred).await
         };
         let ipad = async {
@@ -223,6 +223,7 @@ mod v2_pairing_tests {
                 v: 2,
                 c_pub,
                 c_nonce,
+                ..
             } = serde_json::from_str(&txt).unwrap()
             else {
                 return None;
@@ -303,6 +304,7 @@ mod v2_pairing_tests {
             }
 
             let ready = serde_json::to_string(&WireMsg::Ready {
+                codecs: vec![],
                 v: PROTOCOL_VERSION,
                 paired: true,
                 pairing_id: if matches!(ack, Ack::Mismatch) {
@@ -339,6 +341,7 @@ mod v2_pairing_tests {
                 v: 2,
                 pairing_id,
                 c_nonce,
+                ..
             } = serde_json::from_str(&txt).unwrap()
             else {
                 return;
@@ -374,6 +377,7 @@ mod v2_pairing_tests {
                 resume_proof(&secret, b"resume-client:", &pairing_id, &c_nonce, &s_nonce);
             assert_eq!(from_hex::<32>(&c_proof).unwrap(), expected_c);
             let ready = serde_json::to_string(&WireMsg::Ready {
+                codecs: vec![],
                 v: PROTOCOL_VERSION,
                 paired: true,
                 pairing_id,

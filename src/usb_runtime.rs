@@ -67,7 +67,7 @@ impl RunningUsbSession {
             .await
             .context("USB authentication timed out")??;
         let (stop, cancel) = oneshot::channel();
-        let task = tokio::spawn(run(socket, backend, display, interval, cancel));
+        let task = tokio::spawn(run(socket, backend, display, interval, cancel, vec![]));
         Ok(Self {
             stop,
             task,
@@ -99,14 +99,14 @@ impl RunningUsbSession {
         interval: Duration,
     ) -> Result<(Self, PairingCredential)> {
         let mut socket = v2_socket(stream).await?;
-        let cred = timeout(
+        let (cred, codecs) = timeout(
             Duration::from_secs(10),
             usb_auth::pair_client(&mut socket, &code6, &serial, store_dir),
         )
         .await
         .context("USB V2 pairing timed out")??;
         let (stop, cancel) = oneshot::channel();
-        let task = tokio::spawn(run(socket, backend, display, interval, cancel));
+        let task = tokio::spawn(run(socket, backend, display, interval, cancel, codecs));
         Ok((
             Self {
                 stop,
@@ -138,14 +138,14 @@ impl RunningUsbSession {
         interval: Duration,
     ) -> Result<Self> {
         let mut socket = v2_socket(stream).await?;
-        timeout(
+        let codecs = timeout(
             Duration::from_secs(10),
             usb_auth::resume_client(&mut socket, cred),
         )
         .await
         .context("USB V2 resume timed out")??;
         let (stop, cancel) = oneshot::channel();
-        let task = tokio::spawn(run(socket, backend, display, interval, cancel));
+        let task = tokio::spawn(run(socket, backend, display, interval, cancel, codecs));
         Ok(Self {
             stop,
             task,
@@ -215,6 +215,7 @@ async fn run(
     display: DisplayRect,
     interval: Duration,
     cancel: oneshot::Receiver<()>,
+    codecs: Vec<crate::video::Codec>,
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let mut drops = 0;
@@ -226,11 +227,13 @@ async fn run(
     };
     let Workers {
         frames: mut rx,
+        mut compressed,
+        control,
         input,
         capture,
         pen,
         mut budget,
-    } = Workers::start(backend, display, interval);
+    } = Workers::start(backend, display, interval, codecs);
     let (mut writer, mut reader) = socket.split();
     let outcome: Result<()> = tokio::select! {
         _ = cancel => Ok(()),
@@ -243,6 +246,7 @@ async fn run(
                 let message = tokio::select! {
                     biased;
                     Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
+                    Some(packet)=compressed.recv()=>Message::Binary(packet),
                     changed = rx.changed() => {
                         if changed.is_err() { break Ok(()); }
                         let frame = rx.borrow_and_update().clone();
@@ -261,6 +265,8 @@ async fn run(
             loop {
                 match timeout(Duration::from_secs(20), reader.next()).await? {
                     Some(Ok(Message::Text(text))) => {
+                        ensure!(text.len()<=512,"oversized USB control");
+                        if control.handle(text.as_str()){continue;}
                         let sample: PenSample = serde_json::from_str(&text)?;
                         ensure!(queue_sample_counted(&input, sample, display, &mut drops).await, "invalid USB input or stalled queue");
                     }
@@ -272,7 +278,7 @@ async fn run(
             }
         } => result,
     };
-    drop((input, rx, reader, writer));
+    drop((input, rx, compressed, reader, writer));
     let (pen, capture) = tokio::join!(pen, capture);
     eprintln!(
         "USB closed duration_ms={} queue_drops={drops} failed={}",

@@ -63,6 +63,14 @@ pub trait PenSink {
 }
 
 pub trait SessionBackend: Send + Sync + 'static {
+    fn open_video(
+        &self,
+        _display: DisplayRect,
+        _codec: crate::video::Codec,
+        _interval: Duration,
+    ) -> Result<Box<dyn crate::video::Encoder>> {
+        anyhow::bail!("hardware unavailable")
+    }
     fn open_capture(&self, display: DisplayRect) -> Result<Box<dyn FrameSource>>;
     fn open_pen(&self) -> Result<Box<dyn PenSink>>;
     fn audio_enabled(&self) -> bool {
@@ -378,6 +386,11 @@ async fn upgrade(
             None
         }
     };
+    let codecs = headers
+        .get("x-strokespan-codecs")
+        .and_then(|v| v.to_str().ok())
+        .map(crate::video::offers)
+        .unwrap_or_default();
     socket
         .max_frame_size(INPUT_LIMIT)
         .max_message_size(INPUT_LIMIT)
@@ -389,9 +402,9 @@ async fn upgrade(
                 config.client_timeout = config
                     .client_timeout
                     .min(Duration::from_secs(deadline.saturating_sub(unix_time())));
-                stream_until(socket, config, permit, Some(deadline)).await;
+                stream_until(socket, config, permit, Some(deadline), codecs).await;
             } else {
-                stream_until(socket, config, permit, None).await;
+                stream_until(socket, config, permit, None, codecs).await;
             }
         })
 }
@@ -442,6 +455,8 @@ impl VideoBudget {
 }
 
 pub(crate) struct Workers {
+    pub compressed: mpsc::Receiver<Bytes>,
+    pub control: crate::video::Control,
     pub frames: watch::Receiver<Option<Bytes>>,
     pub input: mpsc::Sender<PenSample>,
     pub capture: tokio::task::JoinHandle<Result<()>>,
@@ -454,7 +469,11 @@ impl Workers {
         backend: Arc<dyn SessionBackend>,
         display: DisplayRect,
         interval: Duration,
+        codecs: Vec<crate::video::Codec>,
     ) -> Self {
+        let (video_tx, compressed) = mpsc::channel(3);
+        let control = crate::video::Control::default();
+        let commands = control.clone();
         let (tx, frames) = watch::channel(None);
         let (input, events) = mpsc::channel(256);
         let (activity, wake) = watch::channel(Instant::now());
@@ -462,12 +481,28 @@ impl Workers {
         let reduction = budget.reduction.clone();
         let screen = backend.clone();
         let capture = tokio::task::spawn_blocking(move || {
+            for codec in [crate::video::Codec::H264, crate::video::Codec::Hevc] {
+                if codecs.contains(&codec)
+                    && let Ok(mut encoder) = screen.open_video(display, codec, interval)
+                {
+                    if let Err(err) = commands.stream(encoder.as_mut(), codec, &video_tx) {
+                        eprintln!("video fallback: {err}");
+                    }
+                    break;
+                }
+            }
+            drop(video_tx);
+            if tx.is_closed() {
+                return Ok(());
+            }
             capture_frames(screen, display, interval, tx, wake, reduction)
         });
         let pen = tokio::task::spawn_blocking(move || {
             inject_with_activity(backend, display, events, activity)
         });
         Self {
+            compressed,
+            control,
             frames,
             input,
             capture,
@@ -489,6 +524,7 @@ async fn stream_until(
     config: SessionConfig,
     _permit: OwnedSemaphorePermit,
     deadline: Option<u64>,
+    codecs: Vec<crate::video::Codec>,
 ) {
     let mut stopping = config.control.stopping.subscribe();
     if *stopping.borrow() {
@@ -507,11 +543,13 @@ async fn stream_until(
     let write_timeout = config.write_timeout;
     let Workers {
         mut frames,
+        mut compressed,
+        control,
         input,
         capture,
         mut pen,
         mut budget,
-    } = Workers::start(config.backend, display, config.interval);
+    } = Workers::start(config.backend, display, config.interval, codecs);
     let (mut writer, mut reader) = socket.split();
 
     let started = Instant::now();
@@ -537,6 +575,7 @@ async fn stream_until(
                 let msg = tokio::select! {
                     biased;
                     Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
+                    Some(packet)=compressed.recv()=>Message::Binary(packet),
                     changed = frames.changed() => {
                         if changed.is_err() {
                             break "capture_worker";
@@ -567,6 +606,7 @@ async fn stream_until(
                 };
                 match message {
                     Message::Text(text) => {
+                        if control.handle(text.as_str()){continue;}
                         let Ok(sample) = serde_json::from_str::<PenSample>(text.as_str()) else {
                             break "invalid_json";
                         };
@@ -584,6 +624,7 @@ async fn stream_until(
 
     drop(input);
     drop(frames);
+    drop(compressed);
     if !pen_finished {
         log_worker("Pen", pen.await);
     }
