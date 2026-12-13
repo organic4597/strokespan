@@ -30,14 +30,34 @@ static bool host(HANDLE pipe,DWORD& session){
     auto expected=folder.substr(0,folder.rfind(L'\\')+1)+L"pencil-display.exe";
     return _wcsicmp(expected.c_str(),path)==0;
 }
+static void log_event(const std::wstring& message){
+    HANDLE source=RegisterEventSourceW(nullptr,L"StrokeSpanBroker");
+    if(!source)return;
+    LPCWSTR strings[1]={message.c_str()};
+    ReportEventW(source,EVENTLOG_ERROR_TYPE,0,1,nullptr,1,0,strings,nullptr);
+    DeregisterEventSource(source);
+}
 static void channel(const wchar_t* name,const wchar_t* device,DWORD size){
     PSECURITY_DESCRIPTOR sd=nullptr;
-    if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GRGW;;;IU)",SDDL_REVISION_1,&sd,nullptr))return;
+    if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GRGW;;;IU)",SDDL_REVISION_1,&sd,nullptr)){
+        log_event(std::wstring(L"StrokeSpanBroker failed to build pipe ACL for ")+name+L" (err="+std::to_wstring(GetLastError())+L")");
+        return;
+    }
     SECURITY_ATTRIBUTES acl={sizeof(acl),sd,FALSE};
-    HANDLE pipe=CreateNamedPipeW(name,PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE,
-        PIPE_TYPE_MESSAGE|PIPE_READMODE_MESSAGE|PIPE_NOWAIT|PIPE_REJECT_REMOTE_CLIENTS,1,16,8192,0,&acl);
+    HANDLE pipe=INVALID_HANDLE_VALUE;
+    DWORD last_error=ERROR_SUCCESS;
+    for(int attempt=0; attempt<5; ++attempt){
+        pipe=CreateNamedPipeW(name,PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_MESSAGE|PIPE_READMODE_MESSAGE|PIPE_NOWAIT|PIPE_REJECT_REMOTE_CLIENTS,1,16,8192,0,&acl);
+        if(pipe!=INVALID_HANDLE_VALUE)break;
+        last_error=GetLastError();
+        if(WaitForSingleObject(stopping,200)!=WAIT_TIMEOUT)break;
+    }
     LocalFree(sd);
-    if(pipe==INVALID_HANDLE_VALUE)return;
+    if(pipe==INVALID_HANDLE_VALUE){
+        log_event(std::wstring(L"StrokeSpanBroker failed to create pipe ")+name+L" after retries (err="+std::to_wstring(last_error)+L")");
+        return;
+    }
     while(WaitForSingleObject(stopping,10)==WAIT_TIMEOUT){
         if(!ConnectNamedPipe(pipe,nullptr)){
             auto e=GetLastError();

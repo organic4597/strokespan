@@ -46,3 +46,4 @@ jobs:
           path: |
             ${{ runner.temp }}/lab/StrokeSpan-Test.cer
             ${{ runner.temp }}/lab/StrokeSpan-Test.msi
+            ${{ runner.temp }}/lab/Drivers

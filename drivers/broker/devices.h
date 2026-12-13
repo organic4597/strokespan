@@ -43,8 +43,14 @@ struct Device {
         ok=ok && wcscpy_s(params.DriverPath,path.c_str())==0 &&
             SetupDiSetDeviceInstallParamsW(list,&device,&params) &&
             SetupDiBuildDriverInfoList(list,&device,SPDIT_COMPATDRIVER) &&
-            SetupDiEnumDriverInfoW(list,&device,SPDIT_COMPATDRIVER,0,&driver) &&
-            DiInstallDevice(nullptr,list,&device,&driver,0,&reboot) && !reboot;
+            SetupDiEnumDriverInfoW(list,&device,SPDIT_COMPATDRIVER,0,&driver);
+        if(ok){
+            // First-time audio driver installs commonly request a reboot; treat
+            // ERROR_SUCCESS_REBOOT_REQUIRED (or *NeedReboot == TRUE) as success
+            // so the broker keeps the software device handle alive.
+            BOOL installed=DiInstallDevice(nullptr,list,&device,&driver,0,&reboot);
+            ok=(installed!=FALSE) || GetLastError()==ERROR_SUCCESS_REBOOT_REQUIRED;
+        }
         SetupDiDestroyDeviceInfoList(list);
         return ok;
     }
