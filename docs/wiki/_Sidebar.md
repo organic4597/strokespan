@@ -1,7 +1,3 @@
-### StrokeSpan Wiki
+# StrokeSpan 사용 가이드
 
-- [[Home]]
-- [[Quick-Start-and-Installation|설치 및 빠른 시작]]
-- [[Architecture-and-Protocol|아키텍처 및 프로토콜]]
-- [[Roadmap-and-AI-Canvas-Vision|로드맵 & AI 캔버스 비전]]
-- [[Server-Operations-and-Release-Policy|운영 서버 및 릴리스 정책]]
+[설치 및 연결](Quick-Start-and-Installation.md) · [전송 구조](Architecture-and-Protocol.md) · [로드맵](Roadmap-and-AI-Canvas-Vision.md) · [운영과 배포](Server-Operations-and-Release-Policy.md)

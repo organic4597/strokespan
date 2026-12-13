@@ -1,18 +1,15 @@
-# StrokeSpan Wiki
+# StrokeSpan 사용 가이드
 
-<img src="https://raw.githubusercontent.com/organic4597/strokespan/main/assets/github-banner.jpg" alt="StrokeSpan Banner" width="100%">
+[설치 및 연결](Quick-Start-and-Installation.md) · [전송 구조](Architecture-and-Protocol.md) · [로드맵](Roadmap-and-AI-Canvas-Vision.md) · [운영과 배포](Server-Operations-and-Release-Policy.md)
 
-**StrokeSpan**은 **iPad + Apple Pencil**과 **Windows / macOS 컴퓨터**를 Wi-Fi(LAN) 및 USB로 1:1 직결하는 초저지연 스트로크 미러링 도구이자, **AI 시대의 실시간 시각-음성 인터랙티브 캔버스**입니다.
+처음 사용하는 경우 [다운로드 센터](https://strokespan.pyochang.online/)에서 같은 버전의 PC 호스트와 iPad 앱을 받으세요. 이 가이드는 `v0.3.0-beta.10` 기준입니다.
 
----
+- 케이블이 있으면 **USB**: iPad에 나온 여섯 자리를 PC에 입력합니다.
+- 같은 네트워크에서 계정을 쓰면 **Wi-Fi**: PC에 나온 여섯 자리를 iPad에 입력합니다.
+- 계정 없이 **Manual LAN**을 쓰면 PC가 출력한 링크 전체를 iPad에 붙여넣습니다.
 
-## 주요 문서 안내
+## 입력과 주석
 
-1. **[[Quick-Start-and-Installation|설치 및 빠른 시작 (Quick Start)]]**
-   - 공식 다운로드 센터(`strokespan.pyochang.online`), Windows 네이티브 GUI 더블클릭 연결, iPad TrollStore 설치, macOS CLI 사용법
-2. **[[Architecture-and-Protocol|3-티어 아키텍처 및 직접 스트리밍 프로토콜]]**
-   - 미디어 서버 비경유 구조, Ed25519 일회용 연결 티켓, DPAPI/Keychain 영속 신원, 240Hz 백프레셔 펜 안정화 설계
-3. **[[Roadmap-and-AI-Canvas-Vision|개발 로드맵 & AI 멀티모달 캔버스 비전]]**
-   - `v0.2.0` 정식 승격부터 USB 유선 GUI(`v0.3.0`), macOS 메뉴바 `.app`(`v0.4.0`), Dirty-Rect 저지연(`v0.5.0`), 그리고 **양방향 실시간 필기 패드 및 AI 대화 연동 화면 마킹(`v1.0+`)**까지의 로드맵
-4. **[[Server-Operations-and-Release-Policy|운영 서버(`/home1/strokespan`) 및 브랜치·릴리스 정책]]**
-   - `main`(정식) / `develop`(개발·베타) 2계층 브랜치 전략, 무재빌드 해시 검증 배포, WD NAS 백업 규약
+Apple Pencil로 Windows 그림 앱에 그릴 때는 Pen, 일반 마우스 드래그는 Mouse, 자동 선택은 Smart를 사용합니다. 두 손가락으로 스크롤하고 Apple Pencil 더블 탭으로 모드를 전환할 수 있습니다.
+
+연필 아이콘으로 현재 화면을 고정하면 iPad에만 주석을 남길 수 있습니다. 도구 팔레트에서 펜·형광펜·올가미를 선택하고, 공유 버튼으로 화면과 필기를 합친 PNG를 저장합니다. 주석을 닫고 버리면 복원할 수 없습니다. PC에 직접 그리려면 주석을 닫으세요.
