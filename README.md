@@ -3,10 +3,19 @@
 
 # StrokeSpan
 
-iPad에서 PC 화면을 보고 Apple Pencil로 그립니다. 영상과 입력은 같은 네트워크 또는 USB 케이블로 직접 오갑니다.
+iPad에서 PC 화면을 저지연으로 보고 Apple Pencil로 그리며 양방향 오디오까지 주고받습니다. 영상·입력·오디오는 같은 네트워크(Wi-Fi) 또는 USB 케이블로 직접 오갑니다.
 
 [다운로드 센터](https://strokespan.pyochang.online/) · [GitHub Releases](https://github.com/organic4597/strokespan/releases) · [설치와 문제 해결](docs/wiki/Quick-Start-and-Installation.md) · [변경 기록](CHANGELOG.md)
 </div>
+
+## 주요 기능 (`v0.4.0` · `iPad 0.4.0 (20)`)
+
+- **하드웨어 H.264 / HEVC 스트리밍 (`VID1`)**: Windows D3D11 + Media Foundation(NVENC/QSV/AMF), macOS ScreenCaptureKit + VideoToolbox, iPadOS VideoToolbox 하드웨어 가속을 지원하며, 미지원 환경이나 오류 시 **DXGI + 4스레드 병렬 JPEG**로 자동 복귀합니다.
+- **무드라이버 단일 실행**: 별도 커널 드라이버나 테스트 서명 없이 Windows 단일 실행 파일(`pencil-display.exe`)만으로 동작합니다.
+- **양방향 오디오**:
+  - **PC → iPad 오디오 미러링 (`AUD1`)**: Windows WASAPI Loopback으로 PC 시스템 소리를 iPad로 실시간 전달합니다.
+  - **iPad → PC 마이크 입력 (`MIC1`, 선택 기능)**: 무료 가상 오디오 케이블(**VB-CABLE**)을 설치하면 별도 커널 드라이버 없이 iPad 마이크를 Discord·Zoom·OBS·Windows 녹음기의 입력 장치(`CABLE Output`)로 사용할 수 있습니다.
+- **Apple Pencil 입력 & 로컬 주석**: Windows 합성 펜(`WM_POINTER`), Smart(앱 자동 감지) / Pen / Mouse 모드, 두 손가락 스크롤, 팜 리젝션, PencilKit 화면 고정 주석 및 PNG 공유를 지원합니다.
 
 ## 처음 연결할 때
 
@@ -18,27 +27,37 @@ iPad에서 PC 화면을 보고 Apple Pencil로 그립니다. 영상과 입력은
 
 USB와 Wi-Fi의 승인 코드는 입력 방향이 반대입니다. USB에는 로그인 센터가 필요 없습니다. Wi-Fi 계정 모드도 영상 중계는 하지 않으므로 서로 통신할 수 있는 네트워크가 필요합니다.
 
-## 베타 설치 파일
+## iPad → PC 마이크 사용 방법 (선택 · VB-CABLE 연동)
 
-이 안내는 **`develop`의 v0.3.0-beta.10** 기준입니다. `main`의 실행 코드는 실기기 검증을 마친 정식 기준선입니다. [베타 소스](https://github.com/organic4597/strokespan/tree/develop)와 [릴리스별 파일](https://github.com/organic4597/strokespan/releases)을 구분해 주세요.
+1. Windows PC에 무료 [VB-CABLE](https://vb-audio.com/Cable/)을 설치합니다 (`winget install --id VB-Audio.Cable` 또는 공식 설치 파일).
+2. **Windows 설정 → 시스템 → 소리 → 출력**에서 기본 스피커를 원래 사용하던 스피커/헤드셋으로 유지합니다. *(기본 출력이 `CABLE Input`이면 에코 방지를 위해 StrokeSpan이 자동으로 마이크를 차단합니다.)*
+3. `pencil-display.exe` 실행 후 iPad와 연결합니다. (GUI 설정 → **iPad 마이크 입력**에서 `준비됨: CABLE Input(VB-Audio Virtual Cable)` 확인 가능)
+4. iPad 앱 상단 바 **⚙️ → `iPad microphone` → `Send microphone audio to this PC`** 를 켜고 권한을 허용합니다.
+5. Discord·Zoom·OBS·Windows 녹음기 등에서 마이크 입력 장치로 **`CABLE Output(VB-Audio Virtual Cable)`** 을 선택합니다.
+
+*(VB-CABLE 미설치 PC에서는 iPad 마이크 기능만 자동으로 비활성화되며 화면·펜·PC 오디오는 정상 동작합니다.)*
+
+## 설치 파일 (`v0.4.0`)
+
+[다운로드 센터](https://strokespan.pyochang.online/) 또는 [GitHub Releases](https://github.com/organic4597/strokespan/releases/tag/v0.4.0)에서 동일 커밋으로 빌드·검증된 파일을 받을 수 있습니다.
 
 | 환경 | 파일 | 지원 범위 |
 |---|---|---|
-| Windows x64 | `strokespan-windows-x64.zip` | 압축 해제 후 `pencil-display.exe` 실행. 트레이, 모니터 선택, Windows 펜 입력, 시스템 오디오 |
-| macOS Apple Silicon | `strokespan-macos-arm64.dmg` | CLI 중심. 화면 기록·손쉬운 사용 권한 필요. 마우스 이벤트에 압력 값을 전달하며 Windows와 동일한 기울기 입력을 보장하지 않습니다. |
-| iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | 0.3.0 빌드 14, TrollStore 호환 환경용 임시 서명. 일반 App Store 설치 파일이 아닙니다. |
-| Linux x64 | `strokespan-center-linux-x64.tar.gz` | 계정·장치·다운로드 센터를 직접 운영할 때만 필요합니다. |
+| Windows x64 | `strokespan-windows-x64.zip` | 압축 해제 후 `pencil-display.exe` 실행. 하드웨어 H.264/HEVC + DXGI 병렬 JPEG, 트레이, 모니터 선택, Windows 펜 입력, PC 오디오 미러링, VB-CABLE 마이크 연동 |
+| macOS Apple Silicon | `strokespan-macos-arm64.dmg` | ScreenCaptureKit + VideoToolbox 및 CLI 호스트. 화면 기록·손쉬운 사용 권한 필요 |
+| iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | `0.4.0 (20)`, TrollStore 호환 환경용 임시 서명 (일반 App Store 설치 파일 아님) |
+| Linux x64 | `strokespan-center-linux-x64.tar.gz` | 계정·장치·다운로드 센터를 직접 운영할 때만 필요 |
 
 ## 그리기와 주석
 
 - **Smart**: Windows에서 활성 앱에 따라 펜 또는 마우스를 선택합니다. 필압이 필요하면 **Pen**으로 고정하세요.
 - **Mouse**: 탭과 드래그로 데스크톱을 조작합니다. 두 손가락으로 스크롤합니다.
 - **주석**: 도구 막대의 연필 버튼으로 현재 화면을 고정합니다. PencilKit으로 표시하고 PNG로 공유합니다. 이 모드의 획은 PC 앱에 입력되지 않습니다.
-- **진단**: FPS는 바뀐 화면의 수신 빈도입니다. JPEG는 디코딩 시간, RTT는 Wi-Fi 왕복 시간으로, 펜부터 화면까지의 전체 지연과 다릅니다.
+- **진단 / 기준선 전환**: 하드웨어 인코더를 끄고 DXGI + JPEG 경로만 시험하려면 `STROKESPAN_DISABLE_HW_VIDEO=1` 환경 변수로 실행할 수 있습니다.
 
 ## 문서 및 개발
 
-[사용 가이드](docs/wiki/Home.md) · [전송 구조](docs/wiki/Architecture-and-Protocol.md) · [로드맵](docs/ROADMAP.md) · [배포 정책](docs/RELEASE-POLICY.md) · [실기기 체크리스트](docs/testing/beta10.md)
+[사용 가이드](docs/wiki/Home.md) · [전송 구조](docs/wiki/Architecture-and-Protocol.md) · [로드맵](docs/ROADMAP.md) · [배포 정책](docs/RELEASE-POLICY.md) · [실기기 검증 기록](docs/testing/streaming-v05.md)
 
 ```sh
 git switch develop
@@ -47,4 +66,4 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=1
 ```
 
-Windows와 macOS에서 호스트를 빌드합니다. iPad 앱의 Xcode 프로젝트는 `ipad/PencilDisplay.xcodeproj`입니다. Linux에서는 센터와 공통 로직을 검증할 수 있습니다.
+- `develop`은 무드라이버 `0.4.x` 기준선이며, 커스텀 Windows 가상 드라이버(IDD/WaveRT/VHF) 개발 코드는 `feat/drivers-v05` · `feat/streaming-v05` 브랜치에 보존되어 있습니다.

@@ -1,5 +1,29 @@
 # 변경 기록
 
+## v0.4.0 · iPad 0.4.0 (20) · 무드라이버 하드웨어 H.264/HEVC + VB-CABLE 마이크
+
+### 하드웨어 영상 스트리밍 & 성능
+- **하드웨어 H.264 / HEVC 스트리밍 (`VID1`)**: Windows(D3D11 + Media Foundation NVENC/QSV/AMF), macOS(ScreenCaptureKit + VideoToolbox), iPadOS(VideoToolbox) 하드웨어 인코딩·디코딩을 추가했습니다. 미지원 환경이나 오류 시 JPEG 경로로 자동 복귀합니다.
+- **Windows Media Foundation 안정화 (GPU 리셋/지연 수정)**:
+  - DXGI Desktop Duplication 표면을 자체 `bgra_copy` 텍스처로 복사하고 리소스를 해제한 뒤 `ReleaseFrame()`을 호출하도록 분리해 GPU 리셋(`nvlddmkm` Event ID `153`) 원인을 제거했습니다.
+  - 4-슬롯 NV12 링 버퍼·뷰 재사용, `IMFDXGIDeviceManager::LockDevice` + `context->Flush()`, 디스플레이 어댑터 벤더 일치 MFT 선택, `MF_LOW_LATENCY` 및 하드웨어 스트림 구간 `HighResTimerGuard`(`timeBeginPeriod(1)`)를 적용했습니다.
+  - A/B 기준선 비교 및 문제 분리를 위한 `STROKESPAN_DISABLE_HW_VIDEO=1` 환경 변수와 단계별 `HRESULT` 진단 로그를 추가했습니다.
+- **JPEG & 오디오 파이프라인 개선 (beta.19 반영)**:
+  - DXGI 프레임 축소를 4스레드 JPEG 워커 풀로 이관하고 출력 순서 역전을 차단했습니다.
+  - iPad `AudioMirrorPlayer` 큐 정책(3→최대 5→언더런 후 4)과 Wi-Fi 쓰기 지연 백프레셔(`VideoBudget`)를 개선했습니다.
+
+### iPad → PC 마이크 입력 (VB-CABLE 연동 · 무드라이버)
+- **VB-CABLE WASAPI 출력기**: 커널 드라이버·EV 서명 없이 무료 VB-CABLE(`CABLE Input`)을 자동 감지해 iPad `MIC1`(48kHz mono PCM16, 20ms) 음성을 저지연으로 재생합니다. Discord·Zoom·OBS·Windows 녹음기에서 `CABLE Output`을 마이크 입력으로 사용할 수 있습니다.
+- **에코 방지 & 안정성**: 일반 스피커 자동 출력을 금지하고, `CABLE Input`이 Windows 기본 출력 장치로 잡혀 있을 때 WASAPI 루프백과의 무한 에코를 막기 위해 자동 차단·경고합니다. 300ms 링 버퍼(60ms 프리버퍼·350ms 무응답 무음·44.1kHz 리샘플링·`default_output_config` F32 우선 선택)를 적용했습니다.
+- **iPad 마이크 패킷 손실 수정**: iOS `AVAudioEngine` 100ms 버스트 콜백 시 5청크 중 4청크가 버려지던 문제를 유한 FIFO 전송 큐(`pendingPackets`)와 `setPreferredIOBufferDuration(0.02)`로 수정했습니다.
+- **호스트 설정 UI / CLI**: Windows GUI 설정에 **iPad 마이크 입력 (VB-CABLE)** 상태 표시·장치 선택·새로고침을 추가하고, CLI에 `--mic-device` / `--no-mic` 옵션을 추가했습니다.
+
+### 브랜치 & 웹 배포 정리
+- 0.5 커스텀 Windows 가상 드라이버(IDD/WaveRT/VHF) 및 브로커 작업물은 `feat/drivers-v05` · `feat/streaming-v05` 브랜치에 보존하고, `develop`을 무드라이버 단일 실행판(`0.4.0`)으로 정리했습니다.
+- 다운로드 센터 웹 페이지(`center/src/releases.rs`) 설명을 `v0.4.0` 기능에 맞게 갱신했습니다.
+
+실기기 검증 결과와 미측정 항목은 [실기기 검증 기록](docs/testing/streaming-v05.md)에 구분해 남겼습니다.
+
 ## v0.3.0-beta.10 · iPad 0.3.0 (14) · USB V2
 
 - Windows와 macOS CLI가 GUI와 같은 여섯 자리 USB 인증을 사용합니다. 재등록 도중 취소하거나 최종 확인이 실패해도 PC의 이전 페어링을 유지합니다.
@@ -15,4 +39,4 @@
 
 ## 이전 버전
 
-[베타 9 및 이전 릴리스](https://github.com/organic4597/strokespan/releases)
+[이전 릴리스 전체 보기](https://github.com/organic4597/strokespan/releases)
