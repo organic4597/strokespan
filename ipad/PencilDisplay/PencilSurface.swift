@@ -199,7 +199,11 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = activePencil, touches.contains(touch) else { return }
         lastPencilActivity = ProcessInfo.processInfo.systemUptime
-        publish(touch, phase: .move)
+        if let samples = event?.coalescedTouches(for: touch), !samples.isEmpty {
+            for sample in samples { publish(sample, phase: .move) }
+        } else {
+            publish(touch, phase: .move)
+        }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {

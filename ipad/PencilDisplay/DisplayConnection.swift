@@ -4,20 +4,13 @@ import Foundation
 import Security
 import UIKit
 
-struct PenSample: Encodable {
-    enum Phase: String, Encodable { case down, move, up }
-    enum Click: String, Encodable { case left, right, drag, smart, scroll }
-
-    var phase: Phase
-    let x: Double
-    let y: Double
-    var pressure: Double
-    let tilt_x: Double
-    let tilt_y: Double
-    /// Present for clicks, drag, smart auto-switch strokes, or wheel scroll.
-    var click: Click? = nil
-    /// Vertical wheel scroll notches (+ up, - down) for `.scroll`.
-    var scroll_y: Double? = nil
+extension LatestFrameDecoder where Output == UIImage? {
+    convenience init(deliver: @escaping @MainActor @Sendable (UIImage?, Int) -> Void) {
+        self.init(decode: { data in
+            guard let image = UIImage(data: data) else { return nil }
+            return image.preparingForDisplay() ?? image
+        }, deliver: deliver)
+    }
 }
 
 /// Which input the screen accepts.
@@ -80,6 +73,8 @@ final class DisplayConnection: ObservableObject {
     @Published private(set) var status = Status.idle
     @Published private(set) var frame: UIImage?
     @Published private(set) var liveFPS: Int = 0
+    @Published private(set) var decodeLatencyMS: Int?
+    @Published private(set) var rttMS: Int?
     /// 0 while the user is connecting by hand, 1... while retrying.
     @Published private(set) var attempt = 0
     @Published private(set) var remoteAddress: String?
@@ -91,19 +86,29 @@ final class DisplayConnection: ObservableObject {
     private var heartbeatTask: Task<Void, Never>?
     private var sendTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
-    private var pending: [PenSample] = []
+    private var pending = PenQueue()
+    private var decoder: LatestFrameDecoder<UIImage?>?
     private var fpsFrameCount = 0
     private var fpsWindowStart: TimeInterval = 0
-    private var link: String?
-    private var renew: (() async throws -> String)?
+    private var retryPolicy = RetryPolicy()
+
+    var canRetryCurrent: Bool {
+        guard case .failed = status else { return false }
+        return retryPolicy.target != nil
+    }
 
     var savedLink: String? { SecretStore.read(Self.pairingKey) }
     var hasSavedLink: Bool { savedLink != nil }
 
     init() {
         if let legacy = defaults.string(forKey: Self.pairingKey) {
-            SecretStore.write(Self.pairingKey, legacy)
-            defaults.removeObject(forKey: Self.pairingKey)
+            // A locked Keychain can look empty. Migration must never overwrite an existing item.
+            if let current = savedLink, PairingLink(current) != nil {
+                defaults.removeObject(forKey: Self.pairingKey)
+            } else if PairingLink(legacy) != nil,
+                      SecretStore.write(Self.pairingKey, legacy, replace: false), savedLink == legacy {
+                defaults.removeObject(forKey: Self.pairingKey)
+            }
         }
         if let saved = savedLink, let pairing = PairingLink(saved) {
             remoteAddress = pairing.host
@@ -116,74 +121,61 @@ final class DisplayConnection: ObservableObject {
     }
 
     func connect(_ text: String) {
-        retryTask?.cancel()
-        renew = nil
-        attempt = 0
+        select(PairingLink(text) == nil ? nil : .manual(text))
         start(text)
     }
 
-    func connectAuthorized(_ grant: AuthorizedSession, renew: @escaping () async throws -> String) {
-        retryTask?.cancel()
-        self.renew = renew
-        attempt = 0
+    func connectAuthorized(_ grant: AuthorizedSession, renew: @escaping @MainActor () async throws -> String) {
+        select(.authorized(renew))
         start(grant.link)
     }
 
-    /// Drops the connection but keeps the saved pairing.
-    func disconnect() {
+    private func select(_ target: RetryPolicy.Target?) {
         retryTask?.cancel()
         retryTask = nil
+        retryPolicy.select(target)
         attempt = 0
-        status = .idle
+    }
+
+    func retryCurrent() {
+        guard canRetryCurrent, let target = retryPolicy.target else { return }
+        select(target)
+        scheduleRetry(delayed: false)
+    }
+
+    func disconnect() {
+        select(nil)
         stop()
+        remoteAddress = savedLink.flatMap { PairingLink($0)?.host }
+        status = .idle
     }
 
     func forget() {
-        retryTask?.cancel()
-        retryTask = nil
-        SecretStore.write(Self.pairingKey, nil)
+        disconnect()
+        defaults.removeObject(forKey: Self.pairingKey)
+        guard SecretStore.write(Self.pairingKey, nil) else {
+            status = .failed("Could not remove the saved pairing. Unlock the iPad and try again.")
+            return
+        }
         remoteAddress = nil
-        attempt = 0
-        status = .idle
-        stop()
     }
 
     func send(_ sample: PenSample) {
         guard status == .streaming, let socket else { return }
-        if sample.click == .scroll {
-            if pending.last?.click == .scroll, let prev = pending.last?.scroll_y, let cur = sample.scroll_y {
-                let merged = max(-18.0, min(18.0, prev + cur))
-                pending[pending.count - 1] = PenSample(
-                    phase: .move, x: sample.x, y: sample.y,
-                    pressure: 0, tilt_x: 0, tilt_y: 0, click: .scroll, scroll_y: merged
-                )
-            } else if pending.count < 128 {
-                pending.append(sample)
-            }
-        } else if (sample.click == nil || sample.click == .drag || sample.click == .smart), sample.phase == .move {
-            if pending.last?.phase == .move && pending.last?.click == sample.click {
-                pending[pending.count - 1] = sample
-            } else if pending.count < 128 {
-                pending.append(sample)
-            }
-            // Drop excess intermediate move samples rather than tearing down the session.
-        } else {
-            guard pending.count < 256 else {
-                fail("The connection is too slow for pen input.")
-                return
-            }
-            pending.append(sample)
+        guard pending.enqueue(sample) else {
+            fail("The connection is too slow for pen input.")
+            return
         }
         guard sendTask == nil else { return }
         sendTask = Task { [weak self] in
             let encoder = JSONEncoder()
             do {
                 while !Task.isCancelled, let self, self.socket === socket {
-                    guard !self.pending.isEmpty else {
+                    guard let sample = self.pending.pop() else {
                         self.sendTask = nil
                         return
                     }
-                    let data = try encoder.encode(self.pending.removeFirst())
+                    let data = try encoder.encode(sample)
                     try await socket.send(.string(String(decoding: data, as: UTF8.self)))
                 }
             } catch {
@@ -196,13 +188,13 @@ final class DisplayConnection: ObservableObject {
     private func start(_ text: String) {
         retryTask = nil
         stop()
+        remoteAddress = nil
         guard let pairing = PairingLink(text) else {
             status = .failed(
                 "That is not a complete pairing link. Copy the whole wss:// line from the PC."
             )
             return
         }
-        link = text
         remoteAddress = pairing.host
 
         let delegate = PinnedServer(fingerprint: pairing.fingerprint, host: pairing.host)
@@ -216,6 +208,24 @@ final class DisplayConnection: ObservableObject {
         self.session = session
         self.socket = socket
         status = .connecting
+        decoder = LatestFrameDecoder { [weak self] image, ms in
+            guard let self, self.socket === socket else { return }
+            guard let image else {
+                self.fail("The PC sent an image this iPad cannot read.")
+                return
+            }
+            self.frame = image
+            self.decodeLatencyMS = ms
+            self.recordFrameFPS()
+            if self.status != .streaming {
+                self.status = .streaming
+                self.attempt = 0
+                if case .manual = self.retryPolicy.target,
+                   SecretStore.write(Self.pairingKey, text) {
+                    self.defaults.removeObject(forKey: Self.pairingKey)
+                }
+            }
+        }
         socket.resume()
 
         receiveTask = Task { [weak self] in
@@ -231,21 +241,7 @@ final class DisplayConnection: ObservableObject {
                         AudioMirrorPlayer.shared.enqueue(packet: data)
                         continue
                     }
-                    let image = await Task.detached(priority: .userInitiated) {
-                        UIImage(data: data)?.preparingForDisplay() ?? UIImage(data: data)
-                    }.value
-                    guard !Task.isCancelled, self.socket === socket else { return }
-                    guard let image else {
-                        self.fail("The PC sent an image this iPad cannot read.")
-                        return
-                    }
-                    self.frame = image
-                    self.recordFrameFPS()
-                    if self.status != .streaming {
-                        self.status = .streaming
-                        self.attempt = 0
-                        if self.renew == nil { SecretStore.write(Self.pairingKey, text) }
-                    }
+                    self.decoder?.submit(data)
                 }
             } catch {
                 guard let self, self.socket === socket else { return }
@@ -268,6 +264,7 @@ final class DisplayConnection: ObservableObject {
                     return
                 }
                 guard self?.socket === socket else { return }
+                let pingStart = ProcessInfo.processInfo.systemUptime
                 let failed: Bool = await withCheckedContinuation { continuation in
                     socket.sendPing { error in
                         continuation.resume(returning: error != nil)
@@ -281,6 +278,7 @@ final class DisplayConnection: ObservableObject {
                         return
                     }
                 } else {
+                    self.rttMS = Int(((ProcessInfo.processInfo.systemUptime - pingStart) * 1000).rounded())
                     missedPings = 0
                 }
             }
@@ -314,7 +312,10 @@ final class DisplayConnection: ObservableObject {
         sendTask = nil
         socket = nil
         session = nil
-        pending.removeAll(keepingCapacity: true)
+        decoder = nil
+        decodeLatencyMS = nil
+        rttMS = nil
+        pending = PenQueue()
         frame = nil
         liveFPS = 0
         fpsFrameCount = 0
@@ -324,20 +325,34 @@ final class DisplayConnection: ObservableObject {
 
     private func fail(_ message: String, retry: Bool = true) {
         stop()
-        guard retry, attempt < Self.retryLimit, let link else {
+        guard retry, attempt < Self.retryLimit, retryPolicy.target != nil else {
             status = .failed(message)
             return
         }
         attempt += 1
+        scheduleRetry(delayed: true)
+    }
+
+    private func scheduleRetry(delayed: Bool) {
+        guard let target = retryPolicy.target else { return }
+        let generation = retryPolicy.generation
         status = .connecting
         retryTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled, let self else { return }
-            if let renew = self.renew {
-                do { self.start(try await renew()) }
-                catch { self.status = .failed("Sign in again to renew the connection.") }
-            } else {
+            if delayed { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+            guard let self, self.retryPolicy.accepts(generation) else { return }
+            switch target {
+            case .manual(let link):
                 self.start(link)
+            case .authorized(let renew):
+                do {
+                    let link = try await renew()
+                    guard self.retryPolicy.accepts(generation) else { return }
+                    self.start(link)
+                } catch {
+                    guard self.retryPolicy.accepts(generation) else { return }
+                    self.retryTask = nil
+                    self.status = .failed("Sign in again to renew the connection.")
+                }
             }
         }
     }
