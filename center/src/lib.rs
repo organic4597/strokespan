@@ -286,7 +286,7 @@ impl Center {
         let mut limits = self
             .limits
             .lock()
-            .map_err(|_| Failure(StatusCode::INTERNAL_SERVER_ERROR))?;
+            .map_err(|_| internal("rate limit lock"))?;
         limits.retain(|_, (window, _)| *window == minute);
         if limits.len() >= 4096 && !limits.contains_key(&key) {
             return Err(Failure(StatusCode::TOO_MANY_REQUESTS));
@@ -299,18 +299,19 @@ impl Center {
         Ok(())
     }
 
+    fn connection(&self) -> std::result::Result<std::sync::MutexGuard<'_, Connection>, Failure> {
+        self.db.lock().map_err(|_| internal("database lock"))
+    }
+
     fn owner(&self, headers: &HeaderMap) -> std::result::Result<String, Failure> {
         let token = bearer(headers).ok_or(Failure(StatusCode::UNAUTHORIZED))?;
-        self.db
-            .lock()
-            .map_err(|_| Failure(StatusCode::INTERNAL_SERVER_ERROR))?
+        self.connection()?
             .query_row(
                 "SELECT owner FROM logins WHERE hash=?1 AND expires>?2",
                 params![hash(token), unix_time()],
                 |row| row.get(0),
             )
-            .optional()
-            .map_err(internal)?
+            .optional()?
             .ok_or(Failure(StatusCode::UNAUTHORIZED))
     }
 
@@ -326,8 +327,7 @@ impl Center {
                 params![host, owner],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()
-            .map_err(internal)?
+            .optional()?
             .ok_or(Failure(StatusCode::NOT_FOUND))?;
         // Legacy rows have no host_state and were usable before approval existed.
         let approved: Option<i64> = db
@@ -336,15 +336,14 @@ impl Center {
                 [host],
                 |row| row.get(0),
             )
-            .optional()
-            .map_err(internal)?;
+            .optional()?;
         if approved == Some(0) {
             return Err(Failure(StatusCode::NOT_FOUND));
         }
         let token = self
             .authority
             .issue(host, &fingerprint, unix_time())
-            .map_err(internal)?;
+            .map_err(|_| internal("session signing"))?;
         Ok(DirectSession {
             host_id: host.into(),
             endpoint,
@@ -354,37 +353,32 @@ impl Center {
     }
 
     fn refresh_owner(&self, token: &str) -> std::result::Result<Option<String>, Failure> {
-        self.db
-            .lock()
-            .map_err(|_| Failure(StatusCode::INTERNAL_SERVER_ERROR))?
+        self.connection()?
             .query_row(
                 "SELECT owner FROM refresh WHERE hash=?1",
                 [hash(token)],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(internal)
+            .map_err(Failure::from)
     }
 
     /// Rotates a refresh token. The previous token stays usable for 60 seconds
     /// and returns the same replacement, so a lost response can be retried.
     fn refresh_at(&self, token: &str, now: u64) -> std::result::Result<Refreshed, Failure> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(internal)?;
-        tx.execute("DELETE FROM refresh WHERE expires<=?1", [now])
-            .map_err(internal)?;
-        tx.execute("DELETE FROM refresh_grace WHERE expires<=?1", [now])
-            .map_err(internal)?;
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM refresh WHERE expires<=?1", [now])?;
+        tx.execute("DELETE FROM refresh_grace WHERE expires<=?1", [now])?;
         let row: Option<(String, String, Option<String>)> = tx
             .query_row(
                 "SELECT owner,family,replaced_by FROM refresh WHERE hash=?1",
                 [hash(token)],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .optional()
-            .map_err(internal)?;
+            .optional()?;
         let Some((owner, family, replaced_by)) = row else {
-            tx.commit().map_err(internal)?;
+            tx.commit()?;
             return Err(Failure(StatusCode::UNAUTHORIZED));
         };
         if replaced_by.is_some() {
@@ -394,55 +388,48 @@ impl Center {
                     [hash(token)],
                     |r| r.get(0),
                 )
-                .optional()
-                .map_err(internal)?;
+                .optional()?;
             let Some(replacement) = grace else {
-                tx.execute("DELETE FROM refresh WHERE family=?1", [&family])
-                    .map_err(internal)?;
-                tx.commit().map_err(internal)?;
+                tx.execute("DELETE FROM refresh WHERE family=?1", [&family])?;
+                tx.commit()?;
                 return Err(Failure(StatusCode::UNAUTHORIZED));
             };
-            let access = issue_access(&tx, &owner, now).map_err(internal)?;
-            tx.commit().map_err(internal)?;
+            let access = issue_access(&tx, &owner, now)?;
+            tx.commit()?;
             return Ok(Refreshed {
                 token: access,
                 refresh_token: replacement,
                 expires_in: 43200,
             });
         }
-        let rotations: u32 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM refresh_grace g JOIN refresh r ON r.hash=g.hash
+        let rotations: u32 = tx.query_row(
+            "SELECT COUNT(*) FROM refresh_grace g JOIN refresh r ON r.hash=g.hash
              WHERE r.family=?1 AND g.expires>?2",
-                params![family, now + 30],
-                |row| row.get(0),
-            )
-            .map_err(internal)?;
+            params![family, now + 30],
+            |row| row.get(0),
+        )?;
         if rotations >= 2 {
-            tx.commit().map_err(internal)?;
+            tx.commit()?;
             return Err(Failure(StatusCode::TOO_MANY_REQUESTS));
         }
         let replacement = random_token();
         tx.execute(
             "UPDATE refresh SET replaced_by=?2 WHERE hash=?1",
             params![hash(token), hash(&replacement)],
-        )
-        .map_err(internal)?;
-        insert_refresh(&tx, &owner, &replacement, &family, now).map_err(internal)?;
+        )?;
+        insert_refresh(&tx, &owner, &replacement, &family, now)?;
         tx.execute(
             "INSERT INTO refresh_grace(hash,new_token,expires) VALUES(?1,?2,?3)
              ON CONFLICT(hash) DO UPDATE SET new_token=excluded.new_token, expires=excluded.expires",
             params![hash(token), replacement, now + 60],
-        )
-        .map_err(internal)?;
+        )?;
         tx.execute(
             "UPDATE refresh_grace SET new_token=?1
              WHERE hash IN (SELECT hash FROM refresh WHERE family=?2) AND expires>?3",
             params![replacement, family, now],
-        )
-        .map_err(internal)?;
-        let access = issue_access(&tx, &owner, now).map_err(internal)?;
-        tx.commit().map_err(internal)?;
+        )?;
+        let access = issue_access(&tx, &owner, now)?;
+        tx.commit()?;
         Ok(Refreshed {
             token: access,
             refresh_token: replacement,
@@ -458,16 +445,13 @@ async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>)
         return Err(Failure(StatusCode::BAD_REQUEST));
     }
     center.limit(format!("login:{email}"), 5)?;
-    tokio::task::spawn_blocking(move || {
+    blocking(move || {
         let row: Option<(String, String)> = center
-            .db
-            .lock()
-            .unwrap()
+            .connection()?
             .query_row("SELECT id,hash FROM users WHERE email=?1", [&email], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
-            .optional()
-            .map_err(internal)?;
+            .optional()?;
         let encoded = row
             .as_ref()
             .map(|(_, hash)| hash)
@@ -483,27 +467,22 @@ async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>)
         let token = random_token();
         let refresh_token = random_token();
         let now = unix_time();
-        let mut db = center.db.lock().unwrap();
-        let tx = db.transaction().map_err(internal)?;
-        tx.execute("DELETE FROM logins WHERE expires<=?1", [now])
-            .map_err(internal)?;
-        tx.execute("DELETE FROM refresh WHERE expires<=?1", [now])
-            .map_err(internal)?;
-        tx.execute("DELETE FROM refresh_grace WHERE expires<=?1", [now])
-            .map_err(internal)?;
+        let mut db = center.connection()?;
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM logins WHERE expires<=?1", [now])?;
+        tx.execute("DELETE FROM refresh WHERE expires<=?1", [now])?;
+        tx.execute("DELETE FROM refresh_grace WHERE expires<=?1", [now])?;
         // Password verification runs without the DB lock; reject a reset or deletion during it.
-        let inserted = tx
-            .execute(
-                "INSERT INTO logins SELECT ?1,id,?3 FROM users WHERE id=?2 AND hash=?4",
-                params![hash(&token), &owner, now + 43200, encoded],
-            )
-            .map_err(internal)?;
+        let inserted = tx.execute(
+            "INSERT INTO logins SELECT ?1,id,?3 FROM users WHERE id=?2 AND hash=?4",
+            params![hash(&token), &owner, now + 43200, encoded],
+        )?;
         if inserted != 1 {
             return Err(Failure(StatusCode::UNAUTHORIZED));
         }
         let family = random_token();
-        insert_refresh(&tx, &owner, &refresh_token, &family, now).map_err(internal)?;
-        tx.commit().map_err(internal)?;
+        insert_refresh(&tx, &owner, &refresh_token, &family, now)?;
+        tx.commit()?;
         Ok(Json(Login {
             token,
             refresh_token,
@@ -511,7 +490,6 @@ async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>)
         }))
     })
     .await
-    .map_err(internal)?
 }
 
 async fn logout(
@@ -519,38 +497,51 @@ async fn logout(
     headers: HeaderMap,
     body: Option<Json<LogoutRequest>>,
 ) -> Api<bool> {
-    let owner = center.owner(&headers)?;
-    let access = hash(bearer(&headers).unwrap());
-    let mut db = center.db.lock().unwrap();
-    let tx = db.transaction().map_err(internal)?;
-    if let Some(refresh) = body.as_ref().and_then(|body| body.refresh_token.as_deref()) {
-        tx.execute(
-            "DELETE FROM refresh WHERE family=(SELECT family FROM refresh WHERE hash=?1 AND owner=?2)",
-            params![hash(refresh), owner],
-        )
-        .map_err(internal)?;
-    }
-    tx.execute("DELETE FROM logins WHERE hash=?1", [&access])
-        .map_err(internal)?;
-    tx.commit().map_err(internal)?;
-    Ok(Json(true))
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        let access = hash(bearer(&headers).ok_or(Failure(StatusCode::UNAUTHORIZED))?);
+        let mut db = center.connection()?;
+        let tx = db.transaction()?;
+        if let Some(refresh) = body.as_ref().and_then(|body| body.refresh_token.as_deref()) {
+            tx.execute(
+                "DELETE FROM refresh WHERE family=
+                 (SELECT family FROM refresh WHERE hash=?1 AND owner=?2)",
+                params![hash(refresh), owner],
+            )?;
+        }
+        tx.execute("DELETE FROM logins WHERE hash=?1", [&access])?;
+        tx.commit()?;
+        Ok(Json(true))
+    })
+    .await
 }
 
 async fn refresh(
     State(center): State<Arc<Center>>,
     Json(body): Json<RefreshRequest>,
 ) -> Api<Refreshed> {
-    let owner = center.refresh_owner(&body.refresh_token)?;
-    if let Some(owner) = owner {
-        center.limit(format!("refresh:{owner}"), 10)?;
-    }
-    Ok(Json(center.refresh_at(&body.refresh_token, unix_time())?))
+    blocking(move || {
+        let owner = center.refresh_owner(&body.refresh_token)?;
+        if let Some(owner) = owner {
+            center.limit(format!("refresh:{owner}"), 10)?;
+        }
+        Ok(Json(center.refresh_at(&body.refresh_token, unix_time())?))
+    })
+    .await
 }
 
 async fn register(
     State(center): State<Arc<Center>>,
     headers: HeaderMap,
     Json(body): Json<Registration>,
+) -> Api<HostRegistration> {
+    blocking(move || register_sync(center, headers, body)).await
+}
+
+fn register_sync(
+    center: Arc<Center>,
+    headers: HeaderMap,
+    body: Registration,
 ) -> Api<HostRegistration> {
     let owner = center.owner(&headers)?;
     center.limit(format!("register:{owner}"), 5)?;
@@ -567,8 +558,8 @@ async fn register(
     }
     let endpoints = registration_endpoints(&body)?;
     let endpoint = endpoints[0].clone();
-    let mut db = center.db.lock().unwrap();
-    let tx = db.transaction().map_err(internal)?;
+    let mut db = center.connection()?;
+    let tx = db.transaction()?;
     let now = unix_time();
     let token = random_token();
     let mut code = String::new();
@@ -578,8 +569,7 @@ async fn register(
             .query_row("SELECT owner FROM hosts WHERE id=?1", [host_id], |r| {
                 r.get(0)
             })
-            .optional()
-            .map_err(internal)?;
+            .optional()?;
         match existing.as_deref() {
             None => return Err(Failure(StatusCode::NOT_FOUND)),
             Some(owner_of_host) if owner_of_host != owner => {
@@ -587,7 +577,7 @@ async fn register(
             }
             Some(_) => {}
         }
-        let name = unique_name(&tx, &owner, &body.name, Some(host_id)).map_err(internal)?;
+        let name = unique_name(&tx, &owner, &body.name, Some(host_id))?;
         // A row without host_state predates this feature and was already usable.
         let approved: bool = tx
             .query_row(
@@ -595,8 +585,7 @@ async fn register(
                 [host_id],
                 |r| r.get::<_, i64>(0),
             )
-            .optional()
-            .map_err(internal)?
+            .optional()?
             .is_none_or(|value| value != 0);
         if !approved {
             code = fresh_code(&tx)?;
@@ -606,8 +595,7 @@ async fn register(
         tx.execute(
             "UPDATE hosts SET name=?2,endpoint=?3,fingerprint=?4,code_hash=?5,code_expires=?6 WHERE id=?1",
             params![host_id, name, endpoint, body.fingerprint, code_hash, code_expires],
-        )
-        .map_err(internal)?;
+        )?;
         tx.execute(
             "INSERT INTO host_state(host_id,approved,host_token_hash,endpoints,last_seen)
              VALUES(?1,?2,?3,?4,?5)
@@ -622,9 +610,8 @@ async fn register(
                 endpoints_json(&endpoints),
                 now
             ],
-        )
-        .map_err(internal)?;
-        tx.commit().map_err(internal)?;
+        )?;
+        tx.commit()?;
         return Ok(Json(HostRegistration {
             host_id: host_id.to_string(),
             public_key: center.authority.public_key(),
@@ -635,7 +622,7 @@ async fn register(
     }
 
     let host_id = random_token();
-    let name = unique_name(&tx, &owner, &body.name, None).map_err(internal)?;
+    let name = unique_name(&tx, &owner, &body.name, None)?;
     code = fresh_code(&tx)?;
     tx.execute(
         "INSERT INTO hosts VALUES(?1,?2,?3,?4,?5,?6,?7)",
@@ -648,15 +635,13 @@ async fn register(
             hash(&code),
             now + 300
         ],
-    )
-    .map_err(internal)?;
+    )?;
     tx.execute(
         "INSERT INTO host_state(host_id,approved,host_token_hash,endpoints,last_seen)
          VALUES(?1,0,?2,?3,?4)",
         params![host_id, hash(&token), endpoints_json(&endpoints), now],
-    )
-    .map_err(internal)?;
-    tx.commit().map_err(internal)?;
+    )?;
+    tx.commit()?;
     Ok(Json(HostRegistration {
         host_id,
         public_key: center.authority.public_key(),
@@ -690,19 +675,18 @@ fn issue_access(tx: &Connection, owner: &str, now: u64) -> rusqlite::Result<Stri
 }
 
 fn fresh_code(tx: &Connection) -> std::result::Result<String, Failure> {
-    (0..16)
-        .find_map(|_| {
-            let code = random_code();
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM hosts WHERE code_hash=?1)",
-                    [hash(&code)],
-                    |r| r.get(0),
-                )
-                .ok()?;
-            (!exists).then_some(code)
-        })
-        .ok_or(Failure(StatusCode::SERVICE_UNAVAILABLE))
+    for _ in 0..16 {
+        let code = random_code();
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosts WHERE code_hash=?1)",
+            [hash(&code)],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(code);
+        }
+    }
+    Err(Failure(StatusCode::SERVICE_UNAVAILABLE))
 }
 
 fn registration_endpoints(body: &Registration) -> std::result::Result<Vec<String>, Failure> {
@@ -769,8 +753,7 @@ fn host_approved(
         params![id, hash(token)],
         |row| row.get::<_, bool>(0),
     )
-    .optional()
-    .map_err(internal)?
+    .optional()?
     .ok_or(Failure(StatusCode::UNAUTHORIZED))
 }
 
@@ -779,28 +762,30 @@ async fn approval(
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
 ) -> Api<Approval> {
-    let mut db = center.db.lock().unwrap();
-    let tx = db.transaction().map_err(internal)?;
-    let approved = host_approved(&tx, &headers, &id)?;
-    center.limit(format!("approval:{id}"), 5)?;
-    let code = if approved {
-        String::new()
-    } else {
-        fresh_code(&tx)?
-    };
-    if !approved {
-        tx.execute(
-            "UPDATE hosts SET code_hash=?2,code_expires=?3 WHERE id=?1",
-            params![id, hash(&code), unix_time() + 300],
-        )
-        .map_err(internal)?;
-    }
-    tx.commit().map_err(internal)?;
-    Ok(Json(Approval {
-        approved,
-        code,
-        expires_in: if approved { 0 } else { 300 },
-    }))
+    blocking(move || {
+        let mut db = center.connection()?;
+        let tx = db.transaction()?;
+        let approved = host_approved(&tx, &headers, &id)?;
+        center.limit(format!("approval:{id}"), 5)?;
+        let code = if approved {
+            String::new()
+        } else {
+            fresh_code(&tx)?
+        };
+        if !approved {
+            tx.execute(
+                "UPDATE hosts SET code_hash=?2,code_expires=?3 WHERE id=?1",
+                params![id, hash(&code), unix_time() + 300],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Json(Approval {
+            approved,
+            code,
+            expires_in: if approved { 0 } else { 300 },
+        }))
+    })
+    .await
 }
 
 async fn heartbeat(
@@ -808,6 +793,15 @@ async fn heartbeat(
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<Heartbeat>,
+) -> Api<Seen> {
+    blocking(move || heartbeat_sync(center, headers, id, body)).await
+}
+
+fn heartbeat_sync(
+    center: Arc<Center>,
+    headers: HeaderMap,
+    id: String,
+    body: Heartbeat,
 ) -> Api<Seen> {
     let _ = bearer(&headers).ok_or(Failure(StatusCode::UNAUTHORIZED))?;
     if let Some(fingerprint) = &body.fingerprint
@@ -824,42 +818,37 @@ async fn heartbeat(
         .map(normalize_endpoints)
         .transpose()?;
     let now = unix_time();
-    let mut db = center.db.lock().unwrap();
-    let tx = db.transaction().map_err(internal)?;
+    let mut db = center.connection()?;
+    let tx = db.transaction()?;
     let approved = host_approved(&tx, &headers, &id)?;
     center.limit(format!("heartbeat:{id}"), 12)?;
     if let Some(endpoints) = &endpoints {
         tx.execute(
             "UPDATE host_state SET endpoints=?2 WHERE host_id=?1",
             params![id, endpoints_json(endpoints)],
-        )
-        .map_err(internal)?;
+        )?;
         tx.execute(
             "UPDATE hosts SET endpoint=?2 WHERE id=?1",
             params![id, endpoints[0]],
-        )
-        .map_err(internal)?;
+        )?;
     }
     if let Some(fingerprint) = &body.fingerprint {
         tx.execute(
             "UPDATE hosts SET fingerprint=?2 WHERE id=?1",
             params![id, fingerprint],
-        )
-        .map_err(internal)?;
+        )?;
     }
     if let Some(raw_name) = &body.name {
         let trimmed = raw_name.trim();
         if !trimmed.is_empty() && trimmed.chars().count() <= 80 {
-            tx.execute("UPDATE hosts SET name=?2 WHERE id=?1", params![id, trimmed])
-                .map_err(internal)?;
+            tx.execute("UPDATE hosts SET name=?2 WHERE id=?1", params![id, trimmed])?;
         }
     }
     tx.execute(
         "UPDATE host_state SET last_seen=?2 WHERE host_id=?1",
         params![id, now],
-    )
-    .map_err(internal)?;
-    tx.commit().map_err(internal)?;
+    )?;
+    tx.commit()?;
     Ok(Json(Seen {
         last_seen: now,
         approved,
@@ -871,36 +860,36 @@ async fn pair(
     headers: HeaderMap,
     Json(body): Json<PairRequest>,
 ) -> Api<DirectSession> {
-    let owner = center.owner(&headers)?;
-    center.limit(format!("pair:{owner}"), 5)?;
-    if body.code.len() != 6 || !body.code.bytes().all(|c| c.is_ascii_digit()) {
-        return Err(Failure(StatusCode::BAD_REQUEST));
-    }
-    let mut db = center.db.lock().unwrap();
-    let tx = db.transaction().map_err(internal)?;
-    let id: String = tx
-        .query_row(
-            "SELECT id FROM hosts WHERE owner=?1 AND code_hash=?2 AND code_expires>?3",
-            params![owner, hash(&body.code), unix_time()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(internal)?
-        .ok_or(Failure(StatusCode::BAD_REQUEST))?;
-    tx.execute(
-        "UPDATE hosts SET code_hash=NULL,code_expires=0 WHERE id=?1",
-        [&id],
-    )
-    .map_err(internal)?;
-    tx.execute(
-        "INSERT INTO host_state(host_id,approved) VALUES(?1,1)
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        center.limit(format!("pair:{owner}"), 5)?;
+        if body.code.len() != 6 || !body.code.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(Failure(StatusCode::BAD_REQUEST));
+        }
+        let mut db = center.connection()?;
+        let tx = db.transaction()?;
+        let id: String = tx
+            .query_row(
+                "SELECT id FROM hosts WHERE owner=?1 AND code_hash=?2 AND code_expires>?3",
+                params![owner, hash(&body.code), unix_time()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Failure(StatusCode::BAD_REQUEST))?;
+        tx.execute(
+            "UPDATE hosts SET code_hash=NULL,code_expires=0 WHERE id=?1",
+            [&id],
+        )?;
+        tx.execute(
+            "INSERT INTO host_state(host_id,approved) VALUES(?1,1)
          ON CONFLICT(host_id) DO UPDATE SET approved=1",
-        [&id],
-    )
-    .map_err(internal)?;
-    let grant = center.grant(&tx, &owner, &id)?;
-    tx.commit().map_err(internal)?;
-    Ok(Json(grant))
+            [&id],
+        )?;
+        let grant = center.grant(&tx, &owner, &id)?;
+        tx.commit()?;
+        Ok(Json(grant))
+    })
+    .await
 }
 
 async fn session(
@@ -908,19 +897,22 @@ async fn session(
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
 ) -> Api<DirectSession> {
-    let owner = center.owner(&headers)?;
-    center.limit(format!("session:{owner}"), 30)?;
-    Ok(Json(center.grant(
-        &center.db.lock().unwrap(),
-        &owner,
-        &id,
-    )?))
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        center.limit(format!("session:{owner}"), 30)?;
+        let db = center.connection()?;
+        Ok(Json(center.grant(&db, &owner, &id)?))
+    })
+    .await
 }
 
 async fn devices(State(center): State<Arc<Center>>, headers: HeaderMap) -> Api<Vec<Device>> {
-    let owner = center.owner(&headers)?;
-    let db = center.db.lock().unwrap();
-    device_list(&db, &owner).map(Json).map_err(internal)
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        let db = center.connection()?;
+        Ok(Json(device_list(&db, &owner)?))
+    })
+    .await
 }
 
 fn device_list(db: &Connection, owner: &str) -> rusqlite::Result<Vec<Device>> {
@@ -951,23 +943,53 @@ async fn revoke(
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
 ) -> Api<bool> {
-    let owner = center.owner(&headers)?;
-    let changed = center
-        .db
-        .lock()
-        .unwrap()
-        .execute(
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        let changed = center.connection()?.execute(
             "DELETE FROM hosts WHERE id=?1 AND owner=?2",
             params![id, owner],
-        )
-        .map_err(internal)?;
-    if changed == 0 {
-        return Err(Failure(StatusCode::NOT_FOUND));
-    }
-    Ok(Json(true))
+        )?;
+        if changed == 0 {
+            return Err(Failure(StatusCode::NOT_FOUND));
+        }
+        Ok(Json(true))
+    })
+    .await
 }
 
-fn internal<E>(_error: E) -> Failure {
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Api<T> + Send + 'static) -> Api<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|err| {
+        internal(if err.is_panic() {
+            "request worker panic"
+        } else {
+            "request worker cancelled"
+        })
+    })?
+}
+
+impl From<rusqlite::Error> for Failure {
+    #[track_caller]
+    fn from(err: rusqlite::Error) -> Self {
+        // SQLite messages can contain values from the request or database.
+        let location = std::panic::Location::caller();
+        if let Some(code) = err.sqlite_error() {
+            eprintln!(
+                "center: SQL {:?} ({}) at {location}",
+                code.code, code.extended_code
+            );
+        } else {
+            eprintln!("center: SQL binding or row conversion at {location}");
+        }
+        Failure(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+#[track_caller]
+fn internal(category: &'static str) -> Failure {
+    eprintln!(
+        "center: {category} failed at {}",
+        std::panic::Location::caller()
+    );
     Failure(StatusCode::INTERNAL_SERVER_ERROR)
 }
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -1062,6 +1084,73 @@ pub fn load_key(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn database_contention_yields_to_other_requests() {
+        use std::{sync::mpsc, time::Duration};
+        let center =
+            Center::open(Path::new(":memory:"), &Authority::generate_pkcs8().unwrap()).unwrap();
+        let other = center.clone();
+        let (locked, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = other.db.lock().unwrap();
+            locked.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(3))
+        });
+        ready.recv().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer fixture".parse().unwrap());
+        let request = devices(State(center), headers);
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("request blocked the runtime until the lock timed out"),
+            _ = std::future::ready(()) => release.send(()).unwrap(),
+        }
+        holder.join().unwrap().unwrap();
+        assert!(matches!(
+            request.await,
+            Err(Failure(StatusCode::UNAUTHORIZED))
+        ));
+    }
+
+    #[tokio::test]
+    async fn sql_failure_returns_generic_server_error() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let center =
+            Center::open(Path::new(":memory:"), &Authority::generate_pkcs8().unwrap()).unwrap();
+        center
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE logins; CREATE VIEW logins AS SELECT * FROM private_sql_marker;",
+            )
+            .unwrap();
+        let request = Request::get("/v1/devices")
+            .header("authorization", "Bearer private_auth_marker")
+            .body(Body::empty())
+            .unwrap();
+        let response = center.router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            &body[..],
+            b"Request rejected. Check your credentials, code and device registration."
+        );
+    }
+
+    #[test]
+    fn code_lookup_database_failure_is_not_code_exhaustion() {
+        let db = Connection::open_in_memory().unwrap();
+        assert!(matches!(
+            fresh_code(&db),
+            Err(Failure(StatusCode::INTERNAL_SERVER_ERROR))
+        ));
+    }
 
     #[test]
     fn legacy_host_without_state_can_grant() {
