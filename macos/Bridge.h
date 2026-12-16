@@ -26,7 +26,7 @@ void ss_free_string(char *string);
 // Swift installs the transparent writing overlay callbacks before starting a host.
 void ss_configure_overlay(
     void (*begin)(uint32_t),
-    void (*stroke)(double, double, int32_t, double),
+    void (*stroke)(double, double, int32_t, double, uint32_t, double, double),
     void (*clear)(void),
     void (*hide)(void),
     void (*end)(void));

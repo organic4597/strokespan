@@ -5,19 +5,31 @@ import CoreGraphics
     private struct Stroke {
         var points: [NSPoint]
         var width: CGFloat
+        var color: NSColor
     }
 
     private var strokes: [Stroke] = []
 
     override var isFlipped: Bool { true }
 
-    func add(_ point: NSPoint, phase: Int32, pressure: Double) {
+    func add(_ point: NSPoint, phase: Int32, pressure: Double,
+             color: UInt32, width: Double, opacity: Double) {
+        let lineWidth: CGFloat = width > 0
+            ? max(2, CGFloat(width) * bounds.width)
+            : 2 + 6 * CGFloat(max(0, min(1, pressure)))
+        let alpha: CGFloat = width > 0 ? CGFloat(max(0, min(1, opacity))) : 1
+        let strokeColor = NSColor(
+            calibratedRed: CGFloat((color >> 16) & 0xff) / 255,
+            green: CGFloat((color >> 8) & 0xff) / 255,
+            blue: CGFloat(color & 0xff) / 255,
+            alpha: alpha
+        )
         switch phase {
         case 0:
-            strokes.append(Stroke(points: [point], width: 2 + 6 * CGFloat(max(0, min(1, pressure)))))
+            strokes.append(Stroke(points: [point], width: lineWidth, color: strokeColor))
         case 1:
             if strokes.isEmpty {
-                strokes.append(Stroke(points: [point], width: 2 + 6 * CGFloat(max(0, min(1, pressure)))))
+                strokes.append(Stroke(points: [point], width: lineWidth, color: strokeColor))
             } else {
                 strokes[strokes.count - 1].points.append(point)
             }
@@ -37,8 +49,6 @@ import CoreGraphics
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.setFill()
         bounds.fill(using: .copy)
-        NSColor.systemBlue.setStroke()
-        NSColor.systemBlue.setFill()
         for stroke in strokes { drawStroke(stroke) }
     }
 
@@ -46,10 +56,12 @@ import CoreGraphics
         guard let first = stroke.points.first else { return }
         if stroke.points.count == 1 {
             let radius = stroke.width / 2
+            stroke.color.setFill()
             NSBezierPath(ovalIn: CGRect(x: first.x - radius, y: first.y - radius,
                                         width: stroke.width, height: stroke.width)).fill()
             return
         }
+        stroke.color.setStroke()
         let path = NSBezierPath()
         path.lineWidth = stroke.width
         path.lineCapStyle = .round
@@ -95,10 +107,12 @@ import CoreGraphics
         window?.orderFrontRegardless()
     }
 
-    func stroke(x: Double, y: Double, phase: Int32, pressure: Double) {
+    func stroke(x: Double, y: Double, phase: Int32, pressure: Double,
+                color: UInt32, width: Double, opacity: Double) {
         guard let window else { return }
         let point = NSPoint(x: x * window.frame.width, y: y * window.frame.height)
-        view.add(point, phase: phase, pressure: pressure)
+        view.add(point, phase: phase, pressure: pressure,
+                 color: color, width: width, opacity: opacity)
         if !window.isVisible { window.orderFrontRegardless() }
     }
 
@@ -119,11 +133,13 @@ func installOverlayCallbacks() {
     let begin: @convention(c) (UInt32) -> Void = { display in
         DispatchQueue.main.async { OverlayController.shared.begin(displayID: display) }
     }
-    let stroke: @convention(c) (Double, Double, Int32, Double) -> Void = { x, y, phase, pressure in
-        DispatchQueue.main.async {
-            OverlayController.shared.stroke(x: x, y: y, phase: phase, pressure: pressure)
+    let stroke: @convention(c) (Double, Double, Int32, Double, UInt32, Double, Double) -> Void =
+        { x, y, phase, pressure, color, width, opacity in
+            DispatchQueue.main.async {
+                OverlayController.shared.stroke(x: x, y: y, phase: phase, pressure: pressure,
+                                                color: color, width: width, opacity: opacity)
+            }
         }
-    }
     let clear: @convention(c) () -> Void = {
         DispatchQueue.main.async { OverlayController.shared.clear() }
     }

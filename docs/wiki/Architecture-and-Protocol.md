@@ -24,7 +24,7 @@ Windows는 DPAPI를 사용합니다. macOS는 Keychain의 키로 로컬 파일�
 
 ## 필기 모드와 PC 오버레이
 
-`PenSample`의 선택 필드 `overlay`가 `stroke`/`clear`/`hide` 명령을 전달합니다. 호스트는 이 샘플을 운영체제 펜·마우스 입력으로 주입하지 않고 선택한 모니터를 덮는 별도 오버레이로 보냅니다. Windows는 Win32 레이어드·최상위·클릭 통과·캡처 제외 창을, macOS GUI는 AppKit 투명 창(`sharingType = .none`)을 사용합니다. 오버레이 명령이 도착하면 캡처 유휴 상태도 깨어납니다. iPad는 필기 모드를 끄거나 연결 화면을 벗어날 때 `clear`를 보내고, 세션이 종료되면 호스트가 오버레이를 정리합니다. macOS CLI 호스트의 오버레이는 현재 no-op입니다.
+`PenSample`의 선택 필드 `overlay`가 `stroke`/`clear`/`hide` 명령을 전달하고, 선택 필드 `style`이 `0xRRGGBB` 색상·모니터 폭 기준 정규화 굵기·불투명도·도구(`pen`/`pencil`/`marker`)를 전달합니다. 호스트는 이 샘플을 운영체제 펜·마우스 입력으로 주입하지 않고 선택한 모니터를 덮는 별도 오버레이로 보냅니다. Windows는 Win32 레이어드·최상위·클릭 통과·캡처 제외 창을, macOS GUI는 AppKit 투명 창(`sharingType = .none`)을 사용합니다. 오버레이 명령이 도착하면 캡처 유휴 상태도 깨어납니다. iPad의 Write 모드는 PencilKit 캔버스와 기존 `PKToolPicker`를 사용해 펜·연필·마커·색상·굵기·지우개를 지원합니다. 지우개·올가미·실행 취소처럼 기존 획을 바꾸는 동작은 `clear` 뒤 남은 획을 다시 보내 오버레이를 맞춥니다. iPad는 필기 모드를 끄거나 연결 화면을 벗어날 때 `clear`를 보내고, 세션이 종료되면 호스트가 오버레이를 정리합니다. macOS CLI 호스트의 오버레이는 현재 no-op입니다.
 
 ## 주석 PC 미러링
 

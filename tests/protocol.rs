@@ -1,5 +1,5 @@
 use pencil_display::protocol::{
-    ClickButton, DisplayRect, OverlayCommand, PenPhase, PenSample, Stroke,
+    ClickButton, DisplayRect, InkStyle, InkTool, OverlayCommand, PenPhase, PenSample, Stroke,
 };
 
 fn sample(phase: PenPhase) -> PenSample {
@@ -13,6 +13,7 @@ fn sample(phase: PenPhase) -> PenSample {
         click: None,
         scroll_y: None,
         overlay: None,
+        style: None,
     }
 }
 
@@ -67,6 +68,19 @@ fn overlay_commands_are_optional_and_known() {
         .unwrap();
         assert_eq!(sample.overlay, Some(expected));
     }
+    let styled: PenSample = serde_json::from_str(
+        r#"{"phase":"down","x":0.2,"y":0.3,"pressure":0.5,"tilt_x":0,"tilt_y":0,"overlay":"stroke","style":{"color":16711680,"width":0.02,"opacity":0.45,"tool":"marker"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        styled.style,
+        Some(InkStyle {
+            color: 0xFF0000,
+            width: 0.02,
+            opacity: 0.45,
+            tool: InkTool::Marker,
+        })
+    );
 }
 
 #[test]

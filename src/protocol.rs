@@ -61,6 +61,26 @@ pub enum OverlayCommand {
     Hide,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InkTool {
+    Pen,
+    Pencil,
+    Marker,
+}
+
+/// Appearance of a live writing stroke, normalized for the selected monitor.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct InkStyle {
+    /// 0xRRGGBB color picked on the iPad.
+    pub color: u32,
+    /// Stroke width as a fraction of the monitor width.
+    pub width: f64,
+    /// 0..=1 opacity; Windows uses the color without alpha blending.
+    pub opacity: f64,
+    pub tool: InkTool,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PenSample {
@@ -78,6 +98,9 @@ pub struct PenSample {
     /// Live writing overlay command. Older iPad clients omit this field.
     #[serde(default)]
     pub overlay: Option<OverlayCommand>,
+    /// Live writing ink style. Legacy blue strokes and older clients omit it.
+    #[serde(default)]
+    pub style: Option<InkStyle>,
 }
 
 #[derive(Clone, Copy, Debug)]

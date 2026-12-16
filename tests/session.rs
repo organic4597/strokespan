@@ -645,6 +645,7 @@ fn inject_script(phases: &[PenPhase], fail_at: &'static [usize]) -> (Result<()>,
             click: None,
             scroll_y: None,
             overlay: None,
+            style: None,
         })
         .unwrap();
     }
@@ -708,6 +709,7 @@ fn a_one_shot_click_is_never_replayed_as_an_up_retry() {
         click: Some(ClickButton::Left),
         scroll_y: None,
         overlay: None,
+        style: None,
     })
     .unwrap();
     drop(tx);

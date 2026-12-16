@@ -46,9 +46,15 @@ struct StreamPolicyChecks {
             return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
         }
         precondition(encoded(sample(0.5, .down))["overlay"] == nil)
+        let style = PenSample.InkStyle(color: 0xFF0000, width: 0.01, opacity: 1, tool: .marker)
         let overlay = PenSample(phase: .down, x: 0.5, y: 0.5, pressure: 0.5,
-                                tilt_x: 0, tilt_y: 0, overlay: .stroke)
+                                tilt_x: 0, tilt_y: 0, overlay: .stroke, style: style)
         precondition(encoded(overlay)["overlay"] as? String == "stroke")
+        let encodedStyle = encoded(overlay)["style"] as? [String: Any]
+        precondition((encodedStyle?["color"] as? NSNumber)?.intValue == 0xFF0000)
+        precondition((encodedStyle?["width"] as? NSNumber)?.doubleValue == 0.01)
+        precondition((encodedStyle?["opacity"] as? NSNumber)?.doubleValue == 1)
+        precondition(encodedStyle?["tool"] as? String == "marker")
         precondition(encoded(.command(.clear))["overlay"] as? String == "clear")
         precondition(encoded(.command(.hide))["overlay"] as? String == "hide")
         var retry = RetryPolicy()
