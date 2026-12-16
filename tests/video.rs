@@ -25,6 +25,10 @@ fn vid1_swift_vector_and_limits() {
     assert_eq!(select(&[Codec::Hevc], &[Codec::H264]), None);
     assert_eq!(
         select(&[Codec::Hevc, Codec::H264], &[Codec::H264, Codec::Hevc]),
+        Some(Codec::Hevc)
+    );
+    assert_eq!(
+        select(&[Codec::H264], &[Codec::H264, Codec::Hevc]),
         Some(Codec::H264)
     );
 }
@@ -52,4 +56,30 @@ fn hardware_profiles_limit_bitrate_and_even_dimensions() {
     assert_eq!(settings(1440, 2560, 1280), (720, 1280, 6_000_000));
     assert_eq!(settings(1365, 767, 1600), (1364, 766, 12_000_000));
     assert_eq!(settings(2560, 1440, 2560), (2560, 1440, 35_000_000));
+}
+
+#[test]
+fn hevc_candidates_keep_h264_fallback() {
+    use pencil_display::video::candidates;
+    assert_eq!(
+        candidates(&[Codec::H264, Codec::Hevc], &[Codec::H264, Codec::Hevc]),
+        vec![Codec::Hevc, Codec::H264]
+    );
+    assert_eq!(
+        candidates(&[Codec::H264], &[Codec::H264, Codec::Hevc]),
+        vec![Codec::H264]
+    );
+    assert_eq!(
+        candidates(&[Codec::Hevc], &[Codec::H264, Codec::Hevc]),
+        vec![Codec::Hevc]
+    );
+}
+
+#[test]
+fn congestion_reduces_bitrate_to_sixty_percent() {
+    use pencil_display::video::congested_bitrate;
+    assert_eq!(congested_bitrate(20_000_000, 0), 20_000_000);
+    assert_eq!(congested_bitrate(20_000_000, 5), 18_000_000);
+    assert_eq!(congested_bitrate(20_000_000, 20), 12_000_000);
+    assert_eq!(congested_bitrate(20_000_000, 255), 12_000_000);
 }

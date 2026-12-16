@@ -9,10 +9,15 @@ pub enum Codec {
     Hevc,
 }
 
-pub fn select(peer: &[Codec], local: &[Codec]) -> Option<Codec> {
-    [Codec::H264, Codec::Hevc]
+pub fn candidates(peer: &[Codec], local: &[Codec]) -> Vec<Codec> {
+    [Codec::Hevc, Codec::H264]
         .into_iter()
-        .find(|c| peer.contains(c) && local.contains(c))
+        .filter(|c| peer.contains(c) && local.contains(c))
+        .collect()
+}
+
+pub fn select(peer: &[Codec], local: &[Codec]) -> Option<Codec> {
+    candidates(peer, local).first().copied()
 }
 
 pub fn packet(codec: Codec, seq: u32, pts_us: u64, annex: &[u8]) -> Result<Bytes> {
@@ -72,6 +77,11 @@ pub fn packet(codec: Codec, seq: u32, pts_us: u64, annex: &[u8]) -> Result<Bytes
     Ok(buf.into())
 }
 
+pub fn congested_bitrate(base: u32, reduction: u8) -> u32 {
+    let factor = 100 - u32::from(reduction.min(20)) * 2;
+    (u64::from(base) * u64::from(factor) / 100) as u32
+}
+
 pub fn offers(value: &str) -> Vec<Codec> {
     value
         .split(',')
@@ -87,12 +97,18 @@ pub fn offers(value: &str) -> Vec<Codec> {
 pub trait Encoder {
     /// Return one Annex B access unit, or None on a bounded capture timeout.
     fn next(&mut self, force_idr: bool) -> Result<Option<Vec<u8>>>;
+
+    /// Adapt encoder bitrate to sustained transport pressure.
+    fn set_congestion(&mut self, _reduction: u8) -> Result<()> {
+        Ok(())
+    }
 }
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[derive(Clone, Default)]
@@ -121,12 +137,15 @@ impl Control {
         encoder: &mut dyn Encoder,
         codec: Codec,
         tx: &mpsc::Sender<Bytes>,
+        reduction: Arc<AtomicU8>,
+        interval: Duration,
     ) -> Result<()> {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         let start = Instant::now();
         let mut seq = 0u32;
         let mut waiting = true;
         let mut requested = start;
+        let mut last_reduction = u8::MAX;
         while !tx.is_closed() && !self.fallback.load(Ordering::Acquire) {
             if self.request.swap(false, Ordering::AcqRel) && !waiting {
                 waiting = true;
@@ -136,6 +155,14 @@ impl Control {
                 !waiting || requested.elapsed() < Duration::from_secs(3),
                 "keyframe timeout"
             );
+            let level = reduction.load(Ordering::Relaxed);
+            if level != last_reduction {
+                let _ = encoder.set_congestion(level);
+                last_reduction = level;
+            }
+            if level > 0 && !waiting {
+                std::thread::sleep(interval * u32::from(level) / 20);
+            }
             let Some(bytes) = encoder.next(waiting)? else {
                 continue;
             };

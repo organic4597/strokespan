@@ -210,6 +210,10 @@ struct Encoder {
         return false;
     }
 
+    int set_bitrate(UINT bitrate) {
+        return set_optional(CODECAPI_AVEncCommonMeanBitRate, bitrate) ? 0 : -1;
+    }
+
     void open(int x, int y, UINT width, UINT height, UINT rate, UINT bitrate, bool hevc) {
         w = width;
         h = height;
@@ -475,6 +479,10 @@ extern "C" int ss_next(void *p, int force, const BYTE **out) {
         fflush(stderr);
         return -1;
     }
+}
+
+extern "C" int ss_set_bitrate(void *p, UINT bitrate) {
+    return p ? static_cast<Encoder *>(p)->set_bitrate(bitrate) : -1;
 }
 
 extern "C" void ss_close(void *p) {

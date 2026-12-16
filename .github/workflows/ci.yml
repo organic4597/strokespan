@@ -52,6 +52,10 @@ jobs:
           SWIFT_USB_PEER="$RUNNER_TEMP/usb-pairing-checks" cargo test --locked --test usb_runtime swift_wire_peer -- --ignored
           swiftc -parse-as-library ipad/PencilDisplay/StreamPolicy.swift ipad/tests/StreamPolicyChecks.swift -o "$RUNNER_TEMP/stream-checks"
           "$RUNNER_TEMP/stream-checks"
+          swiftc -parse-as-library ipad/PencilDisplay/StreamPolicy.swift ipad/PencilDisplay/AnnotationMirror.swift ipad/tests/AnnotationChecks.swift -o "$RUNNER_TEMP/annotation-checks"
+          "$RUNNER_TEMP/annotation-checks"
+          swiftc -parse-as-library ipad/PencilDisplay/WetInk.swift ipad/tests/WetInkChecks.swift -o "$RUNNER_TEMP/wet-ink-checks"
+          "$RUNNER_TEMP/wet-ink-checks"
           swiftc -parse-as-library ipad/PencilDisplay/VideoPacket.swift ipad/tests/VideoChecks.swift -o "$RUNNER_TEMP/video-checks"
           "$RUNNER_TEMP/video-checks"
           swiftc -parse-as-library ipad/PencilDisplay/MicrophonePolicy.swift ipad/tests/MicrophoneChecks.swift -o "$RUNNER_TEMP/mic-checks"

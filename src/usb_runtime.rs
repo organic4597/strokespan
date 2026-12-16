@@ -275,7 +275,7 @@ async fn run(
                 };
                 let before = std::time::Instant::now();
                 timeout(Duration::from_secs(4), writer.send(message)).await??;
-                if video == Some("JPEG") { budget.record(before.elapsed()); }
+                if video.is_some() { budget.record(before.elapsed()); }
                 progress.written(video, backend.as_ref());
             }
         } => result,

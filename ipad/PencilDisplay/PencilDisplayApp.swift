@@ -22,6 +22,7 @@ private struct DisplayScreen: View {
     @State private var isSignUpMode = false
     @State private var useUSBWithoutAccount = false
     @AppStorage("inputMode") private var mode: InputMode = .smart
+    @AppStorage("annotationMirrorToPC") private var mirrorAnnotations = false
     @State private var erasing = false
     private var virtualPen: Bool { usb.active ? usb.virtualPen : connection.virtualPen }
     @State private var barCollapsed = false
@@ -41,7 +42,13 @@ private struct DisplayScreen: View {
     var body: some View {
         Group {
             if let snapshot {
-                AnnotationCanvas(frame: snapshot) { self.snapshot = nil }
+                AnnotationCanvas(
+                    frame: snapshot,
+                    send: { sample in
+                        if usb.active { usb.send(sample) } else { connection.send(sample) }
+                    },
+                    mirrorToPC: $mirrorAnnotations
+                ) { self.snapshot = nil }
             } else if let frame = displayedFrame {
                 stream(frame)
             } else if !center.signedIn && !useUSBWithoutAccount {
@@ -188,6 +195,7 @@ private struct DisplayScreen: View {
                 frame: frame,
                 mode: mode,
                 virtualPen: virtualPen, erasing: erasing,
+                connected: usb.active || connection.status == .streaming,
                 send: { sample in
                     if usb.active { usb.send(sample) } else { connection.send(sample) }
                 },

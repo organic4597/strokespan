@@ -8,9 +8,9 @@ iPad에서 PC 화면을 저지연으로 보고 Apple Pencil로 그리며 양방�
 [다운로드 센터](https://strokespan.pyochang.online/) · [GitHub Releases](https://github.com/organic4597/strokespan/releases) · [설치와 문제 해결](docs/wiki/Quick-Start-and-Installation.md) · [변경 기록](CHANGELOG.md)
 </div>
 
-> **[macOS GUI 베타 v0.4.1-beta.2](https://github.com/organic4597/strokespan/releases/tag/v0.4.1-beta.2)** · Apple Silicon과 macOS 13 이상에서 USB, 계정 Wi-Fi, 수동 Wi-Fi를 지원합니다. 첫 실행에서 로그인하거나 **로그인 없이 계속**을 선택하세요. [설치, 권한 및 연결 안내](docs/MACOS-GUI.md)에서 자세한 내용을 확인할 수 있습니다. 아래 표는 기존 정식판 기준입니다.
+> **v0.5.0-beta.2 베타** · iPad 주석 PC 미러링과 로컬 wet ink를 시험합니다. Apple Silicon과 macOS 13 이상의 네이티브 GUI도 포함합니다. [설치, 권한 및 연결 안내](docs/MACOS-GUI.md)를 확인하세요.
 
-## 주요 기능 (`v0.4.0` · `iPad 0.4.0 (20)`)
+## 주요 기능 (`v0.5.0-beta.2` · `iPad 0.5.0 (22)`)
 
 - **하드웨어 H.264 / HEVC 스트리밍 (`VID1`)**: Windows D3D11 + Media Foundation(NVENC/QSV/AMF), macOS ScreenCaptureKit + VideoToolbox, iPadOS VideoToolbox 하드웨어 가속을 지원하며, 미지원 환경이나 오류 시 **DXGI + 4스레드 병렬 JPEG**로 자동 복귀합니다.
 - **무드라이버 단일 실행**: 별도 커널 드라이버나 테스트 서명 없이 Windows 단일 실행 파일(`pencil-display.exe`)만으로 동작합니다.
@@ -18,6 +18,8 @@ iPad에서 PC 화면을 저지연으로 보고 Apple Pencil로 그리며 양방�
   - **PC → iPad 오디오 미러링 (`AUD1`)**: Windows WASAPI Loopback으로 PC 시스템 소리를 iPad로 실시간 전달합니다.
   - **iPad → PC 마이크 입력 (`MIC1`, 선택 기능)**: 무료 가상 오디오 케이블(**VB-CABLE**)을 설치하면 별도 커널 드라이버 없이 iPad 마이크를 Discord·Zoom·OBS·Windows 녹음기의 입력 장치(`CABLE Output`)로 사용할 수 있습니다.
 - **Apple Pencil 입력 & 로컬 주석**: Windows 합성 펜(`WM_POINTER`), Smart(앱 자동 감지) / Pen / Mouse 모드, 두 손가락 스크롤, 팜 리젝션, PencilKit 화면 고정 주석 및 PNG 공유를 지원합니다.
+- **주석 PC 미러링·wet ink**: 주석 화면에서 미러링을 켜면 새로 그린 획을 선택한 모니터의 최대화된 활성 앱에 펜 입력으로 보냅니다. 일반 펜 모드의 wet ink와 예측 터치는 iPad 로컬에만 표시합니다.
+- **HEVC 우선·적응형 전송**: HEVC를 우선 협상하고 미지원 환경은 H.264/JPEG로 대체합니다. 혼잡 시 하드웨어 비트레이트를 60%까지, 프레임률을 최대 절반까지 낮춥니다.
 
 ## 처음 연결할 때
 
@@ -39,22 +41,23 @@ USB와 Wi-Fi의 승인 코드는 입력 방향이 반대입니다. USB에는 로
 
 *(VB-CABLE 미설치 PC에서는 iPad 마이크 기능만 자동으로 비활성화되며 화면·펜·PC 오디오는 정상 동작합니다.)*
 
-## 설치 파일 (`v0.4.0`)
+## 설치 파일 (`v0.5.0-beta.2`)
 
-[다운로드 센터](https://strokespan.pyochang.online/) 또는 [GitHub Releases](https://github.com/organic4597/strokespan/releases/tag/v0.4.0)에서 동일 커밋으로 빌드·검증된 파일을 받을 수 있습니다.
+[다운로드 센터](https://strokespan.pyochang.online/) 또는 [GitHub Releases](https://github.com/organic4597/strokespan/releases/tag/v0.5.0-beta.2)에서 동일 커밋으로 빌드·검증된 파일을 받을 수 있습니다.
 
 | 환경 | 파일 | 지원 범위 |
 |---|---|---|
 | Windows x64 | `strokespan-windows-x64.zip` | 압축 해제 후 `pencil-display.exe` 실행. 하드웨어 H.264/HEVC + DXGI 병렬 JPEG, 트레이, 모니터 선택, Windows 펜 입력, PC 오디오 미러링, VB-CABLE 마이크 연동 |
-| macOS Apple Silicon | `strokespan-macos-arm64.dmg` | ScreenCaptureKit + VideoToolbox 및 CLI 호스트. 화면 기록·손쉬운 사용 권한 필요 |
-| iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | `0.4.0 (20)`, TrollStore 호환 환경용 임시 서명 (일반 App Store 설치 파일 아님) |
+| macOS Apple Silicon | `strokespan-macos-arm64.dmg` | 네이티브 연결 창·메뉴 막대, ScreenCaptureKit + VideoToolbox 및 CLI 호스트. 화면 기록·손쉬운 사용 권한 필요 |
+| iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | `0.5.0 (22)`, TrollStore 호환 환경용 임시 서명 (일반 App Store 설치 파일 아님) |
 | Linux x64 | `strokespan-center-linux-x64.tar.gz` | 계정·장치·다운로드 센터를 직접 운영할 때만 필요 |
 
 ## 그리기와 주석
 
 - **Smart**: Windows에서 활성 앱에 따라 펜 또는 마우스를 선택합니다. 필압이 필요하면 **Pen**으로 고정하세요.
 - **Mouse**: 탭과 드래그로 데스크톱을 조작합니다. 두 손가락으로 스크롤합니다.
-- **주석**: 도구 막대의 연필 버튼으로 현재 화면을 고정합니다. PencilKit으로 표시하고 PNG로 공유합니다. 이 모드의 획은 PC 앱에 입력되지 않습니다.
+- **주석**: 도구 막대의 연필 버튼으로 현재 화면을 고정합니다. PencilKit으로 표시하고 PNG로 공유합니다. 기본적으로 이 모드의 획은 PC 앱에 입력되지 않습니다.
+- **주석 PC 미러링**: 주석 화면에서 **PC 미러링**을 켜면 이후에 그린 획만 StrokeSpan이 캡처하도록 선택한 모니터의 최대화된 활성 앱에 펜 입력으로 보냅니다. 창 모드·다른 모니터·해상도 변경은 지원하지 않습니다. 실행 취소·다시 실행·지우개·전체 지우기는 iPad에만 적용됩니다.
 - **진단 / 기준선 전환**: 하드웨어 인코더를 끄고 DXGI + JPEG 경로만 시험하려면 `STROKESPAN_DISABLE_HW_VIDEO=1` 환경 변수로 실행할 수 있습니다.
 
 ## 문서 및 개발
@@ -68,4 +71,4 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=1
 ```
 
-- `develop`은 무드라이버 `0.4.x` 기준선이며, 커스텀 Windows 가상 드라이버(IDD/WaveRT/VHF) 개발 코드는 `feat/drivers-v05` · `feat/streaming-v05` 브랜치에 보존되어 있습니다.
+- `develop`은 무드라이버 `0.5.x` 기준선이며, 커스텀 Windows 가상 드라이버(IDD/WaveRT/VHF) 개발 코드는 `feat/drivers-v05` · `feat/streaming-v05` 브랜치에 보존되어 있습니다.
