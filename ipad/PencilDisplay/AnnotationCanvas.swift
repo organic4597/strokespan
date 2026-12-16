@@ -53,6 +53,7 @@ final class AnnotationController: UIViewController {
     private let mirrorStatus = UILabel()
     private let history = UndoManager()
     private var mirror = AnnotationMirror()
+    private var mirroringStroke = false
     private var strokeIDs: [StrokeIdentity: UUID] = [:]
     private var mirrorButton: UIBarButtonItem?
     override var undoManager: UndoManager? { history }
@@ -277,12 +278,20 @@ final class AnnotationController: UIViewController {
 
 extension AnnotationController: PKCanvasViewDelegate {
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+        mirroringStroke = canvasView.tool is PKInkingTool
         guard mirrorToPC else { return }
         flushMirror()
+        if !mirroringStroke {
+            mirror.seed(strokes: currentStrokes())
+        }
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard mirrorToPC else { return }
+        guard mirroringStroke else {
+            mirror.seed(strokes: currentStrokes())
+            return
+        }
         let samples = mirror.update(
             strokes: currentStrokes(),
             canvasWidth: Double(canvasView.bounds.width),
@@ -294,7 +303,13 @@ extension AnnotationController: PKCanvasViewDelegate {
     }
 
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        let wasMirroring = mirroringStroke
+        mirroringStroke = false
         guard mirrorToPC else { return }
+        guard wasMirroring else {
+            mirror.seed(strokes: currentStrokes())
+            return
+        }
         let samples = mirror.update(
             strokes: currentStrokes(),
             canvasWidth: Double(canvasView.bounds.width),

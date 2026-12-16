@@ -7,6 +7,7 @@ struct PencilSurface: UIViewControllerRepresentable {
     let mode: InputMode
     let virtualPen: Bool
     let erasing: Bool
+    let connected: Bool
     let send: (PenSample) -> Void
     let onCycleMode: () -> Void
 
@@ -21,6 +22,7 @@ struct PencilSurface: UIViewControllerRepresentable {
         controller.pencilView.virtualPen = virtualPen
         controller.pencilView.erasing = erasing
         controller.pencilView.mode = mode
+        controller.pencilView.connected = connected
     }
 }
 
@@ -81,6 +83,12 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     private let writingGuardSeconds: TimeInterval = 1.2
 
     var virtualPen = false
+    var connected = true {
+        didSet {
+            guard connected != oldValue, !connected else { return }
+            releasePencil()
+        }
+    }
     var erasing = false {
         didSet {
             guard erasing != oldValue else { return }

@@ -16,6 +16,7 @@ const CODE: &str = "0123456789abcdef0123456789abcdef";
 
 struct Backend {
     opens: AtomicUsize,
+    sent: AtomicUsize,
     events: mpsc::UnboundedSender<PixelPen>,
 }
 
@@ -36,6 +37,11 @@ impl PenSink for Pen {
 }
 
 impl SessionBackend for Backend {
+    fn video_started(&self, format: &'static str) {
+        assert_eq!(format, "JPEG");
+        self.sent.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn open_capture(&self, _: DisplayRect) -> Result<Box<dyn FrameSource>> {
         self.opens.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Screen(Some(vec![1, 2, 3]))))
@@ -54,6 +60,7 @@ async fn exercise(token: &str, drag: bool) -> Result<()> {
     let (events, mut received) = mpsc::unbounded_channel();
     let backend = Arc::new(Backend {
         opens: AtomicUsize::new(0),
+        sent: AtomicUsize::new(0),
         events,
     });
     let start = RunningUsbSession::from_stream(
@@ -141,6 +148,7 @@ mod v2_pairing_tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         Arc::new(Backend {
             opens: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
             events: tx,
         })
     }
@@ -391,6 +399,38 @@ mod v2_pairing_tests {
             }
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn v2_resume_reports_first_usb_frame_and_stops() -> Result<()> {
+        let secret = [0x19; 32];
+        let credential = usb_pairing_store::PairingCredential {
+            pairing_id: "saved".into(),
+            device_hint: "ipad".into(),
+            secret,
+        };
+        let backend = v2_backend();
+        let addr = mock_ipad_resume_server(Some(("saved", secret))).await;
+        let session = RunningUsbSession::resume_v2_from_stream(
+            Box::new(TcpStream::connect(addr).await?),
+            "ipad".into(),
+            &credential,
+            backend.clone(),
+            DisplayRect::new(0, 0, 100, 100).unwrap(),
+            Duration::from_millis(16),
+        )
+        .await?;
+        timeout(Duration::from_secs(2), async {
+            while backend.sent.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        stop.send(()).unwrap();
+        timeout(Duration::from_secs(2), session.wait_or_stop(stopped)).await??;
+        assert_eq!(backend.sent.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[tokio::test]

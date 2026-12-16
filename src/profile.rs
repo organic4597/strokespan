@@ -102,6 +102,10 @@ pub struct Profile {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub audio_mirror: bool,
+    #[serde(default = "default_true")]
+    pub mic_input_enabled: bool,
+    #[serde(default)]
+    pub mic_output_device: Option<String>,
     #[serde(default)]
     pub quality_preset: QualityPreset,
 }
@@ -124,6 +128,8 @@ impl Default for Profile {
             jpeg_quality: 75,
             minimize_to_tray: true,
             audio_mirror: true,
+            mic_input_enabled: true,
+            mic_output_device: None,
             quality_preset: QualityPreset::Balanced,
         }
     }
@@ -163,6 +169,10 @@ impl Profile {
         let mut normalized = self.clone();
         normalized.validate()?;
         normalized.center_origin = normalize_origin(&normalized.center_origin)?;
+        normalized.mic_output_device = normalized
+            .mic_output_device
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let bytes = serde_json::to_vec_pretty(&normalized)?;
         identity::write_atomic(&dir.join(FILE), &bytes)

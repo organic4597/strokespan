@@ -73,8 +73,44 @@ pub trait SessionBackend: Send + Sync + 'static {
     }
     fn open_capture(&self, display: DisplayRect) -> Result<Box<dyn FrameSource>>;
     fn open_pen(&self) -> Result<Box<dyn PenSink>>;
+    /// The session writer has sent the first frame of a new format.
+    fn video_started(&self, _format: &'static str) {}
     fn audio_enabled(&self) -> bool {
         false
+    }
+    fn mic_enabled(&self) -> bool {
+        false
+    }
+    fn mic_output_device(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Only announce a media change after the first corresponding write succeeds.
+#[derive(Default)]
+pub(crate) struct VideoProgress {
+    compressed: Option<&'static str>,
+    sent: Option<&'static str>,
+}
+
+impl VideoProgress {
+    pub(crate) fn classify(&mut self, bytes: &[u8]) -> Option<&'static str> {
+        match bytes {
+            b"VSELh264" => self.compressed = Some("H.264"),
+            b"VSELhevc" => self.compressed = Some("HEVC"),
+            _ if bytes.starts_with(b"VID1") => return self.compressed,
+            _ => {}
+        }
+        None
+    }
+
+    pub(crate) fn written(&mut self, format: Option<&'static str>, backend: &dyn SessionBackend) {
+        if let Some(current) = format
+            && self.sent != format
+        {
+            backend.video_started(current);
+            self.sent = format;
+        }
     }
 }
 
@@ -392,7 +428,6 @@ async fn upgrade(
         .map(crate::video::offers)
         .unwrap_or_default();
     let mic = headers.get("x-strokespan-mic").is_some_and(|v| v == "MIC1");
-    let vhf = headers.get("x-strokespan-pen").is_some_and(|v| v == "PEN1");
     let limit = if mic {
         crate::audio::MIC_SIZE
     } else {
@@ -409,9 +444,9 @@ async fn upgrade(
                 config.client_timeout = config
                     .client_timeout
                     .min(Duration::from_secs(deadline.saturating_sub(unix_time())));
-                stream_until(socket, config, permit, Some(deadline), codecs, mic, vhf).await;
+                stream_until(socket, config, permit, Some(deadline), codecs, mic).await;
             } else {
-                stream_until(socket, config, permit, None, codecs, mic, vhf).await;
+                stream_until(socket, config, permit, None, codecs, mic).await;
             }
         })
 }
@@ -477,7 +512,6 @@ impl Workers {
         display: DisplayRect,
         interval: Duration,
         codecs: Vec<crate::video::Codec>,
-        pipe: Option<std::fs::File>,
     ) -> Self {
         let (video_tx, compressed) = mpsc::channel(3);
         let control = crate::video::Control::default();
@@ -493,17 +527,23 @@ impl Workers {
                 &codecs,
                 &[crate::video::Codec::Hevc, crate::video::Codec::H264],
             ) {
-                if let Ok(mut encoder) = screen.open_video(display, codec, interval) {
-                    if let Err(err) = commands.stream(
-                        encoder.as_mut(),
-                        codec,
-                        &video_tx,
-                        reduction.clone(),
-                        interval,
-                    ) {
-                        eprintln!("video fallback: {err}");
+                match screen.open_video(display, codec, interval) {
+                    Ok(mut encoder) => {
+                        let _timer = HighResTimerGuard::acquire();
+                        if let Err(err) = commands.stream(
+                            encoder.as_mut(),
+                            codec,
+                            &video_tx,
+                            reduction.clone(),
+                            interval,
+                        ) {
+                            eprintln!("video fallback ({codec:?}): {err}");
+                        }
+                        break;
                     }
-                    break;
+                    Err(err) => {
+                        eprintln!("video open ({codec:?}) skipped: {err}");
+                    }
                 }
             }
             drop(video_tx);
@@ -513,7 +553,7 @@ impl Workers {
             capture_frames(screen, display, interval, tx, wake, reduction)
         });
         let pen = tokio::task::spawn_blocking(move || {
-            inject_with_activity(backend, display, events, activity, pipe)
+            inject_with_activity(backend, display, events, activity)
         });
         Self {
             compressed,
@@ -541,7 +581,6 @@ async fn stream_until(
     deadline: Option<u64>,
     codecs: Vec<crate::video::Codec>,
     mic: bool,
-    vhf: bool,
 ) {
     let mut stopping = config.control.stopping.subscribe();
     if *stopping.borrow() {
@@ -555,11 +594,11 @@ async fn stream_until(
     } else {
         None
     };
+    let mic_enabled = config.backend.mic_enabled();
+    let mic_device = config.backend.mic_output_device();
     let display = config.display;
     let client_timeout = config.client_timeout;
     let write_timeout = config.write_timeout;
-    let pipe = crate::broker::pen(vhf).await;
-    let pen_ready = pipe.is_some();
     let Workers {
         mut frames,
         mut compressed,
@@ -568,10 +607,10 @@ async fn stream_until(
         capture,
         mut pen,
         mut budget,
-    } = Workers::start(config.backend, display, config.interval, codecs, pipe);
+    } = Workers::start(config.backend.clone(), display, config.interval, codecs);
     let (mut writer, mut reader) = socket.split();
 
-    let mut microphone = crate::audio::Microphone::open(mic).await;
+    let mut microphone = crate::audio::Microphone::open(mic, mic_enabled, mic_device).await;
     let mic_ready = microphone.ready();
     let started = Instant::now();
     let mut queue_drops = 0u64;
@@ -589,19 +628,19 @@ async fn stream_until(
             "input_worker"
         }
         reason = async {
-            if pen_ready && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"POK1")))).await,Ok(Ok(()))) {return "pen_ack_failed";}
             if mic_ready && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"MOK1")))).await,Ok(Ok(()))) {return "mic_ack_failed";}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
             heartbeat.tick().await;
+            let mut progress = VideoProgress::default();
             loop {
-                let mut video = false;
+                let mut video = None;
                 let msg = tokio::select! {
                     biased;
                     Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
-                    Some(packet) = compressed.recv() => {
-                        video = true;
+                    Some(packet)=compressed.recv()=>{
+                        video = progress.classify(&packet);
                         Message::Binary(packet)
-                    }
+                    },
                     changed = frames.changed() => {
                         if changed.is_err() {
                             break "capture_worker";
@@ -609,14 +648,17 @@ async fn stream_until(
                         let Some(frame) = frames.borrow_and_update().clone() else {
                             continue;
                         };
-                        video = true;
+                        video = Some("JPEG");
                         Message::Binary(frame)
                     }
                     _ = heartbeat.tick() => Message::Ping(Bytes::new()),
                 };
                 let before = Instant::now();
                 match timeout(write_timeout, writer.send(msg)).await {
-                    Ok(Ok(())) => if video { budget.record_wifi(before.elapsed()); },
+                    Ok(Ok(())) => {
+                        if video.is_some() { budget.record_wifi(before.elapsed()); }
+                        progress.written(video, config.backend.as_ref());
+                    },
                     Ok(Err(_)) => break "write_error",
                     Err(_) => break "write_timeout",
                 }
@@ -1014,13 +1056,7 @@ pub fn inject_samples(
     display: DisplayRect,
     events: mpsc::Receiver<PenSample>,
 ) -> Result<()> {
-    inject_with_activity(
-        backend,
-        display,
-        events,
-        watch::channel(Instant::now()).0,
-        None,
-    )
+    inject_with_activity(backend, display, events, watch::channel(Instant::now()).0)
 }
 
 fn inject_with_activity(
@@ -1028,26 +1064,10 @@ fn inject_with_activity(
     display: DisplayRect,
     mut events: mpsc::Receiver<PenSample>,
     activity: watch::Sender<Instant>,
-    mut pipe: Option<std::fs::File>,
 ) -> Result<()> {
     use crate::protocol::{ClickButton, PenPhase};
     let mut device = backend.open_pen()?;
-    let mut inject = |pen: PixelPen| -> Result<()> {
-        use std::io::Write;
-        if let Some(handle) = pipe.as_mut()
-            && matches!(
-                pen.click,
-                None | Some(ClickButton::Hover | ClickButton::Eraser)
-            )
-        {
-            anyhow::ensure!(
-                handle.write(&pen.hid_report_fitted(display))? == 10,
-                "incomplete pen report"
-            );
-            return Ok(());
-        }
-        device.inject(pen)
-    };
+    let mut inject = |pen: PixelPen| -> Result<()> { device.inject(pen) };
     let mut stroke = Stroke::default();
     let mut result = Ok(());
     let mut consecutive_errors = 0;
@@ -1161,7 +1181,6 @@ async fn idle_capture_wakes_on_successful_injection() {
             DisplayRect::new(0, 0, 10, 10).unwrap(),
             rx,
             activity,
-            None,
         )
     });
     timeout(Duration::from_secs(2), wake.changed())

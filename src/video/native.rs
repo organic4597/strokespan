@@ -4,7 +4,16 @@ use anyhow::{Result, ensure};
 use std::{ffi::c_void, ptr::NonNull, time::Duration};
 
 unsafe extern "C" {
-    fn ss_open(x: i32, y: i32, w: u32, h: u32, fps: u32, bitrate: u32, hevc: i32) -> *mut c_void;
+    fn ss_open(
+        #[cfg(target_os = "macos")] screen: u32,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate: u32,
+        hevc: i32,
+    ) -> *mut c_void;
     fn ss_next(ctx: *mut c_void, force: i32, data: *mut *const u8) -> i32;
     fn ss_set_bitrate(ctx: *mut c_void, bitrate: u32) -> i32;
     fn ss_close(ctx: *mut c_void);
@@ -46,18 +55,53 @@ impl Encoder for Native {
         Ok(())
     }
 }
+fn hw_video_disabled() -> bool {
+    matches!(
+        std::env::var("STROKESPAN_DISABLE_HW_VIDEO")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
+}
+
 pub fn open(
     display: DisplayRect,
     edge: u16,
     codec: Codec,
     interval: Duration,
 ) -> Result<Box<dyn Encoder>> {
+    open_selected(0, display, edge, codec, interval)
+}
+
+pub(crate) fn open_selected(
+    _screen: u32,
+    display: DisplayRect,
+    edge: u16,
+    codec: Codec,
+    interval: Duration,
+) -> Result<Box<dyn Encoder>> {
+    if hw_video_disabled() {
+        anyhow::bail!("disabled by STROKESPAN_DISABLE_HW_VIDEO");
+    }
     let (x, y) = display.origin();
     let (width, height) = display.size();
     let (w, h, bitrate) = settings(width as u32, height as u32, edge);
     ensure!(w >= 16 && h >= 16, "unsupported video dimensions");
     let fps = interval.as_secs_f64().recip().round().clamp(1., 60.) as u32;
-    let ctx = unsafe { ss_open(x, y, w, h, fps, bitrate, (codec == Codec::Hevc).into()) };
+    let ctx = unsafe {
+        ss_open(
+            #[cfg(target_os = "macos")]
+            _screen,
+            x,
+            y,
+            w,
+            h,
+            fps,
+            bitrate,
+            (codec == Codec::Hevc).into(),
+        )
+    };
     Ok(Box::new(Native {
         ctx: NonNull::new(ctx).ok_or_else(|| anyhow::anyhow!("hardware encoder unavailable"))?,
         base_bitrate: bitrate,

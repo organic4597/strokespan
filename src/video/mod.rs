@@ -119,8 +119,14 @@ pub(crate) struct Control {
 impl Control {
     pub(crate) fn handle(&self, text: &str) -> bool {
         match text {
-            "video:jpeg" => self.fallback.store(true, Ordering::Release),
-            "video:idr" => self.request.store(true, Ordering::Release),
+            "video:jpeg" => {
+                eprintln!("video control: peer requested JPEG fallback");
+                self.fallback.store(true, Ordering::Release);
+            }
+            "video:idr" => {
+                eprintln!("video control: peer requested IDR keyframe");
+                self.request.store(true, Ordering::Release);
+            }
             _ => return false,
         }
         true
@@ -205,3 +211,6 @@ pub fn settings(width: u32, height: u32, edge: u16) -> (u32, u32, u32) {
 mod native;
 #[cfg(any(windows, target_os = "macos"))]
 pub use native::open;
+
+#[cfg(target_os = "macos")]
+pub(crate) use native::open_selected;

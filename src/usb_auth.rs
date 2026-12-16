@@ -288,13 +288,7 @@ pub async fn pair_client(
     send_msg(
         socket,
         &WireMsg::PairHello {
-            codecs: vec![
-                "h264".into(),
-                "hevc".into(),
-                "jpeg".into(),
-                "mic1".into(),
-                "pen1".into(),
-            ],
+            codecs: vec!["h264".into(), "hevc".into(), "jpeg".into(), "mic1".into()],
             v: PROTOCOL_VERSION,
             c_pub: to_hex(&c_pub),
             c_nonce: to_hex(&c_nonce),
@@ -421,13 +415,7 @@ pub async fn resume_client(
     send_msg(
         socket,
         &WireMsg::ResumeHello {
-            codecs: vec![
-                "h264".into(),
-                "hevc".into(),
-                "jpeg".into(),
-                "mic1".into(),
-                "pen1".into(),
-            ],
+            codecs: vec!["h264".into(), "hevc".into(), "jpeg".into(), "mic1".into()],
             v: PROTOCOL_VERSION,
             pairing_id: cred.pairing_id.clone(),
             c_nonce: to_hex(&c_nonce),

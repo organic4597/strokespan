@@ -1,12 +1,49 @@
 # 변경 기록
 
-## v0.5.0-beta.2 · iPad 0.5.0 (20) · 주석 PC 미러링
+## v0.5.0-beta.2 · iPad 0.5.0 (22) · 주석 PC 미러링
 
 - 주석 화면에서 **PC 미러링**을 켜면 새로 그린 획을 StrokeSpan이 캡처하도록 선택한 모니터의 최대화된 활성 앱에 펜 입력으로 재생합니다. 기본은 꺼짐이며 창 모드·다른 모니터·해상도 변경은 지원하지 않습니다.
 - 실행 취소·다시 실행·지우개·전체 지우기는 iPad 로컬에만 적용하고, 미러링을 끄거나 주석을 닫을 때 눌림 상태를 정리합니다.
 - 일반 펜 모드에 로컬 wet ink와 예측 터치를 추가하고 iPadOS 18에서는 저지연 업데이트를 요청합니다. 예측 좌표는 PC로 보내지 않습니다.
-- HEVC를 우선 협상하고 미지원 환경은 H.264/JPEG로 대체합니다. 혼잡 시 하드웨어 비트레이트를 100%에서 60%까지, 프레임률을 최대 절반까지 낮추고 여유가 생기면 복구합니다.
-- iPad 빌드를 20으로 올렸습니다.
+- HEVC를 실제 스트리밍 경로에서 우선 협상하고 미지원 환경은 H.264/JPEG로 대체합니다. 혼잡 시 하드웨어 비트레이트를 100%에서 60%까지, 프레임률을 최대 절반까지 낮추고 여유가 생기면 복구합니다.
+- macOS 하드웨어 인코더의 저지연 모드를 요청합니다.
+
+## v0.4.1-beta.2 · macOS 로그인 및 권한 수정
+
+- 로그인 직후 보안 저장소에 세션을 저장하여 앱을 다시 열어도 로그인 상태를 유지합니다.
+- 화면 기록 및 손쉬운 사용 권한을 대기 중에도 다시 확인하고, 화면 기록 허용 후 재시작을 안내합니다.
+- 베타 설치본에서 후속 베타 업데이트를 감지합니다.
+
+## v0.4.1-beta.1 · iPad 0.4.1 (21) · macOS GUI
+
+- Apple Silicon과 macOS 13 이상에서 네이티브 연결 창, 설정 및 메뉴 막대를 지원합니다. iPad 앱 아이콘과 기기 그림을 적용했습니다.
+- 처음 실행하면 로그인 화면이 열립니다. 계정 Wi-Fi에서 처음 연결할 때는 Mac의 승인 코드를 iPad에 입력하세요. **로그인 없이 계속**을 선택하면 USB와 수동 Wi-Fi를 쓸 수 있습니다.
+- USB에서는 iPad의 **Listen over USB**를 누르고 Mac에 여섯 자리를 입력하세요. 저장된 연결을 다시 사용할 수 있습니다.
+- 화면 기록 권한을 허용하고 디스플레이, 화질, FPS, 하드웨어 인코딩을 선택하세요. 기본값은 보기 전용입니다. Mac 조작을 켜면 손쉬운 사용 권한도 필요합니다.
+- 새 정식판을 감지하면 다운로드, 나중에 알림, 해당 버전 건너뛰기를 선택할 수 있습니다. 크기와 SHA-256을 확인한 DMG를 Finder에서 열어 직접 설치합니다.
+- Mac 앱은 임시 서명 상태로 Apple 공증을 받지 않았습니다. iPad IPA는 TrollStore 테스트용이며 이번 변경은 버전과 빌드 번호에 한정됩니다. 실제 iPad의 화면 수신, 재연결 및 Pencil 동작은 추가 확인이 필요합니다.
+
+## v0.4.0 · iPad 0.4.0 (20) · 무드라이버 하드웨어 H.264/HEVC + VB-CABLE 마이크
+
+### 하드웨어 영상 스트리밍 & 성능
+- **하드웨어 H.264 / HEVC 스트리밍 (`VID1`)**: Windows(D3D11 + Media Foundation NVENC/QSV/AMF), macOS(ScreenCaptureKit + VideoToolbox), iPadOS(VideoToolbox) 하드웨어 인코딩·디코딩을 추가했습니다. 미지원 환경이나 오류 시 JPEG 경로로 자동 복귀합니다.
+- **Windows Media Foundation 안정화 (GPU 리셋/지연 수정)**:
+  - DXGI Desktop Duplication 표면을 자체 `bgra_copy` 텍스처로 복사하고 리소스를 해제한 뒤 `ReleaseFrame()`을 호출하도록 분리해 GPU 리셋(`nvlddmkm` Event ID `153`) 원인을 제거했습니다.
+  - 4-슬롯 NV12 링 버퍼·뷰 재사용, `IMFDXGIDeviceManager::LockDevice` + `context->Flush()`, 디스플레이 어댑터 벤더 일치 MFT 선택, `MF_LOW_LATENCY` 및 하드웨어 스트림 구간 `HighResTimerGuard`(`timeBeginPeriod(1)`)를 적용했습니다.
+  - A/B 기준선 비교 및 문제 분리를 위한 `STROKESPAN_DISABLE_HW_VIDEO=1` 환경 변수와 단계별 `HRESULT` 진단 로그를 추가했습니다.
+- **JPEG & 오디오 파이프라인 개선 (beta.19 반영)**:
+  - DXGI 프레임 축소를 4스레드 JPEG 워커 풀로 이관하고 출력 순서 역전을 차단했습니다.
+  - iPad `AudioMirrorPlayer` 큐 정책(3→최대 5→언더런 후 4)과 Wi-Fi 쓰기 지연 백프레셔(`VideoBudget`)를 개선했습니다.
+
+### iPad → PC 마이크 입력 (VB-CABLE 연동 · 무드라이버)
+- **VB-CABLE WASAPI 출력기**: 커널 드라이버·EV 서명 없이 무료 VB-CABLE(`CABLE Input`)을 자동 감지해 iPad `MIC1`(48kHz mono PCM16, 20ms) 음성을 저지연으로 재생합니다. Discord·Zoom·OBS·Windows 녹음기에서 `CABLE Output`을 마이크 입력으로 사용할 수 있습니다.
+- **에코 방지 & 안정성**: 일반 스피커 자동 출력을 금지하고, `CABLE Input`이 Windows 기본 출력 장치로 잡혀 있을 때 WASAPI 루프백과의 무한 에코를 막기 위해 자동 차단·경고합니다. 300ms 링 버퍼(60ms 프리버퍼·350ms 무응답 무음·44.1kHz 리샘플링·`default_output_config` F32 우선 선택)를 적용했습니다.
+- **iPad 마이크 패킷 손실 수정**: iOS `AVAudioEngine` 100ms 버스트 콜백 시 5청크 중 4청크가 버려지던 문제를 유한 FIFO 전송 큐(`pendingPackets`)와 `setPreferredIOBufferDuration(0.02)`로 수정했습니다.
+- **호스트 설정 UI / CLI**: Windows GUI 설정에 **iPad 마이크 입력 (VB-CABLE)** 상태 표시·장치 선택·새로고침을 추가하고, CLI에 `--mic-device` / `--no-mic` 옵션을 추가했습니다.
+
+### 브랜치 & 웹 배포 정리
+- 0.5 커스텀 Windows 가상 드라이버(IDD/WaveRT/VHF) 및 브로커 작업물은 `feat/drivers-v05` · `feat/streaming-v05` 브랜치에 보존하고, `develop`을 무드라이버 단일 실행판(`0.4.0`)으로 정리했습니다.
+- 다운로드 센터 웹 페이지(`center/src/releases.rs`) 설명을 `v0.4.0` 기능에 맞게 갱신했습니다.
 
 ## v0.3.0-beta.10 · iPad 0.3.0 (14) · USB V2
 
@@ -19,8 +56,6 @@
 - 센터 배포본에 파일 스트리밍과 매니페스트 캐시를 추가했습니다. 운영 센터 적용은 별도입니다.
 - 배포 과정은 같은 커밋의 IPA를 새로 빌드하고 이전 IPA를 가져오지 않습니다. 앱은 설치된 버전과 빌드 번호를 비교합니다.
 
-실제 USB 연결, 펜 압력, 장시간 성능은 [실기기 점검표](docs/testing/beta10.md)에서 확인합니다.
-
 ## 이전 버전
 
-[베타 9 및 이전 릴리스](https://github.com/organic4597/strokespan/releases)
+[이전 릴리스 전체 보기](https://github.com/organic4597/strokespan/releases)

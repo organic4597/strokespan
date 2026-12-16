@@ -1,8 +1,5 @@
 pub mod audio;
 pub mod authorization;
-mod broker;
-#[cfg(windows)]
-pub use broker::display_lease;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod desktop;
 pub mod heartbeat;
@@ -18,3 +15,6 @@ pub mod usb_auth;
 pub mod usb_pairing_store;
 pub mod usb_runtime;
 pub mod video;
+
+#[cfg(target_os = "macos")]
+mod mac_gui;

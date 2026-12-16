@@ -195,6 +195,7 @@ private struct DisplayScreen: View {
                 frame: frame,
                 mode: mode,
                 virtualPen: virtualPen, erasing: erasing,
+                connected: usb.active || connection.status == .streaming,
                 send: { sample in
                     if usb.active { usb.send(sample) } else { connection.send(sample) }
                 },
