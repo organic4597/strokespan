@@ -20,7 +20,7 @@ struct AnnotationCanvas: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: AnnotationController, context: Context) {
         // Keep the original desktop snapshot even while the stream advances.
         controller.send = send
-        controller.syncMirror()
+        controller.updateMirror($mirrorToPC, current: mirrorToPC)
         controller.onClose = onClose
     }
 }
@@ -33,7 +33,7 @@ private struct StrokeIdentity: Hashable {
 final class AnnotationController: UIViewController {
     var send: (PenSample) -> Void
     var onClose: () -> Void
-    private let mirrorBinding: Binding<Bool>
+    private var mirrorBinding: Binding<Bool>
     private var mirrorEnabled: Bool
     private let snapshot: UIImage
     private let page = UIView()
@@ -189,8 +189,12 @@ final class AnnotationController: UIViewController {
         present(alert, animated: true)
     }
 
-    func syncMirror() {
-        let current = mirrorBinding.wrappedValue
+    func updateMirror(_ binding: Binding<Bool>, current: Bool) {
+        mirrorBinding = binding
+        syncMirror(current)
+    }
+
+    private func syncMirror(_ current: Bool) {
         guard current != mirrorEnabled else { return }
         mirrorEnabled = current
         if mirrorEnabled {
@@ -204,7 +208,7 @@ final class AnnotationController: UIViewController {
 
     private func setMirror(_ enabled: Bool) {
         mirrorBinding.wrappedValue = enabled
-        syncMirror()
+        syncMirror(enabled)
     }
 
     private func updateMirrorUI() {
