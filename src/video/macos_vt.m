@@ -98,9 +98,17 @@ void *ss_open(int x,int y,unsigned w,unsigned h,unsigned fps,unsigned bitrate,in
             ctx.ready = dispatch_semaphore_create(0);
             ctx.hevc = hevc;
             VTCompressionSessionRef encoder = NULL;
-            NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
-            if (VTCompressionSessionCreate(NULL,w,h,hevc?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264,
-                (__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&encoder)) return NULL;
+            NSDictionary *spec = @{
+                (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES,
+                (__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl:@YES};
+            OSStatus created = VTCompressionSessionCreate(NULL,w,h,hevc?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264,
+                (__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&encoder);
+            if (created) {
+                spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
+                created = VTCompressionSessionCreate(NULL,w,h,hevc?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264,
+                    (__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&encoder);
+            }
+            if (created) return NULL;
             ctx.encoder = encoder;
             NSDictionary *props = @{
                 (__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
@@ -163,5 +171,15 @@ void ss_close(void *ptr) {
             [ctx.stream stopCaptureWithCompletionHandler:nil];
             ctx.stream=nil;
         }
+    }
+}
+int ss_set_bitrate(void *ptr,unsigned bitrate) {
+    @autoreleasepool {
+        if (@available(macOS 12.3,*)) {
+            SSVideo *ctx=(__bridge SSVideo *)ptr;
+            NSDictionary *props=@{(__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:@(bitrate)};
+            return VTSessionSetProperties(ctx.encoder,(__bridge CFDictionaryRef)props);
+        }
+        return -1;
     }
 }

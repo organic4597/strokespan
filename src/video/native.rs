@@ -6,18 +6,23 @@ use std::{ffi::c_void, ptr::NonNull, time::Duration};
 unsafe extern "C" {
     fn ss_open(x: i32, y: i32, w: u32, h: u32, fps: u32, bitrate: u32, hevc: i32) -> *mut c_void;
     fn ss_next(ctx: *mut c_void, force: i32, data: *mut *const u8) -> i32;
+    fn ss_set_bitrate(ctx: *mut c_void, bitrate: u32);
     fn ss_close(ctx: *mut c_void);
 }
-struct Native(NonNull<c_void>);
+struct Native {
+    ctx: NonNull<c_void>,
+    base_bitrate: u32,
+    reduction: u8,
+}
 impl Drop for Native {
     fn drop(&mut self) {
-        unsafe { ss_close(self.0.as_ptr()) };
+        unsafe { ss_close(self.ctx.as_ptr()) };
     }
 }
 impl Encoder for Native {
     fn next(&mut self, force: bool) -> Result<Option<Vec<u8>>> {
         let mut ptr = std::ptr::null();
-        let size = unsafe { ss_next(self.0.as_ptr(), force.into(), &mut ptr) };
+        let size = unsafe { ss_next(self.ctx.as_ptr(), force.into(), &mut ptr) };
         if size == 0 {
             return Ok(None);
         }
@@ -29,6 +34,16 @@ impl Encoder for Native {
         Ok(Some(
             unsafe { std::slice::from_raw_parts(ptr, size as usize) }.to_vec(),
         ))
+    }
+
+    fn set_congestion(&mut self, reduction: u8) -> Result<()> {
+        if reduction == self.reduction {
+            return Ok(());
+        }
+        self.reduction = reduction;
+        let bitrate = super::congested_bitrate(self.base_bitrate, reduction);
+        unsafe { ss_set_bitrate(self.ctx.as_ptr(), bitrate) };
+        Ok(())
     }
 }
 pub fn open(
@@ -43,7 +58,9 @@ pub fn open(
     ensure!(w >= 16 && h >= 16, "unsupported video dimensions");
     let fps = interval.as_secs_f64().recip().round().clamp(1., 60.) as u32;
     let ctx = unsafe { ss_open(x, y, w, h, fps, bitrate, (codec == Codec::Hevc).into()) };
-    Ok(Box::new(Native(NonNull::new(ctx).ok_or_else(|| {
-        anyhow::anyhow!("hardware encoder unavailable")
-    })?)))
+    Ok(Box::new(Native {
+        ctx: NonNull::new(ctx).ok_or_else(|| anyhow::anyhow!("hardware encoder unavailable"))?,
+        base_bitrate: bitrate,
+        reduction: 0,
+    }))
 }

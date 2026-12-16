@@ -193,9 +193,11 @@ struct Encoder {
         else Sleep(1);
         return 0;
     }
+    int set_bitrate(UINT bitrate){ return set_optional(CODECAPI_AVEncCommonMeanBitRate, bitrate) ? 0 : -1; }
 };
 extern "C" void *ss_open(int x,int y,UINT w,UINT h,UINT fps,UINT bitrate,int hevc){
     try {auto p=std::make_unique<Encoder>();p->open(x,y,w,h,fps,bitrate,hevc!=0);return p.release();}catch(...){return nullptr;}
 }
 extern "C" int ss_next(void *p,int force,const BYTE **out){try{return static_cast<Encoder*>(p)->poll(force!=0,out);}catch(...){return -1;}}
+extern "C" int ss_set_bitrate(void *p,UINT bitrate){return p ? static_cast<Encoder*>(p)->set_bitrate(bitrate) : -1;}
 extern "C" void ss_close(void *p){delete static_cast<Encoder*>(p);}

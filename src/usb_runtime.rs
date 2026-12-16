@@ -259,7 +259,10 @@ async fn run(
                 let message = tokio::select! {
                     biased;
                     Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
-                    Some(packet)=compressed.recv()=>Message::Binary(packet),
+                    Some(packet) = compressed.recv() => {
+                        video = true;
+                        Message::Binary(packet)
+                    }
                     changed = rx.changed() => {
                         if changed.is_err() { break Ok(()); }
                         let frame = rx.borrow_and_update().clone();

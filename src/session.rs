@@ -493,7 +493,13 @@ impl Workers {
                 if codecs.contains(&codec)
                     && let Ok(mut encoder) = screen.open_video(display, codec, interval)
                 {
-                    if let Err(err) = commands.stream(encoder.as_mut(), codec, &video_tx) {
+                    if let Err(err) = commands.stream(
+                        encoder.as_mut(),
+                        codec,
+                        &video_tx,
+                        reduction.clone(),
+                        interval,
+                    ) {
                         eprintln!("video fallback: {err}");
                     }
                     break;
@@ -591,7 +597,10 @@ async fn stream_until(
                 let msg = tokio::select! {
                     biased;
                     Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
-                    Some(packet)=compressed.recv()=>Message::Binary(packet),
+                    Some(packet) = compressed.recv() => {
+                        video = true;
+                        Message::Binary(packet)
+                    }
                     changed = frames.changed() => {
                         if changed.is_err() {
                             break "capture_worker";
@@ -687,6 +696,10 @@ fn capture_interval(interval: Duration, idle: Duration) -> Duration {
         3..=9 => Duration::from_millis(33),
         _ => Duration::from_millis(83),
     })
+}
+
+fn congested_interval(interval: Duration, pressure: u8) -> Duration {
+    interval * (20 + u32::from(pressure.min(20))) / 20
 }
 
 const ENCODE_WORKERS: usize = 4;
@@ -862,7 +875,8 @@ pub(crate) fn capture_frames(
     let mut reuse = Vec::new();
     while !frames.is_closed() {
         let start = Instant::now();
-        capture.reduce_quality(reduction.load(Ordering::Relaxed));
+        let pressure = reduction.load(Ordering::Relaxed);
+        capture.reduce_quality(pressure);
         if let Some(pool) = pool.as_ref() {
             if reuse.capacity() == 0 {
                 reuse = pool.take_buffer();
@@ -889,7 +903,10 @@ pub(crate) fn capture_frames(
             }
         }
         let last_input = *wake.borrow_and_update();
-        let period = capture_interval(interval, last_change.max(last_input).elapsed());
+        let period = congested_interval(
+            capture_interval(interval, last_change.max(last_input).elapsed()),
+            pressure,
+        );
         let target = start + period;
         let remaining = target.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1255,4 +1272,30 @@ fn wifi_budget_reacts_to_large_write_without_affecting_usb() {
     assert_eq!(usb.reduction(), 0);
     usb.record(Duration::from_millis(26));
     assert_eq!(usb.reduction(), 5);
+}
+
+#[test]
+fn congestion_stretches_capture_interval() {
+    assert_eq!(
+        congested_interval(Duration::from_millis(20), 0),
+        Duration::from_millis(20)
+    );
+    assert_eq!(
+        congested_interval(Duration::from_millis(20), 10),
+        Duration::from_millis(30)
+    );
+    assert_eq!(
+        congested_interval(Duration::from_millis(20), 20),
+        Duration::from_millis(40)
+    );
+}
+
+#[test]
+fn budget_reduction_is_shared() {
+    let mut budget = VideoBudget::new(Duration::from_millis(10));
+    let reduction = budget.reduction.clone();
+    for _ in 0..3 {
+        budget.record(Duration::from_millis(20));
+    }
+    assert_eq!(reduction.load(Ordering::Relaxed), 5);
 }
