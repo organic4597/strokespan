@@ -25,6 +25,11 @@ struct AnnotationCanvas: UIViewControllerRepresentable {
     }
 }
 
+private struct StrokeIdentity: Hashable {
+    let creationDate: Date
+    let randomSeed: UInt32
+}
+
 final class AnnotationController: UIViewController {
     var send: (PenSample) -> Void
     var onClose: () -> Void
@@ -48,6 +53,7 @@ final class AnnotationController: UIViewController {
     private let mirrorStatus = UILabel()
     private let history = UndoManager()
     private var mirror = AnnotationMirror()
+    private var strokeIDs: [StrokeIdentity: UUID] = [:]
     private var mirrorButton: UIBarButtonItem?
     override var undoManager: UndoManager? { history }
 
@@ -207,8 +213,19 @@ final class AnnotationController: UIViewController {
                     force: Double(point.force)
                 )
             }
-            return AnnotationStroke(id: stroke.id, points: points)
+            return AnnotationStroke(id: strokeID(stroke), points: points)
         }
+    }
+
+    private func strokeID(_ stroke: PKStroke) -> UUID {
+        let key = StrokeIdentity(
+            creationDate: stroke.path.creationDate,
+            randomSeed: stroke.randomSeed
+        )
+        if let id = strokeIDs[key] { return id }
+        let id = UUID()
+        strokeIDs[key] = id
+        return id
     }
 
     private func flushMirror() {

@@ -285,10 +285,11 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
             appendWetActual(touch)
         }
         guard wetState.visible else { return }
-        let predicted = event?.predictedTouches(for: touch)?.map { touch in
+        let predictedTouches = event?.predictedTouches(for: touch) as? [UITouch] ?? []
+        let predicted = predictedTouches.map { touch in
             let point = touch.location(in: self)
             return WetInkPoint(x: Double(point.x), y: Double(point.y))
-        } ?? []
+        }
         wetState.setPredicted(predicted)
         updateWetPath()
     }
