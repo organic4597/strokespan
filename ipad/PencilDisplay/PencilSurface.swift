@@ -41,10 +41,17 @@ final class PencilSurfaceController: UIViewController {
 final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
     private let imageView = UIImageView()
     private let video = AVSampleBufferDisplayLayer()
+    private let wetInk = CAShapeLayer()
+    private var wetState = WetInkState()
+    private var wetAwaitingFrame = false
+    private var wetFadeWorkItem: DispatchWorkItem?
+    private var wetPressure: CGFloat = 0
+    private var updateLink: AnyObject?
     private var current: UIImage?
 
     func display(_ image: UIImage) {
         guard current !== image else { return }
+        if wetAwaitingFrame { clearWetInk() }
         current = image
         if let buffer = image.ciImage?.pixelBuffer {
             var format: CMVideoFormatDescription?
@@ -74,7 +81,12 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     private let writingGuardSeconds: TimeInterval = 1.2
 
     var virtualPen = false
-    var erasing = false
+    var erasing = false {
+        didSet {
+            guard erasing != oldValue else { return }
+            clearWetInk()
+        }
+    }
     var mode: InputMode = .smart {
         didSet {
             guard mode != oldValue else { return }
@@ -146,6 +158,14 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         video.videoGravity = .resizeAspect
         video.isHidden = true
         imageView.layer.addSublayer(video)
+
+        wetInk.fillColor = nil
+        wetInk.strokeColor = UIColor.systemBlue.withAlphaComponent(0.85).cgColor
+        wetInk.lineCap = .round
+        wetInk.lineJoin = .round
+        wetInk.lineWidth = 2
+        wetInk.isHidden = true
+        layer.addSublayer(wetInk)
 
         pointer.frame = CGRect(x: 0, y: 0, width: pointerDiameter, height: pointerDiameter)
         pointer.layer.cornerRadius = pointerDiameter / 2
@@ -221,6 +241,22 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         }
         imageView.frame = bounds
         video.frame = imageView.bounds
+        wetInk.frame = bounds
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if #available(iOS 18.0, *) {
+            if window != nil, updateLink == nil {
+                let link = UIUpdateLink(view: self)
+                link.wantsLowLatencyEventDispatch = true
+                link.isEnabled = true
+                updateLink = link
+            } else if window == nil {
+                (updateLink as? UIUpdateLink)?.isEnabled = false
+                updateLink = nil
+            }
+        }
     }
 
     // MARK: - Pen input
@@ -232,6 +268,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         guard !region.isEmpty, region.contains(touch.location(in: self)) else { return }
         lastPencilActivity = ProcessInfo.processInfo.systemUptime
         activePencil = touch
+        if mode != .tap && !erasing { beginWet(at: touch) }
         publish(touch, phase: .down)
     }
 
@@ -239,16 +276,34 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         guard let touch = activePencil, touches.contains(touch) else { return }
         lastPencilActivity = ProcessInfo.processInfo.systemUptime
         if let samples = event?.coalescedTouches(for: touch), !samples.isEmpty {
-            for sample in samples { publish(sample, phase: .move) }
+            for sample in samples {
+                publish(sample, phase: .move)
+                appendWetActual(sample)
+            }
         } else {
             publish(touch, phase: .move)
+            appendWetActual(touch)
         }
+        guard wetState.visible else { return }
+        let predicted = event?.predictedTouches(for: touch)?.map { touch in
+            let point = touch.location(in: self)
+            return WetInkPoint(x: Double(point.x), y: Double(point.y))
+        } ?? []
+        wetState.setPredicted(predicted)
+        updateWetPath()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = activePencil, touches.contains(touch) else { return }
         lastPencilActivity = ProcessInfo.processInfo.systemUptime
         publish(touch, phase: .up)
+        if wetState.visible {
+            appendWetActual(touch)
+            wetState.finish()
+            updateWetPath()
+            wetAwaitingFrame = true
+            scheduleWetFade()
+        }
         activePencil = nil
         lastPoint = nil
     }
@@ -314,6 +369,71 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         activePencil = nil
         lastPoint = nil
         hidePointerNow()
+        clearWetInk()
+    }
+
+    // MARK: - Wet ink
+
+    private func beginWet(at touch: UITouch) {
+        wetFadeWorkItem?.cancel()
+        wetFadeWorkItem = nil
+        wetAwaitingFrame = false
+        wetPressure = pressure(for: touch)
+        let point = touch.location(in: self)
+        wetState.begin(at: WetInkPoint(x: Double(point.x), y: Double(point.y)))
+        wetInk.isHidden = false
+        updateWetPath()
+    }
+
+    private func appendWetActual(_ touch: UITouch) {
+        guard wetState.visible else { return }
+        wetPressure = pressure(for: touch)
+        let point = touch.location(in: self)
+        wetState.appendActual(WetInkPoint(x: Double(point.x), y: Double(point.y)))
+    }
+
+    private func updateWetPath() {
+        let points = wetState.renderedPoints
+        let path = UIBezierPath()
+        if let first = points.first {
+            let start = CGPoint(x: CGFloat(first.x), y: CGFloat(first.y))
+            path.move(to: start)
+            if points.count == 1 {
+                path.addLine(to: CGPoint(x: start.x + 0.01, y: start.y))
+            } else {
+                for point in points.dropFirst() {
+                    path.addLine(to: CGPoint(x: CGFloat(point.x), y: CGFloat(point.y)))
+                }
+            }
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        wetInk.path = path.cgPath
+        wetInk.lineWidth = 2 + 4 * wetPressure
+        CATransaction.commit()
+    }
+
+    private func scheduleWetFade() {
+        wetFadeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.clearWetInk()
+        }
+        wetFadeWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
+    }
+
+    private func clearWetInk() {
+        wetFadeWorkItem?.cancel()
+        wetFadeWorkItem = nil
+        wetAwaitingFrame = false
+        wetState.clear()
+        wetInk.path = nil
+        wetInk.isHidden = true
+    }
+
+    private func pressure(for touch: UITouch) -> CGFloat {
+        guard touch.maximumPossibleForce > 0 else { return 0 }
+        return min(1, max(0, touch.force / touch.maximumPossibleForce))
     }
 
     // MARK: - Pointer indicator
