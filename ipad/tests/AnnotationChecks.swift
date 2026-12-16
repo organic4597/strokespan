@@ -60,6 +60,14 @@ struct AnnotationChecks {
         _ = redo.update(strokes: [first], canvasWidth: 200, canvasHeight: 100)
         _ = redo.update(strokes: [], canvasWidth: 200, canvasHeight: 100)
         precondition(redo.update(strokes: [first], canvasWidth: 200, canvasHeight: 100).isEmpty)
+        precondition(redo.update(strokes: [first], canvasWidth: 200, canvasHeight: 100).isEmpty)
+
+        var removed = AnnotationMirror()
+        removed.seed(strokes: [])
+        _ = removed.update(strokes: [first], canvasWidth: 200, canvasHeight: 100)
+        _ = removed.update(strokes: [], canvasWidth: 200, canvasHeight: 100)
+        _ = removed.update(strokes: [first], canvasWidth: 200, canvasHeight: 100)
+        precondition(removed.update(strokes: [first], canvasWidth: 200, canvasHeight: 100).isEmpty)
 
         let edge = AnnotationStroke(id: UUID(), points: [
             AnnotationMirrorPoint(x: -10, y: 120, force: 10),
