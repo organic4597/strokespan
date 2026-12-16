@@ -48,7 +48,7 @@ USB와 Wi-Fi의 승인 코드는 입력 방향이 반대입니다. USB에는 로
 | 환경 | 파일 | 지원 범위 |
 |---|---|---|
 | Windows x64 | `strokespan-windows-x64.zip` | 압축 해제 후 `pencil-display.exe` 실행. 하드웨어 H.264/HEVC + DXGI 병렬 JPEG, 트레이, 모니터 선택, Windows 펜 입력, PC 오디오 미러링, VB-CABLE 마이크 연동 |
-| macOS Apple Silicon | `strokespan-macos-arm64.dmg` | ScreenCaptureKit + VideoToolbox 및 CLI 호스트. 화면 기록·손쉬운 사용 권한 필요 |
+| macOS Apple Silicon | `strokespan-macos-arm64.dmg` | 네이티브 연결 창·메뉴 막대, ScreenCaptureKit + VideoToolbox 및 CLI 호스트. 화면 기록·손쉬운 사용 권한 필요 |
 | iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | `0.5.0 (22)`, TrollStore 호환 환경용 임시 서명 (일반 App Store 설치 파일 아님) |
 | Linux x64 | `strokespan-center-linux-x64.tar.gz` | 계정·장치·다운로드 센터를 직접 운영할 때만 필요 |
 
@@ -71,4 +71,4 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=1
 ```
 
-- `develop`은 무드라이버 `0.4.x` 기준선이며, 커스텀 Windows 가상 드라이버(IDD/WaveRT/VHF) 개발 코드는 `feat/drivers-v05` · `feat/streaming-v05` 브랜치에 보존되어 있습니다.
+- `develop`은 무드라이버 `0.5.x` 기준선이며, 커스텀 Windows 가상 드라이버(IDD/WaveRT/VHF) 개발 코드는 `feat/drivers-v05` · `feat/streaming-v05` 브랜치에 보존되어 있습니다.

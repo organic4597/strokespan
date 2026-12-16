@@ -12,7 +12,7 @@ struct AnnotationCanvas: UIViewControllerRepresentable {
         AnnotationController(
             frame: frame,
             send: send,
-            mirrorToPC: mirrorToPC,
+            mirrorToPC: $mirrorToPC,
             onClose: onClose
         )
     }
@@ -20,7 +20,7 @@ struct AnnotationCanvas: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: AnnotationController, context: Context) {
         // Keep the original desktop snapshot even while the stream advances.
         controller.send = send
-        controller.mirrorToPC = mirrorToPC
+        controller.syncMirror()
         controller.onClose = onClose
     }
 }
@@ -33,18 +33,8 @@ private struct StrokeIdentity: Hashable {
 final class AnnotationController: UIViewController {
     var send: (PenSample) -> Void
     var onClose: () -> Void
-    var mirrorToPC: Bool {
-        didSet {
-            guard isViewLoaded, oldValue != mirrorToPC else { return }
-            if mirrorToPC {
-                mirror.seed(strokes: currentStrokes())
-            } else {
-                flushMirror()
-                mirror.reset()
-            }
-            updateMirrorUI()
-        }
-    }
+    private let mirrorBinding: Binding<Bool>
+    private var mirrorEnabled: Bool
     private let snapshot: UIImage
     private let page = UIView()
     private let canvas = PKCanvasView()
@@ -61,12 +51,13 @@ final class AnnotationController: UIViewController {
     init(
         frame: UIImage,
         send: @escaping (PenSample) -> Void,
-        mirrorToPC: Bool,
+        mirrorToPC: Binding<Bool>,
         onClose: @escaping () -> Void
     ) {
         snapshot = frame
         self.send = send
-        self.mirrorToPC = mirrorToPC
+        mirrorBinding = mirrorToPC
+        mirrorEnabled = mirrorToPC.wrappedValue
         self.onClose = onClose
         super.init(nibName: nil, bundle: nil)
     }
@@ -127,7 +118,7 @@ final class AnnotationController: UIViewController {
         page.addSubview(canvas)
         picker.overrideUserInterfaceStyle = .light
         picker.addObserver(canvas)
-        if mirrorToPC {
+        if mirrorEnabled {
             mirror.seed(strokes: currentStrokes())
         }
         updateMirrorUI()
@@ -182,8 +173,8 @@ final class AnnotationController: UIViewController {
     }
 
     @objc private func toggleMirror() {
-        if mirrorToPC {
-            mirrorToPC = false
+        if mirrorEnabled {
+            setMirror(false)
             return
         }
         let alert = UIAlertController(
@@ -193,15 +184,33 @@ final class AnnotationController: UIViewController {
         )
         alert.addAction(UIAlertAction(title: "취소", style: .cancel))
         alert.addAction(UIAlertAction(title: "켜기", style: .default) { [weak self] _ in
-            self?.mirrorToPC = true
+            self?.setMirror(true)
         })
         present(alert, animated: true)
     }
 
+    func syncMirror() {
+        let current = mirrorBinding.wrappedValue
+        guard current != mirrorEnabled else { return }
+        mirrorEnabled = current
+        if mirrorEnabled {
+            mirror.seed(strokes: currentStrokes())
+        } else {
+            flushMirror()
+            mirror.reset()
+        }
+        updateMirrorUI()
+    }
+
+    private func setMirror(_ enabled: Bool) {
+        mirrorBinding.wrappedValue = enabled
+        syncMirror()
+    }
+
     private func updateMirrorUI() {
-        mirrorButton?.title = mirrorToPC ? "PC 미러링: 켜짐" : "PC 미러링: 꺼짐"
+        mirrorButton?.title = mirrorEnabled ? "PC 미러링: 켜짐" : "PC 미러링: 꺼짐"
         mirrorStatus.text = "PC 미러링 중 · 선택 모니터의 최대화된 앱에 전송 · 실행 취소/지우개는 iPad에만 적용"
-        mirrorStatus.isHidden = !mirrorToPC
+        mirrorStatus.isHidden = !mirrorEnabled
     }
 
     private func currentStrokes() -> [AnnotationStroke] {
@@ -279,7 +288,7 @@ final class AnnotationController: UIViewController {
 extension AnnotationController: PKCanvasViewDelegate {
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         mirroringStroke = canvasView.tool is PKInkingTool
-        guard mirrorToPC else { return }
+        guard mirrorEnabled else { return }
         flushMirror()
         if !mirroringStroke {
             mirror.seed(strokes: currentStrokes())
@@ -287,7 +296,7 @@ extension AnnotationController: PKCanvasViewDelegate {
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-        guard mirrorToPC else { return }
+        guard mirrorEnabled else { return }
         guard mirroringStroke else {
             mirror.seed(strokes: currentStrokes())
             return
@@ -305,7 +314,7 @@ extension AnnotationController: PKCanvasViewDelegate {
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
         let wasMirroring = mirroringStroke
         mirroringStroke = false
-        guard mirrorToPC else { return }
+        guard mirrorEnabled else { return }
         guard wasMirroring else {
             mirror.seed(strokes: currentStrokes())
             return

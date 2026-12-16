@@ -46,20 +46,14 @@ struct AnnotationMirror {
             if ids.count == knownIDs.count + 1,
                ids.dropLast() == knownIDs[...],
                let newID = ids.last {
-                if active, let lastPoint {
-                    output.append(sample(lastPoint, .up, canvasWidth, canvasHeight))
-                }
-                resetActive()
+                finalizeActive(&output, canvasWidth, canvasHeight)
                 knownIDs = ids
                 guard !seenIDs.contains(newID) else {
                     return output
                 }
                 seenIDs.insert(newID)
             } else {
-                if active, let lastPoint {
-                    output.append(sample(lastPoint, .up, canvasWidth, canvasHeight))
-                }
-                resetActive()
+                finalizeActive(&output, canvasWidth, canvasHeight)
                 knownIDs = ids
                 return output
             }
@@ -92,6 +86,15 @@ struct AnnotationMirror {
 
     mutating func finish(canvasWidth: Double, canvasHeight: Double) -> [PenSample] {
         var output: [PenSample] = []
+        finalizeActive(&output, canvasWidth, canvasHeight)
+        return output
+    }
+
+    private mutating func finalizeActive(
+        _ output: inout [PenSample],
+        _ canvasWidth: Double,
+        _ canvasHeight: Double
+    ) {
         if active, let lastPoint {
             output.append(sample(lastPoint, .up, canvasWidth, canvasHeight))
         }
@@ -99,7 +102,6 @@ struct AnnotationMirror {
             finishedIDs.insert(activeID)
         }
         resetActive()
-        return output
     }
 
     private mutating func resetActive() {
