@@ -12,8 +12,8 @@ use tokio::sync::oneshot;
 mod account;
 
 use crate::desktop::macos::{self, Capture, PenDevice};
-use crate::protocol::{DisplayRect, PixelPen};
-use crate::session::{FrameSource, PenSink, SessionBackend};
+use crate::protocol::{DisplayRect, PenPhase, PenSample, PixelPen};
+use crate::session::{FrameSource, OverlaySink, PenSink, SessionBackend};
 use crate::usb::{self, UsbProbe};
 use crate::usb_auth::UsbAuthFailure;
 use crate::usb_runtime::RunningUsbSession;
@@ -71,6 +71,87 @@ impl PenSink for Input {
     }
 }
 
+type OverlayBegin = unsafe extern "C" fn(u32);
+type OverlayStroke = unsafe extern "C" fn(f64, f64, i32, f64);
+type OverlayVoid = unsafe extern "C" fn();
+
+#[derive(Clone, Copy)]
+struct OverlayCallbacks {
+    begin: Option<OverlayBegin>,
+    stroke: Option<OverlayStroke>,
+    clear: Option<OverlayVoid>,
+    hide: Option<OverlayVoid>,
+    end: Option<OverlayVoid>,
+}
+
+static OVERLAY_CALLBACKS: Mutex<OverlayCallbacks> = Mutex::new(OverlayCallbacks {
+    begin: None,
+    stroke: None,
+    clear: None,
+    hide: None,
+    end: None,
+});
+
+fn overlay_callbacks() -> OverlayCallbacks {
+    *OVERLAY_CALLBACKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ss_configure_overlay(
+    begin: OverlayBegin,
+    stroke: OverlayStroke,
+    clear: OverlayVoid,
+    hide: OverlayVoid,
+    end: OverlayVoid,
+) {
+    *OVERLAY_CALLBACKS.lock().unwrap_or_else(|e| e.into_inner()) = OverlayCallbacks {
+        begin: Some(begin),
+        stroke: Some(stroke),
+        clear: Some(clear),
+        hide: Some(hide),
+        end: Some(end),
+    };
+}
+
+struct MacOverlay;
+
+impl OverlaySink for MacOverlay {
+    fn stroke(&mut self, sample: PenSample) -> Result<()> {
+        let phase = match sample.phase {
+            PenPhase::Down => 0,
+            PenPhase::Move => 1,
+            PenPhase::Up => 2,
+        };
+        if let Some(stroke) = overlay_callbacks().stroke {
+            // SAFETY: The Swift app installs callbacks before starting a host.
+            unsafe { stroke(sample.x, sample.y, phase, sample.pressure) };
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<()> {
+        if let Some(clear) = overlay_callbacks().clear {
+            unsafe { clear() };
+        }
+        Ok(())
+    }
+
+    fn hide(&mut self) -> Result<()> {
+        if let Some(hide) = overlay_callbacks().hide {
+            unsafe { hide() };
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MacOverlay {
+    fn drop(&mut self) {
+        if let Some(end) = overlay_callbacks().end {
+            unsafe { end() };
+        }
+    }
+}
+
 impl SessionBackend for Options {
     fn open_video(
         &self,
@@ -96,6 +177,14 @@ impl SessionBackend for Options {
         Ok(Box::new(Input(
             self.input.then(PenDevice::new).transpose()?,
         )))
+    }
+
+    fn open_overlay(&self, rect: DisplayRect) -> Result<Box<dyn OverlaySink>> {
+        ensure!(self.check() == Ok(rect), "display changed");
+        if let Some(begin) = overlay_callbacks().begin {
+            unsafe { begin(self.display) };
+        }
+        Ok(Box::new(MacOverlay))
     }
 
     fn video_started(&self, format: &'static str) {

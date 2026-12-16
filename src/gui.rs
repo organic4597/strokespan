@@ -1676,7 +1676,11 @@ impl eframe::App for StrokeSpanApp {
                     });
                     ui.image((logo.id(), vec2(28.0, 28.0)));
                     ui.label(RichText::new("StrokeSpan").size(18.0).strong().color(p.ink));
-                    ui.label(RichText::new("v0.3").size(12.0).color(p.muted));
+                    ui.label(
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("종료").clicked() {
                             self.shutdown_and_quit(&ctx);
@@ -2406,7 +2410,7 @@ pub fn run() -> Result<()> {
 
     let app = StrokeSpanApp::new(rt, single_instance)?;
     eframe::run_native(
-        "StrokeSpan Host v0.4",
+        concat!("StrokeSpan Host v", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx, false);

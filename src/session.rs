@@ -26,7 +26,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::authorization::{DirectVerifier, unix_time};
-use crate::protocol::{DisplayRect, PenSample, PixelPen, Stroke};
+use crate::protocol::{DisplayRect, OverlayCommand, PenSample, PixelPen, Stroke};
 
 pub const SESSION_PATH: &str = "/session";
 const INPUT_LIMIT: usize = 512;
@@ -62,6 +62,25 @@ pub trait PenSink {
     fn inject(&mut self, pen: PixelPen) -> Result<()>;
 }
 
+/// Draws live writing-mode strokes on the PC screen itself.
+pub trait OverlaySink {
+    fn stroke(&mut self, sample: PenSample) -> Result<()>;
+    fn clear(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn hide(&mut self) -> Result<()> {
+        self.clear()
+    }
+}
+
+pub struct NoopOverlay;
+
+impl OverlaySink for NoopOverlay {
+    fn stroke(&mut self, _: PenSample) -> Result<()> {
+        Ok(())
+    }
+}
+
 pub trait SessionBackend: Send + Sync + 'static {
     fn open_video(
         &self,
@@ -73,6 +92,9 @@ pub trait SessionBackend: Send + Sync + 'static {
     }
     fn open_capture(&self, display: DisplayRect) -> Result<Box<dyn FrameSource>>;
     fn open_pen(&self) -> Result<Box<dyn PenSink>>;
+    fn open_overlay(&self, _display: DisplayRect) -> Result<Box<dyn OverlaySink>> {
+        Ok(Box::new(NoopOverlay))
+    }
     /// The session writer has sent the first frame of a new format.
     fn video_started(&self, _format: &'static str) {}
     fn audio_enabled(&self) -> bool {
@@ -1035,6 +1057,7 @@ async fn saturated_queue_only_skips_motion() {
         tilt_y: 0.0,
         click: Some(ClickButton::Drag),
         scroll_y: None,
+        overlay: None,
     };
     let mut drops = 0;
     assert!(queue_sample_counted(&tx, sample, display, &mut drops).await);
@@ -1067,6 +1090,13 @@ fn inject_with_activity(
 ) -> Result<()> {
     use crate::protocol::{ClickButton, PenPhase};
     let mut device = backend.open_pen()?;
+    let mut overlay = match backend.open_overlay(display) {
+        Ok(overlay) => overlay,
+        Err(error) => {
+            eprintln!("overlay unavailable: {error}");
+            Box::new(NoopOverlay) as Box<dyn OverlaySink>
+        }
+    };
     let mut inject = |pen: PixelPen| -> Result<()> { device.inject(pen) };
     let mut stroke = Stroke::default();
     let mut result = Ok(());
@@ -1074,6 +1104,20 @@ fn inject_with_activity(
     let mut dropped = 0u64;
     let mut injected = 0u64;
     while let Some(sample) = events.blocking_recv() {
+        if let Some(command) = sample.overlay {
+            let outcome = match command {
+                OverlayCommand::Stroke => overlay.stroke(sample),
+                OverlayCommand::Clear => overlay.clear(),
+                OverlayCommand::Hide => overlay.hide(),
+            };
+            match outcome {
+                Ok(()) => {
+                    activity.send_replace(Instant::now());
+                }
+                Err(error) => eprintln!("overlay: {error}"),
+            }
+            continue;
+        }
         let release = sample.phase == PenPhase::Up
             && matches!(
                 sample.click,
@@ -1188,6 +1232,89 @@ async fn idle_capture_wakes_on_successful_injection() {
         .unwrap()
         .unwrap();
     pen.await.unwrap().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn overlay_commands_route_to_the_overlay_without_pen_injection() {
+    use crate::protocol::{OverlayCommand, PenPhase};
+
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Stroke(PenPhase, f64, Option<OverlayCommand>),
+        Clear,
+        Hide,
+    }
+
+    struct PanicPen;
+    impl PenSink for PanicPen {
+        fn inject(&mut self, _: PixelPen) -> Result<()> {
+            panic!("overlay sample leaked into OS pen injection");
+        }
+    }
+
+    struct SpyOverlay(Arc<Mutex<Vec<Event>>>);
+    impl OverlaySink for SpyOverlay {
+        fn stroke(&mut self, sample: PenSample) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Event::Stroke(sample.phase, sample.x, sample.overlay));
+            Ok(())
+        }
+        fn clear(&mut self) -> Result<()> {
+            self.0.lock().unwrap().push(Event::Clear);
+            Ok(())
+        }
+        fn hide(&mut self) -> Result<()> {
+            self.0.lock().unwrap().push(Event::Hide);
+            Ok(())
+        }
+    }
+
+    struct Backend(Arc<Mutex<Vec<Event>>>);
+    impl SessionBackend for Backend {
+        fn open_capture(&self, _: DisplayRect) -> Result<Box<dyn FrameSource>> {
+            unreachable!()
+        }
+        fn open_pen(&self) -> Result<Box<dyn PenSink>> {
+            Ok(Box::new(PanicPen))
+        }
+        fn open_overlay(&self, _: DisplayRect) -> Result<Box<dyn OverlaySink>> {
+            Ok(Box::new(SpyOverlay(self.0.clone())))
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let backend: Arc<dyn SessionBackend> = Arc::new(Backend(events.clone()));
+    let (tx, rx) = mpsc::channel(8);
+    for input in [
+        r#"{"phase":"down","x":0.25,"y":0.75,"pressure":0.5,"tilt_x":0,"tilt_y":0,"overlay":"stroke"}"#,
+        r#"{"phase":"up","x":0,"y":0,"pressure":0,"tilt_x":0,"tilt_y":0,"overlay":"clear"}"#,
+        r#"{"phase":"up","x":0,"y":0,"pressure":0,"tilt_x":0,"tilt_y":0,"overlay":"hide"}"#,
+    ] {
+        tx.try_send(serde_json::from_str(input).unwrap()).unwrap();
+    }
+    drop(tx);
+    let (activity, wake) = watch::channel(Instant::now());
+    let keep_open = activity.clone();
+    inject_with_activity(
+        backend,
+        DisplayRect::new(0, 0, 100, 100).unwrap(),
+        rx,
+        activity,
+    )
+    .unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            Event::Stroke(PenPhase::Down, 0.25, Some(OverlayCommand::Stroke)),
+            Event::Clear,
+            Event::Hide,
+        ]
+    );
+    assert!(wake.has_changed().unwrap());
+    drop(keep_open);
 }
 
 #[cfg(test)]

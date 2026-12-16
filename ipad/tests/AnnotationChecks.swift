@@ -17,8 +17,10 @@ struct AnnotationChecks {
         precondition(downMoves[1].x == 0.5 && downMoves[1].y == 0.5)
         precondition(downMoves[2].x == 1 && downMoves[2].y == 1)
         precondition(downMoves.allSatisfy { $0.pressure == 0.5 })
+        precondition(downMoves.allSatisfy { $0.overlay == .stroke })
         let up = mirror.finish(canvasWidth: 200, canvasHeight: 100)
         precondition(up.map(\.phase) == [.up] && up[0].pressure == 0)
+        precondition(up.allSatisfy { $0.overlay == .stroke })
 
         let wide = AnnotationStroke(id: UUID(), points: [
             AnnotationMirrorPoint(x: 800, y: 450, force: 1),

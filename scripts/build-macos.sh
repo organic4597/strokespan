@@ -20,7 +20,7 @@ cp target/release/pencil-display "$bin/pencil-display"
 cp assets/StrokeSpan.icns macos/Devices.png "$resources/"
 swiftc -O -parse-as-library -target arm64-apple-macosx13.0 \
     -import-objc-header macos/Bridge.h macos/App.swift macos/Host.swift macos/Updates.swift \
-    macos/ConnectionView.swift macos/SettingsView.swift target/release/libpencil_display.a \
+    macos/ConnectionView.swift macos/SettingsView.swift macos/Overlay.swift target/release/libpencil_display.a \
     -framework Security -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
     -framework ScreenCaptureKit -liconv -Xlinker -dead_strip -o "$bin/StrokeSpan"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -50,7 +50,7 @@ codesign --verify --strict --deep "$app"
 
 if [[ ${1:-} == --check ]]; then
     swiftc -parse-as-library -target arm64-apple-macosx13.0 -import-objc-header macos/Bridge.h \
-        macos/Host.swift macos/Updates.swift macos/tests/HostChecks.swift target/release/libpencil_display.a \
+        macos/Host.swift macos/Updates.swift macos/Overlay.swift macos/tests/HostChecks.swift target/release/libpencil_display.a \
         -framework Security -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
         -framework ScreenCaptureKit -liconv -Xlinker -dead_strip -o "$out/host-checks"
     "$out/host-checks"

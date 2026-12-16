@@ -1,4 +1,6 @@
-use pencil_display::protocol::{ClickButton, DisplayRect, PenPhase, PenSample, Stroke};
+use pencil_display::protocol::{
+    ClickButton, DisplayRect, OverlayCommand, PenPhase, PenSample, Stroke,
+};
 
 fn sample(phase: PenPhase) -> PenSample {
     PenSample {
@@ -10,6 +12,7 @@ fn sample(phase: PenPhase) -> PenSample {
         tilt_y: 20.0,
         click: None,
         scroll_y: None,
+        overlay: None,
     }
 }
 
@@ -45,6 +48,25 @@ fn releases_contact_when_a_session_ends_without_an_up_event() {
         (down.x, down.y, PenPhase::Up, 0)
     );
     assert!(stroke.release().is_none());
+}
+
+#[test]
+fn overlay_commands_are_optional_and_known() {
+    let legacy: PenSample =
+        serde_json::from_str(r#"{"phase":"down","x":0,"y":1,"pressure":1,"tilt_x":0,"tilt_y":0}"#)
+            .unwrap();
+    assert_eq!(legacy.overlay, None);
+    for (name, expected) in [
+        ("stroke", OverlayCommand::Stroke),
+        ("clear", OverlayCommand::Clear),
+        ("hide", OverlayCommand::Hide),
+    ] {
+        let sample: PenSample = serde_json::from_str(&format!(
+            r#"{{"phase":"move","x":0,"y":1,"pressure":1,"tilt_x":0,"tilt_y":0,"overlay":"{name}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(sample.overlay, Some(expected));
+    }
 }
 
 #[test]

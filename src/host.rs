@@ -8,7 +8,7 @@ use pencil_display::desktop::{self, Capture, PenDevice};
 use pencil_display::heartbeat::{self, Beat};
 use pencil_display::protocol::{DisplayRect, PixelPen};
 use pencil_display::session::{
-    BoundSessionServer, FrameSource, PenSink, SessionBackend, SessionServerOptions,
+    BoundSessionServer, FrameSource, OverlaySink, PenSink, SessionBackend, SessionServerOptions,
 };
 
 #[derive(Parser)]
@@ -96,6 +96,18 @@ impl SessionBackend for DesktopBackend {
 
     fn open_pen(&self) -> Result<Box<dyn PenSink>> {
         Ok(Box::new(DesktopPen(PenDevice::new()?)))
+    }
+
+    fn open_overlay(&self, display: DisplayRect) -> Result<Box<dyn OverlaySink>> {
+        #[cfg(windows)]
+        {
+            Ok(Box::new(desktop::Overlay::new(display)?))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = display;
+            Ok(Box::new(pencil_display::session::NoopOverlay))
+        }
     }
 
     fn audio_enabled(&self) -> bool {
