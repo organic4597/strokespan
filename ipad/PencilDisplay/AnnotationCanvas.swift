@@ -118,11 +118,33 @@ final class AnnotationController: UIViewController {
         page.addSubview(canvas)
         picker.overrideUserInterfaceStyle = .light
         picker.addObserver(canvas)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(restoreCanvasFocus),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
         if mirrorEnabled {
             send(PenSample.command(.clear))
             mirror.seed(strokes: currentStrokes())
         }
         updateMirrorUI()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func restoreCanvasFocus() {
+        guard isViewLoaded, view.window != nil, presentedViewController == nil else { return }
+        picker.setVisible(true, forFirstResponder: canvas)
+        canvas.becomeFirstResponder()
+    }
+
+    private func restoreCanvasFocusSoon() {
+        DispatchQueue.main.async { [weak self] in
+            self?.restoreCanvasFocus()
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -169,6 +191,7 @@ final class AnnotationController: UIViewController {
                 self.mirror.seed(strokes: self.currentStrokes())
                 self.send(PenSample.command(.clear))
             }
+            self.restoreCanvasFocusSoon()
         }
     }
 
@@ -197,9 +220,12 @@ final class AnnotationController: UIViewController {
             message: "선택한 PC 모니터 전체에 투명 오버레이로 주석을 표시합니다. 다른 앱 위에 겹쳐 보이며 마우스·펜 입력에는 영향을 주지 않습니다.",
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "취소", style: .cancel))
+        alert.addAction(UIAlertAction(title: "취소", style: .cancel) { [weak self] _ in
+            self?.restoreCanvasFocusSoon()
+        })
         alert.addAction(UIAlertAction(title: "켜기", style: .default) { [weak self] _ in
             self?.setMirror(true)
+            self?.restoreCanvasFocusSoon()
         })
         present(alert, animated: true)
     }
@@ -271,7 +297,9 @@ final class AnnotationController: UIViewController {
 
     private func confirm(_ title: String, action: String, handler: @escaping () -> Void) {
         let alert = UIAlertController(title: title, message: nil, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
+            self?.restoreCanvasFocusSoon()
+        })
         alert.addAction(UIAlertAction(title: action, style: .destructive) { _ in handler() })
         present(alert, animated: true)
     }

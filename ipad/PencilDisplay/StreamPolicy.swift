@@ -4,6 +4,14 @@ struct PenSample: Encodable {
     enum Phase: String, Encodable { case down, move, up }
     enum Click: String, Encodable { case left, right, drag, smart, scroll, hover, eraser }
     enum OverlayCommand: String, Encodable { case stroke, clear, hide }
+    enum InkTool: String, Encodable { case pen, pencil, marker }
+
+    struct InkStyle: Encodable, Equatable {
+        var color: UInt32
+        var width: Double
+        var opacity: Double
+        var tool: InkTool
+    }
 
     var phase: Phase
     let x: Double
@@ -17,6 +25,8 @@ struct PenSample: Encodable {
     var scroll_y: Double? = nil
     /// Live writing-mode command. Omitted for ordinary mouse/pen input.
     var overlay: OverlayCommand? = nil
+    /// Live writing ink appearance. Omitted for legacy blue strokes.
+    var style: InkStyle? = nil
 
     static func command(_ overlay: OverlayCommand) -> PenSample {
         PenSample(phase: .up, x: 0, y: 0, pressure: 0, tilt_x: 0, tilt_y: 0, overlay: overlay)
@@ -43,7 +53,8 @@ struct PenQueue {
     // False means even the stroke boundaries and clicks no longer fit.
     mutating func enqueue(_ sample: PenSample) -> Bool {
         if sample.phase == .move, let last = samples.last,
-           last.phase == .move, last.click == sample.click, last.overlay == sample.overlay {
+           last.phase == .move, last.click == sample.click, last.overlay == sample.overlay,
+           last.style == sample.style {
             if sample.click == .scroll, let a = last.scroll_y, let b = sample.scroll_y {
                 var merged = sample
                 merged.scroll_y = max(-18, min(18, a + b))

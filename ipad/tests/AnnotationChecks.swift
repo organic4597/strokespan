@@ -80,6 +80,39 @@ struct AnnotationChecks {
         precondition(edgeSamples[0].x == 0 && edgeSamples[0].y == 1)
         precondition(edgeSamples[0].pressure == 1)
 
+        let penStyle = PenSample.InkStyle(color: 0xFF0000, width: 0.01, opacity: 1, tool: .pen)
+        let markerStyle = PenSample.InkStyle(color: 0x00FF00, width: 0.04, opacity: 0.45, tool: .marker)
+        let liveFirst = WritingStroke(id: UUID(), style: penStyle, points: [
+            AnnotationMirrorPoint(x: 0, y: 0, force: 1),
+            AnnotationMirrorPoint(x: 100, y: 50, force: 1),
+        ])
+        let liveSecond = WritingStroke(id: UUID(), style: markerStyle, points: [
+            AnnotationMirrorPoint(x: 20, y: 20, force: 1),
+        ])
+        var live = WritingMirror()
+        let liveStart = live.update(strokes: [liveFirst], canvasWidth: 200, canvasHeight: 100)
+        precondition(liveStart.map(\.phase) == [.down, .move])
+        precondition(liveStart.allSatisfy { $0.overlay == .stroke && $0.style == penStyle })
+        let extendedFirst = WritingStroke(id: liveFirst.id, style: penStyle, points: liveFirst.points + [
+            AnnotationMirrorPoint(x: 200, y: 100, force: 1),
+        ])
+        let liveMove = live.update(strokes: [extendedFirst], canvasWidth: 200, canvasHeight: 100)
+        precondition(liveMove.map(\.phase) == [.move] && liveMove[0].x == 1 && liveMove[0].y == 1)
+        let liveAppend = live.update(strokes: [extendedFirst, liveSecond], canvasWidth: 200, canvasHeight: 100)
+        precondition(liveAppend.map(\.phase) == [.up, .down])
+        precondition(liveAppend[1].style == markerStyle)
+        let liveEnd = live.finish(canvasWidth: 200, canvasHeight: 100)
+        precondition(liveEnd.map(\.phase) == [.up])
+        precondition(liveEnd[0].style == markerStyle)
+
+        let erased = live.update(strokes: [liveSecond], canvasWidth: 200, canvasHeight: 100)
+        precondition(erased[0].overlay == .clear)
+        precondition(erased.dropFirst().map(\.phase) == [.down, .up])
+        precondition(erased.dropFirst().allSatisfy { $0.style == markerStyle })
+        let cleared = live.update(strokes: [], canvasWidth: 200, canvasHeight: 100)
+        precondition(cleared.count == 1 && cleared[0].overlay == .clear)
+        live.reset()
+
         print("Annotation checks passed")
     }
 }

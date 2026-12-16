@@ -21,6 +21,14 @@ enum Command {
 struct Stroke {
     points: Vec<(i32, i32)>,
     width: i32,
+    color: u32,
+}
+
+fn colorref(rgb: u32) -> u32 {
+    let red = (rgb >> 16) & 0xff;
+    let green = (rgb >> 8) & 0xff;
+    let blue = rgb & 0xff;
+    red | (green << 8) | (blue << 16)
 }
 
 struct BackBuffer {
@@ -286,15 +294,26 @@ fn state(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<&'static mut Stat
 }
 
 fn apply_stroke(state: &mut State, sample: PenSample) {
-    let (width, height) = state.display.size();
-    let x = (sample.x.clamp(0.0, 1.0) * f64::from(width - 1)).round() as i32;
-    let y = (sample.y.clamp(0.0, 1.0) * f64::from(height - 1)).round() as i32;
-    let width = 2 + (sample.pressure.clamp(0.0, 1.0) * 6.0).round() as i32;
+    let (display_width, display_height) = state.display.size();
+    let x = (sample.x.clamp(0.0, 1.0) * f64::from(display_width - 1)).round() as i32;
+    let y = (sample.y.clamp(0.0, 1.0) * f64::from(display_height - 1)).round() as i32;
+    let (color, width) = match sample.style {
+        Some(style) => {
+            let width =
+                (style.width.clamp(0.0005, 0.2) * f64::from(display_width - 1)).round() as i32;
+            (colorref(style.color), width.clamp(2, 300))
+        }
+        None => (
+            INK_COLOR,
+            2 + (sample.pressure.clamp(0.0, 1.0) * 6.0).round() as i32,
+        ),
+    };
     match sample.phase {
         PenPhase::Down => {
             state.strokes.push(Stroke {
                 points: vec![(x, y)],
                 width,
+                color,
             });
             state.current = Some(state.strokes.len() - 1);
         }
@@ -307,6 +326,7 @@ fn apply_stroke(state: &mut State, sample: PenSample) {
                 state.strokes.push(Stroke {
                     points: vec![(x, y)],
                     width,
+                    color,
                 });
                 state.current = Some(state.strokes.len() - 1);
             }
@@ -439,7 +459,7 @@ fn paint(hwnd: windows_sys::Win32::Foundation::HWND) {
         };
         if stroke.points.len() == 1 {
             let radius = (stroke.width / 2).max(1);
-            let brush = unsafe { CreateSolidBrush(INK_COLOR) };
+            let brush = unsafe { CreateSolidBrush(stroke.color) };
             if brush.is_null() {
                 continue;
             }
@@ -459,7 +479,7 @@ fn paint(hwnd: windows_sys::Win32::Foundation::HWND) {
             }
             continue;
         }
-        let pen = unsafe { CreatePen(PS_SOLID, stroke.width, INK_COLOR) };
+        let pen = unsafe { CreatePen(PS_SOLID, stroke.width, stroke.color) };
         if pen.is_null() {
             continue;
         }

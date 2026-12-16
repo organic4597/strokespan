@@ -72,7 +72,7 @@ impl PenSink for Input {
 }
 
 type OverlayBegin = unsafe extern "C" fn(u32);
-type OverlayStroke = unsafe extern "C" fn(f64, f64, i32, f64);
+type OverlayStroke = unsafe extern "C" fn(f64, f64, i32, f64, u32, f64, f64);
 type OverlayVoid = unsafe extern "C" fn();
 
 #[derive(Clone, Copy)]
@@ -122,9 +122,27 @@ impl OverlaySink for MacOverlay {
             PenPhase::Move => 1,
             PenPhase::Up => 2,
         };
+        let (color, width, opacity) = match sample.style {
+            Some(style) => (
+                style.color & 0x00ff_ffff,
+                style.width,
+                style.opacity.clamp(0.0, 1.0),
+            ),
+            None => (0x00_78_ff, 0.0, 1.0),
+        };
         if let Some(stroke) = overlay_callbacks().stroke {
             // SAFETY: The Swift app installs callbacks before starting a host.
-            unsafe { stroke(sample.x, sample.y, phase, sample.pressure) };
+            unsafe {
+                stroke(
+                    sample.x,
+                    sample.y,
+                    phase,
+                    sample.pressure,
+                    color,
+                    width,
+                    opacity,
+                )
+            };
         }
         Ok(())
     }

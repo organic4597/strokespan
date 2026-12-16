@@ -1058,6 +1058,7 @@ async fn saturated_queue_only_skips_motion() {
         click: Some(ClickButton::Drag),
         scroll_y: None,
         overlay: None,
+        style: None,
     };
     let mut drops = 0;
     assert!(queue_sample_counted(&tx, sample, display, &mut drops).await);
@@ -1289,7 +1290,7 @@ fn overlay_commands_route_to_the_overlay_without_pen_injection() {
     let backend: Arc<dyn SessionBackend> = Arc::new(Backend(events.clone()));
     let (tx, rx) = mpsc::channel(8);
     for input in [
-        r#"{"phase":"down","x":0.25,"y":0.75,"pressure":0.5,"tilt_x":0,"tilt_y":0,"overlay":"stroke"}"#,
+        r#"{"phase":"down","x":0.25,"y":0.75,"pressure":0.5,"tilt_x":0,"tilt_y":0,"overlay":"stroke","style":{"color":255,"width":0.01,"opacity":1,"tool":"pen"}}"#,
         r#"{"phase":"up","x":0,"y":0,"pressure":0,"tilt_x":0,"tilt_y":0,"overlay":"clear"}"#,
         r#"{"phase":"up","x":0,"y":0,"pressure":0,"tilt_x":0,"tilt_y":0,"overlay":"hide"}"#,
     ] {
