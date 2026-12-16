@@ -59,6 +59,23 @@ fn hardware_profiles_limit_bitrate_and_even_dimensions() {
 }
 
 #[test]
+fn hevc_candidates_keep_h264_fallback() {
+    use pencil_display::video::candidates;
+    assert_eq!(
+        candidates(&[Codec::H264, Codec::Hevc], &[Codec::H264, Codec::Hevc]),
+        vec![Codec::Hevc, Codec::H264]
+    );
+    assert_eq!(
+        candidates(&[Codec::H264], &[Codec::H264, Codec::Hevc]),
+        vec![Codec::H264]
+    );
+    assert_eq!(
+        candidates(&[Codec::Hevc], &[Codec::H264, Codec::Hevc]),
+        vec![Codec::Hevc]
+    );
+}
+
+#[test]
 fn congestion_reduces_bitrate_to_sixty_percent() {
     use pencil_display::video::congested_bitrate;
     assert_eq!(congested_bitrate(20_000_000, 0), 20_000_000);

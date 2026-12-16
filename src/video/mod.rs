@@ -9,10 +9,15 @@ pub enum Codec {
     Hevc,
 }
 
-pub fn select(peer: &[Codec], local: &[Codec]) -> Option<Codec> {
+pub fn candidates(peer: &[Codec], local: &[Codec]) -> Vec<Codec> {
     [Codec::Hevc, Codec::H264]
         .into_iter()
-        .find(|c| peer.contains(c) && local.contains(c))
+        .filter(|c| peer.contains(c) && local.contains(c))
+        .collect()
+}
+
+pub fn select(peer: &[Codec], local: &[Codec]) -> Option<Codec> {
+    candidates(peer, local).first().copied()
 }
 
 pub fn packet(codec: Codec, seq: u32, pts_us: u64, annex: &[u8]) -> Result<Bytes> {

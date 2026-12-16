@@ -80,13 +80,22 @@ impl TestBackend {
     }
 }
 
-struct StaticScreen;
+struct StaticScreen {
+    codec: pencil_display::video::Codec,
+}
 impl pencil_display::video::Encoder for StaticScreen {
     fn next(&mut self, force_idr: bool) -> Result<Option<Vec<u8>>> {
         if force_idr {
-            return Ok(Some(vec![
-                0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0x80,
-            ]));
+            let keyframe = match self.codec {
+                pencil_display::video::Codec::H264 => {
+                    vec![0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0x80]
+                }
+                pencil_display::video::Codec::Hevc => vec![
+                    0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 1, 0x42, 0x01, 0x0c, 0, 0, 1, 0x44, 0x01,
+                    0x0c, 0, 0, 1, 0x26, 0x01, 0x0c,
+                ],
+            };
+            return Ok(Some(keyframe));
         }
         std::thread::sleep(Duration::from_millis(2));
         Ok(None)
@@ -96,10 +105,10 @@ impl SessionBackend for TestBackend {
     fn open_video(
         &self,
         _: DisplayRect,
-        _: pencil_display::video::Codec,
+        codec: pencil_display::video::Codec,
         _: Duration,
     ) -> Result<Box<dyn pencil_display::video::Encoder>> {
-        Ok(Box::new(StaticScreen))
+        Ok(Box::new(StaticScreen { codec }))
     }
     fn open_capture(&self, _display: DisplayRect) -> Result<Box<dyn FrameSource>> {
         Ok(Box::new(TestFrameSource { counter: 0 }))
@@ -725,10 +734,10 @@ async fn negotiated_video_recovers_on_a_static_desktop_then_returns_to_jpeg() {
     let (mut socket, _) = client_async(request, server.connect_tls().await)
         .await
         .unwrap();
-    assert_eq!(next_binary_frame(&mut socket).await, b"VSELh264");
+    assert_eq!(next_binary_frame(&mut socket).await, b"VSELhevc");
     for seq in 0..=1u32 {
         let frame = next_binary_frame(&mut socket).await;
-        assert_eq!(&frame[..5], b"VID1\x07");
+        assert_eq!(&frame[..5], b"VID1\x0f");
         assert_eq!(&frame[5..9], &seq.to_le_bytes());
         let cmd = if seq == 0 { "video:idr" } else { "video:jpeg" };
         socket.send(WsMessage::Text(cmd.into())).await.unwrap();

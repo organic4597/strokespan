@@ -489,10 +489,11 @@ impl Workers {
         let reduction = budget.reduction.clone();
         let screen = backend.clone();
         let capture = tokio::task::spawn_blocking(move || {
-            for codec in [crate::video::Codec::H264, crate::video::Codec::Hevc] {
-                if codecs.contains(&codec)
-                    && let Ok(mut encoder) = screen.open_video(display, codec, interval)
-                {
+            for codec in crate::video::candidates(
+                &codecs,
+                &[crate::video::Codec::Hevc, crate::video::Codec::H264],
+            ) {
+                if let Ok(mut encoder) = screen.open_video(display, codec, interval) {
                     if let Err(err) = commands.stream(
                         encoder.as_mut(),
                         codec,
