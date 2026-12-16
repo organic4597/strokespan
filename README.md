@@ -8,16 +8,17 @@ iPad에서 PC 화면을 저지연으로 보고 Apple Pencil로 그리며 양방�
 [다운로드 센터](https://strokespan.pyochang.online/) · [GitHub Releases](https://github.com/organic4597/strokespan/releases) · [설치와 문제 해결](docs/wiki/Quick-Start-and-Installation.md) · [변경 기록](CHANGELOG.md)
 </div>
 
-> **v0.5.0-beta.4 베타** · 일반 모드는 Apple Pencil 입력을 PC로 보내지 않고, 필기 모드에서만 선택한 모니터의 투명 오버레이로 실시간 필기를 미러링합니다. Apple Silicon과 macOS 13 이상의 네이티브 GUI도 포함합니다. [설치, 권한 및 연결 안내](docs/MACOS-GUI.md)를 확인하세요.
+> **v0.5.0-beta.5 베타** · Write 필기 모드에서 기존 PencilKit 도구 팔레트로 라이브 PC 화면에 쓰고 선택한 모니터의 투명 오버레이로 실시간 미러링합니다. Apple Silicon과 macOS 13 이상의 네이티브 GUI도 포함합니다. [설치, 권한 및 연결 안내](docs/MACOS-GUI.md)를 확인하세요.
 
-## 주요 기능 (`v0.5.0-beta.4` · `iPad 0.5.0 (24)`)
+## 주요 기능 (`v0.5.0-beta.5` · `iPad 0.5.0 (25)`)
 
 - **하드웨어 H.264 / HEVC 스트리밍 (`VID1`)**: Windows D3D11 + Media Foundation(NVENC/QSV/AMF), macOS ScreenCaptureKit + VideoToolbox, iPadOS VideoToolbox 하드웨어 가속을 지원하며, 미지원 환경이나 오류 시 **DXGI + 4스레드 병렬 JPEG**로 자동 복귀합니다.
 - **무드라이버 단일 실행**: 별도 커널 드라이버나 테스트 서명 없이 Windows 단일 실행 파일(`pencil-display.exe`)만으로 동작합니다.
 - **양방향 오디오**:
   - **PC → iPad 오디오 미러링 (`AUD1`)**: Windows WASAPI Loopback으로 PC 시스템 소리를 iPad로 실시간 전달합니다.
   - **iPad → PC 마이크 입력 (`MIC1`, 선택 기능)**: 무료 가상 오디오 케이블(**VB-CABLE**)을 설치하면 별도 커널 드라이버 없이 iPad 마이크를 Discord·Zoom·OBS·Windows 녹음기의 입력 장치(`CABLE Output`)로 사용할 수 있습니다.
-- **필기 모드 PC 오버레이**: 툴바의 **Write**를 켰을 때만 Apple Pencil로 라이브 PC 화면 위에 로컬 잉크를 그리고, 같은 획을 Windows/macOS의 선택한 모니터 전체에 투명·클릭 통과·캡처 제외 오버레이로 실시간 표시합니다. 일반 모드에서는 펜 입력을 PC로 보내지 않으며, 두 손가락 스크롤과 마우스 모드의 손가락 조작은 유지합니다.
+- **필기 모드 PC 오버레이**: 툴바의 **Write**를 켰을 때만 Apple Pencil로 라이브 PC 화면 위에 로컬 잉크를 그리고, 같은 획을 Windows/macOS의 선택한 모니터 전체에 투명·클릭 통과·캡처 제외 오버레이로 실시간 표시합니다. Write 모드에서는 기존 PencilKit 도구 팔레트의 펜·연필·마커·색상·굵기·지우개를 사용할 수 있으며, 색상과 굵기도 PC 오버레이에 반영됩니다. 일반 모드에서는 펜 입력을 PC로 보내지 않으며, 두 손가락 스크롤과 마우스 모드의 손가락 조작은 유지합니다.
+- **펜 입력 안정화**: 필기 모드의 PencilKit 입력 경로와 팔레트 응답 상태를 정리해 앱 전환이나 알림창 뒤 Apple Pencil 입력이 간헐적으로 멈추던 문제를 줄였습니다.
 - **주석 PC 미러링**: 고정 화면 주석의 **PC 미러링**도 같은 투명 오버레이를 사용합니다. 미러링을 끄거나 주석을 닫으면 PC 오버레이를 지웁니다. PencilKit 화면 고정 주석과 PNG 공유를 지원합니다.
 - **HEVC 우선·적응형 전송**: HEVC를 우선 협상하고 미지원 환경은 H.264/JPEG로 대체합니다. 혼잡 시 하드웨어 비트레이트를 60%까지, 프레임률을 최대 절반까지 낮춥니다.
 
@@ -41,21 +42,21 @@ USB와 Wi-Fi의 승인 코드는 입력 방향이 반대입니다. USB에는 로
 
 *(VB-CABLE 미설치 PC에서는 iPad 마이크 기능만 자동으로 비활성화되며 화면·펜·PC 오디오는 정상 동작합니다.)*
 
-## 설치 파일 (`v0.5.0-beta.4`)
+## 설치 파일 (`v0.5.0-beta.5`)
 
-[다운로드 센터](https://strokespan.pyochang.online/) 또는 [GitHub Releases](https://github.com/organic4597/strokespan/releases/tag/v0.5.0-beta.4)에서 동일 커밋으로 빌드·검증된 파일을 받을 수 있습니다.
+[다운로드 센터](https://strokespan.pyochang.online/) 또는 [GitHub Releases](https://github.com/organic4597/strokespan/releases/tag/v0.5.0-beta.5)에서 동일 커밋으로 빌드·검증된 파일을 받을 수 있습니다.
 
 | 환경 | 파일 | 지원 범위 |
 |---|---|---|
 | Windows x64 | `strokespan-windows-x64.zip` | 압축 해제 후 `pencil-display.exe` 실행. 하드웨어 H.264/HEVC + DXGI 병렬 JPEG, 트레이, 모니터 선택, 필기 모드 투명 오버레이, PC 오디오 미러링, VB-CABLE 마이크 연동 |
 | macOS Apple Silicon | `strokespan-macos-arm64.dmg` | 네이티브 연결 창·메뉴 막대, ScreenCaptureKit + VideoToolbox 및 CLI 호스트. 화면 기록·손쉬운 사용 권한 필요 |
-| iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | `0.5.0 (24)`, TrollStore 호환 환경용 임시 서명 (일반 App Store 설치 파일 아님) |
+| iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | `0.5.0 (25)`, TrollStore 호환 환경용 임시 서명 (일반 App Store 설치 파일 아님) |
 | Linux x64 | `strokespan-center-linux-x64.tar.gz` | 계정·장치·다운로드 센터를 직접 운영할 때만 필요 |
 
 ## 그리기와 주석
 
 - **일반 모드**: Apple Pencil 입력을 PC로 보내지 않고 iPad에도 wet ink를 그리지 않습니다. 손가락 탭·드래그(Mouse 모드)와 두 손가락 스크롤은 사용할 수 있습니다.
-- **Write(필기 모드)**: 툴바의 **Write** 버튼으로 명시적으로 켜며 기본은 꺼짐입니다. 켜면 라이브 PC 화면 위에 로컬 잉크로 그리고 같은 획을 선택한 모니터의 투명 오버레이에 실시간으로 표시합니다. 오버레이는 클릭 통과 방식이라 아래 앱 입력을 가로채지 않으며 화면 캡처에서도 제외됩니다. Write를 끄면 iPad 로컬 잉크와 PC 오버레이가 모두 지워집니다.
+- **Write(필기 모드)**: 툴바의 **Write** 버튼으로 명시적으로 켜며 기본은 꺼짐입니다. 켜면 라이브 PC 화면 위에 로컬 잉크로 그리고 같은 획을 선택한 모니터의 투명 오버레이에 실시간으로 표시합니다. 화면 아래의 **PencilKit 도구 팔레트**에서 펜·연필·마커, 색상, 굵기, 지우개를 선택해 다양한 방식으로 필기할 수 있습니다. 오버레이는 클릭 통과 방식이라 아래 앱 입력을 가로채지 않으며 화면 캡처에서도 제외됩니다. Write를 끄면 iPad 로컬 잉크와 PC 오버레이가 모두 지워집니다.
 - **주석**: 도구 막대의 연필 버튼으로 현재 화면을 고정합니다. PencilKit으로 표시하고 PNG로 공유합니다. 이 모드의 획은 PC 앱에 입력되지 않습니다.
 - **주석 PC 미러링**: 주석 화면에서 **PC 미러링**을 켜면 새로 그린 획을 같은 투명 오버레이로 표시합니다. 미러링을 끄거나 주석을 닫거나 주석을 모두 지우면 오버레이도 지워집니다. 실행 취소·다시 실행·지우개·전체 지우기는 iPad에만 적용됩니다.
 - **진단 / 기준선 전환**: 하드웨어 인코더를 끄고 DXGI + JPEG 경로만 시험하려면 `STROKESPAN_DISABLE_HW_VIDEO=1` 환경 변수로 실행할 수 있습니다.
