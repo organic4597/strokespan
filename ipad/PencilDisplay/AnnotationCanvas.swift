@@ -4,30 +4,62 @@ import UIKit
 
 struct AnnotationCanvas: UIViewControllerRepresentable {
     let frame: UIImage
+    let send: (PenSample) -> Void
+    @Binding var mirrorToPC: Bool
     let onClose: () -> Void
 
     func makeUIViewController(context: Context) -> AnnotationController {
-        AnnotationController(frame: frame, onClose: onClose)
+        AnnotationController(
+            frame: frame,
+            send: send,
+            mirrorToPC: mirrorToPC,
+            onClose: onClose
+        )
     }
 
     func updateUIViewController(_ controller: AnnotationController, context: Context) {
         // Keep the original desktop snapshot even while the stream advances.
+        controller.send = send
+        controller.mirrorToPC = mirrorToPC
         controller.onClose = onClose
     }
 }
 
 final class AnnotationController: UIViewController {
+    var send: (PenSample) -> Void
     var onClose: () -> Void
+    var mirrorToPC: Bool {
+        didSet {
+            guard isViewLoaded, oldValue != mirrorToPC else { return }
+            if mirrorToPC {
+                mirror.seed(strokes: currentStrokes())
+            } else {
+                flushMirror()
+                mirror.reset()
+            }
+            updateMirrorUI()
+        }
+    }
     private let snapshot: UIImage
     private let page = UIView()
     private let canvas = PKCanvasView()
     private let picker = PKToolPicker()
     private let toolbar = UIToolbar()
+    private let mirrorStatus = UILabel()
     private let history = UndoManager()
+    private var mirror = AnnotationMirror()
+    private var mirrorButton: UIBarButtonItem?
     override var undoManager: UndoManager? { history }
 
-    init(frame: UIImage, onClose: @escaping () -> Void) {
+    init(
+        frame: UIImage,
+        send: @escaping (PenSample) -> Void,
+        mirrorToPC: Bool,
+        onClose: @escaping () -> Void
+    ) {
         snapshot = frame
+        self.send = send
+        self.mirrorToPC = mirrorToPC
         self.onClose = onClose
         super.init(nibName: nil, bundle: nil)
     }
@@ -44,12 +76,30 @@ final class AnnotationController: UIViewController {
         clear.accessibilityLabel = "Clear annotations"
         let share = UIBarButtonItem(barButtonSystemItem: .action, target: self, action: #selector(sharePNG(_:)))
         share.accessibilityLabel = "Share annotated PNG"
+        let mirrorButton = UIBarButtonItem(
+            title: "PC 미러링: 꺼짐",
+            style: .plain,
+            target: self,
+            action: #selector(toggleMirror)
+        )
+        mirrorButton.accessibilityLabel = "Mirror annotations to PC"
+        self.mirrorButton = mirrorButton
         toolbar.items = [
             UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(closeCanvas)),
             .flexibleSpace(),
             UIBarButtonItem(barButtonSystemItem: .undo, target: self, action: #selector(undoInk)),
-            clear, .flexibleSpace(), share
+            clear,
+            mirrorButton,
+            .flexibleSpace(),
+            share
         ]
+
+        mirrorStatus.font = .preferredFont(forTextStyle: .footnote)
+        mirrorStatus.textColor = .secondaryLabel
+        mirrorStatus.textAlignment = .center
+        mirrorStatus.numberOfLines = 2
+        mirrorStatus.isHidden = true
+        view.addSubview(mirrorStatus)
 
         // A fixed page keeps strokes, lasso selections and undo in the same coordinates on resize.
         page.bounds = CGRect(origin: .zero, size: snapshot.size)
@@ -66,9 +116,14 @@ final class AnnotationController: UIViewController {
         canvas.overrideUserInterfaceStyle = .light
         canvas.drawingPolicy = .anyInput
         canvas.accessibilityLabel = "Annotate desktop snapshot"
+        canvas.delegate = self
         page.addSubview(canvas)
         picker.overrideUserInterfaceStyle = .light
         picker.addObserver(canvas)
+        if mirrorToPC {
+            mirror.seed(strokes: currentStrokes())
+        }
+        updateMirrorUI()
     }
 
     override func viewDidLayoutSubviews() {
@@ -80,6 +135,12 @@ final class AnnotationController: UIViewController {
         let scale = min(area.width / page.bounds.width, area.height / page.bounds.height)
         page.transform = CGAffineTransform(scaleX: scale, y: scale)
         page.center = CGPoint(x: area.midX, y: area.midY)
+        mirrorStatus.frame = CGRect(
+            x: safe.minX + 16,
+            y: safe.maxY - 44,
+            width: safe.width - 32,
+            height: 40
+        )
         assert(canvas.bounds.size == page.bounds.size)
     }
 
@@ -108,8 +169,56 @@ final class AnnotationController: UIViewController {
     }
 
     @objc private func closeCanvas() {
+        flushMirror()
         guard !canvas.drawing.strokes.isEmpty else { return onClose() }
         confirm("Discard annotations and return to the live desktop?", action: "Discard", handler: onClose)
+    }
+
+    @objc private func toggleMirror() {
+        if mirrorToPC {
+            mirrorToPC = false
+            return
+        }
+        let alert = UIAlertController(
+            title: "PC 미러링",
+            message: "선택한 PC 모니터의 최대화된 앱에 펜 입력으로 그립니다. 창 모드/다른 모니터는 지원하지 않습니다.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "취소", style: .cancel))
+        alert.addAction(UIAlertAction(title: "켜기", style: .default) { [weak self] _ in
+            self?.mirrorToPC = true
+        })
+        present(alert, animated: true)
+    }
+
+    private func updateMirrorUI() {
+        mirrorButton?.title = mirrorToPC ? "PC 미러링: 켜짐" : "PC 미러링: 꺼짐"
+        mirrorStatus.text = "PC 미러링 중 · 선택 모니터의 최대화된 앱에 전송 · 실행 취소/지우개는 iPad에만 적용"
+        mirrorStatus.isHidden = !mirrorToPC
+    }
+
+    private func currentStrokes() -> [AnnotationStroke] {
+        canvas.drawing.strokes.map { stroke in
+            let points = stroke.path.interpolatedPoints(by: .distance(2)).map { point in
+                let location = point.location.applying(stroke.transform)
+                return AnnotationMirrorPoint(
+                    x: Double(location.x),
+                    y: Double(location.y),
+                    force: Double(point.force)
+                )
+            }
+            return AnnotationStroke(id: stroke.id, points: points)
+        }
+    }
+
+    private func flushMirror() {
+        let samples = mirror.finish(
+            canvasWidth: Double(canvas.bounds.width),
+            canvasHeight: Double(canvas.bounds.height)
+        )
+        for sample in samples {
+            send(sample)
+        }
     }
 
     private func confirm(_ title: String, action: String, handler: @escaping () -> Void) {
@@ -146,5 +255,37 @@ final class AnnotationController: UIViewController {
             try? FileManager.default.removeItem(at: url)
         }
         present(sheet, animated: true)
+    }
+}
+
+extension AnnotationController: PKCanvasViewDelegate {
+    func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+        guard mirrorToPC else { return }
+        flushMirror()
+    }
+
+    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+        guard mirrorToPC else { return }
+        let samples = mirror.update(
+            strokes: currentStrokes(),
+            canvasWidth: Double(canvasView.bounds.width),
+            canvasHeight: Double(canvasView.bounds.height)
+        )
+        for sample in samples {
+            send(sample)
+        }
+    }
+
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        guard mirrorToPC else { return }
+        let samples = mirror.update(
+            strokes: currentStrokes(),
+            canvasWidth: Double(canvasView.bounds.width),
+            canvasHeight: Double(canvasView.bounds.height)
+        )
+        for sample in samples {
+            send(sample)
+        }
+        flushMirror()
     }
 }
