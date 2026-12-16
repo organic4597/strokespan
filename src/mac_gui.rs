@@ -128,7 +128,7 @@ impl OverlaySink for MacOverlay {
                 style.width,
                 style.opacity.clamp(0.0, 1.0),
             ),
-            None => (0x0078_ff, 0.0, 1.0),
+            None => (0x00_78_ff, 0.0, 1.0),
         };
         if let Some(stroke) = overlay_callbacks().stroke {
             // SAFETY: The Swift app installs callbacks before starting a host.

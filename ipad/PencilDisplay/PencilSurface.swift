@@ -740,7 +740,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         var green: CGFloat = 0
         var blue: CGFloat = 0
         var alpha: CGFloat = 1
-        if !color.getRed(&red, &green, &blue, &alpha) {
+        if !color.getRed(&red, green: &green, blue: &blue, alpha: &alpha) {
             red = 0
             green = 0
             blue = 0
