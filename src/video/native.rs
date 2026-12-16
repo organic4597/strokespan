@@ -6,7 +6,7 @@ use std::{ffi::c_void, ptr::NonNull, time::Duration};
 unsafe extern "C" {
     fn ss_open(x: i32, y: i32, w: u32, h: u32, fps: u32, bitrate: u32, hevc: i32) -> *mut c_void;
     fn ss_next(ctx: *mut c_void, force: i32, data: *mut *const u8) -> i32;
-    fn ss_set_bitrate(ctx: *mut c_void, bitrate: u32);
+    fn ss_set_bitrate(ctx: *mut c_void, bitrate: u32) -> i32;
     fn ss_close(ctx: *mut c_void);
 }
 struct Native {
@@ -42,7 +42,7 @@ impl Encoder for Native {
         }
         self.reduction = reduction;
         let bitrate = super::congested_bitrate(self.base_bitrate, reduction);
-        unsafe { ss_set_bitrate(self.ctx.as_ptr(), bitrate) };
+        let _ = unsafe { ss_set_bitrate(self.ctx.as_ptr(), bitrate) };
         Ok(())
     }
 }
