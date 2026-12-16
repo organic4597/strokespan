@@ -119,6 +119,7 @@ final class AnnotationController: UIViewController {
         picker.overrideUserInterfaceStyle = .light
         picker.addObserver(canvas)
         if mirrorEnabled {
+            send(PenSample.command(.clear))
             mirror.seed(strokes: currentStrokes())
         }
         updateMirrorUI()
@@ -161,15 +162,29 @@ final class AnnotationController: UIViewController {
     @objc private func clearInk() {
         guard !canvas.drawing.strokes.isEmpty else { return }
         confirm("Clear all annotations?", action: "Clear") { [weak self] in
-            self?.canvas.drawing = PKDrawing()
-            self?.canvas.undoManager?.removeAllActions()
+            guard let self else { return }
+            self.canvas.drawing = PKDrawing()
+            self.canvas.undoManager?.removeAllActions()
+            if self.mirrorEnabled {
+                self.mirror.seed(strokes: self.currentStrokes())
+                self.send(PenSample.command(.clear))
+            }
         }
     }
 
     @objc private func closeCanvas() {
+        guard !canvas.drawing.strokes.isEmpty else { return leaveCanvas() }
+        confirm("Discard annotations and return to the live desktop?", action: "Discard") { [weak self] in
+            self?.leaveCanvas()
+        }
+    }
+
+    private func leaveCanvas() {
         flushMirror()
-        guard !canvas.drawing.strokes.isEmpty else { return onClose() }
-        confirm("Discard annotations and return to the live desktop?", action: "Discard", handler: onClose)
+        if mirrorEnabled {
+            send(PenSample.command(.hide))
+        }
+        onClose()
     }
 
     @objc private func toggleMirror() {
@@ -179,7 +194,7 @@ final class AnnotationController: UIViewController {
         }
         let alert = UIAlertController(
             title: "PC 미러링",
-            message: "선택한 PC 모니터의 최대화된 앱에 펜 입력으로 그립니다. 창 모드/다른 모니터는 지원하지 않습니다.",
+            message: "선택한 PC 모니터 전체에 투명 오버레이로 주석을 표시합니다. 다른 앱 위에 겹쳐 보이며 마우스·펜 입력에는 영향을 주지 않습니다.",
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "취소", style: .cancel))
@@ -198,9 +213,11 @@ final class AnnotationController: UIViewController {
         guard current != mirrorEnabled else { return }
         mirrorEnabled = current
         if mirrorEnabled {
+            send(PenSample.command(.clear))
             mirror.seed(strokes: currentStrokes())
         } else {
             flushMirror()
+            send(PenSample.command(.clear))
             mirror.reset()
         }
         updateMirrorUI()
@@ -213,7 +230,7 @@ final class AnnotationController: UIViewController {
 
     private func updateMirrorUI() {
         mirrorButton?.title = mirrorEnabled ? "PC 미러링: 켜짐" : "PC 미러링: 꺼짐"
-        mirrorStatus.text = "PC 미러링 중 · 선택 모니터의 최대화된 앱에 전송 · 실행 취소/지우개는 iPad에만 적용"
+        mirrorStatus.text = "PC 미러링 중 · 선택 모니터에 투명 오버레이로 표시 · 실행 취소/지우개는 iPad에만 적용"
         mirrorStatus.isHidden = !mirrorEnabled
     }
 

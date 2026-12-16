@@ -7,6 +7,7 @@ struct PencilSurface: UIViewControllerRepresentable {
     let mode: InputMode
     let virtualPen: Bool
     let erasing: Bool
+    let writingMode: Bool
     let connected: Bool
     let send: (PenSample) -> Void
     let onCycleMode: () -> Void
@@ -23,6 +24,7 @@ struct PencilSurface: UIViewControllerRepresentable {
         controller.pencilView.erasing = erasing
         controller.pencilView.mode = mode
         controller.pencilView.connected = connected
+        controller.pencilView.writingMode = writingMode
     }
 }
 
@@ -43,17 +45,17 @@ final class PencilSurfaceController: UIViewController {
 final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
     private let imageView = UIImageView()
     private let video = AVSampleBufferDisplayLayer()
+    private let writingInk = CAShapeLayer()
     private let wetInk = CAShapeLayer()
+    private var writingInkPath = UIBezierPath()
     private var wetState = WetInkState()
-    private var wetAwaitingFrame = false
-    private var wetFadeWorkItem: DispatchWorkItem?
     private var wetPressure: CGFloat = 0
+    private var writingPolicy = WritingModePolicy()
     private var updateLink: AnyObject?
     private var current: UIImage?
 
     func display(_ image: UIImage) {
         guard current !== image else { return }
-        if wetAwaitingFrame { clearWetInk() }
         current = image
         if let buffer = image.ciImage?.pixelBuffer {
             var format: CMVideoFormatDescription?
@@ -87,6 +89,14 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         didSet {
             guard connected != oldValue, !connected else { return }
             releasePencil()
+        }
+    }
+    var writingMode = false {
+        didSet {
+            guard writingMode != oldValue else { return }
+            writingPolicy.active = writingMode
+            releasePencil()
+            clearWritingInk()
         }
     }
     var erasing = false {
@@ -167,6 +177,14 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         video.isHidden = true
         imageView.layer.addSublayer(video)
 
+        writingInk.fillColor = nil
+        writingInk.strokeColor = UIColor.systemBlue.withAlphaComponent(0.85).cgColor
+        writingInk.lineCap = .round
+        writingInk.lineJoin = .round
+        writingInk.lineWidth = 3
+        writingInk.isHidden = true
+        layer.addSublayer(writingInk)
+
         wetInk.fillColor = nil
         wetInk.strokeColor = UIColor.systemBlue.withAlphaComponent(0.85).cgColor
         wetInk.lineCap = .round
@@ -191,10 +209,6 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         pencilInteraction.delegate = self
         addInteraction(pencilInteraction)
 
-        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
-        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
-        hover.cancelsTouchesInView = false
-        addGestureRecognizer(hover)
         addGestureRecognizer(scrollGesture)
         updateFingerRecognizers()
 
@@ -249,6 +263,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         }
         imageView.frame = bounds
         video.frame = imageView.bounds
+        writingInk.frame = bounds
         wetInk.frame = bounds
     }
 
@@ -270,13 +285,14 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     // MARK: - Pen input
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard writingPolicy.acceptsPenInput else { return }
         guard activePencil == nil, let touch = touches.first(where: { $0.type == .pencil })
         else { return }
         let region = imageRegion
         guard !region.isEmpty, region.contains(touch.location(in: self)) else { return }
         lastPencilActivity = ProcessInfo.processInfo.systemUptime
         activePencil = touch
-        if mode != .tap && !erasing { beginWet(at: touch) }
+        beginWet(at: touch)
         publish(touch, phase: .down)
     }
 
@@ -309,9 +325,8 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         if wetState.visible {
             appendWetActual(touch)
             wetState.finish()
-            updateWetPath()
-            wetAwaitingFrame = true
-            scheduleWetFade()
+            commitWritingInk()
+            clearWetInk()
         }
         activePencil = nil
         lastPoint = nil
@@ -322,17 +337,8 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         releasePencil()
     }
 
-    @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
-        guard virtualPen, mode == .pen, activePencil == nil, !imageRegion.isEmpty else { return }
-        let point = gesture.location(in: self)
-        let inside = imageRegion.contains(point) && (gesture.state == .began || gesture.state == .changed)
-        send?(PenSample(phase: inside ? .move : .up,
-                        x: unit((point.x - imageRegion.minX) / imageRegion.width),
-                        y: unit((point.y - imageRegion.minY) / imageRegion.height),
-                        pressure: 0, tilt_x: 0, tilt_y: 0, click: .hover))
-    }
-
     private func publish(_ touch: UITouch, phase: PenSample.Phase) {
+        guard writingPolicy.acceptsPenInput else { return }
         let location = touch.location(in: self)
         let region = imageRegion
         guard !region.isEmpty else { return }
@@ -349,21 +355,14 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         let vertical = sin(altitude)
         let pressure = touch.maximumPossibleForce > 0 ? touch.force / touch.maximumPossibleForce : 0
 
-        let clickKind: PenSample.Click? = switch mode {
-        case .smart: .smart
-        case .pen: phase == .down ? (virtualPen && erasing ? .eraser : nil) : lastPoint?.click
-        case .tap: .drag
-        }
-        let isMouseOnly = mode == .tap
-
         let point = PenSample(
             phase: phase,
             x: unit((location.x - region.minX) / region.width),
             y: unit((location.y - region.minY) / region.height),
-            pressure: (phase == .up || isMouseOnly) ? 0 : unit(pressure),
-            tilt_x: isMouseOnly ? 0 : clampTilt(atan2(Double(direction.dx) * horizontal, vertical) * 180 / .pi),
-            tilt_y: isMouseOnly ? 0 : clampTilt(atan2(Double(direction.dy) * horizontal, vertical) * 180 / .pi),
-            click: clickKind
+            pressure: phase == .up ? 0 : unit(pressure),
+            tilt_x: clampTilt(atan2(Double(direction.dx) * horizontal, vertical) * 180 / .pi),
+            tilt_y: clampTilt(atan2(Double(direction.dy) * horizontal, vertical) * 180 / .pi),
+            overlay: writingPolicy.overlay
         )
         lastPoint = point
         send?(point)
@@ -384,9 +383,6 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     // MARK: - Wet ink
 
     private func beginWet(at touch: UITouch) {
-        wetFadeWorkItem?.cancel()
-        wetFadeWorkItem = nil
-        wetAwaitingFrame = false
         wetPressure = pressure(for: touch)
         let point = touch.location(in: self)
         wetState.begin(at: WetInkPoint(x: Double(point.x), y: Double(point.y)))
@@ -422,19 +418,36 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         CATransaction.commit()
     }
 
-    private func scheduleWetFade() {
-        wetFadeWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            self?.clearWetInk()
+    private func commitWritingInk() {
+        let points = wetState.actual
+        guard let first = points.first else { return }
+        let start = CGPoint(x: CGFloat(first.x), y: CGFloat(first.y))
+        writingInkPath.move(to: start)
+        if points.count == 1 {
+            writingInkPath.addLine(to: CGPoint(x: start.x + 0.01, y: start.y))
+        } else {
+            for point in points.dropFirst() {
+                writingInkPath.addLine(to: CGPoint(x: CGFloat(point.x), y: CGFloat(point.y)))
+            }
         }
-        wetFadeWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        writingInk.path = writingInkPath.cgPath
+        writingInk.isHidden = false
+        CATransaction.commit()
+    }
+
+    private func clearWritingInk() {
+        writingInkPath = UIBezierPath()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        writingInk.path = nil
+        writingInk.isHidden = true
+        CATransaction.commit()
+        clearWetInk()
     }
 
     private func clearWetInk() {
-        wetFadeWorkItem?.cancel()
-        wetFadeWorkItem = nil
-        wetAwaitingFrame = false
         wetState.clear()
         wetInk.path = nil
         wetInk.isHidden = true

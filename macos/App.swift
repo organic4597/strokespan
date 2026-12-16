@@ -19,6 +19,7 @@ import SwiftUI
             perror("pencil-display")
             exit(1)
         }
+        installOverlayCallbacks()
         let app = NSApplication.shared
         let delegate = StrokeSpanApp()
         app.setActivationPolicy(.regular)

@@ -24,6 +24,7 @@ private struct DisplayScreen: View {
     @AppStorage("inputMode") private var mode: InputMode = .smart
     @AppStorage("annotationMirrorToPC") private var mirrorAnnotations = false
     @State private var erasing = false
+    @State private var writingMode = false
     private var virtualPen: Bool { usb.active ? usb.virtualPen : connection.virtualPen }
     @State private var barCollapsed = false
     @State private var snapshot: UIImage?
@@ -68,6 +69,7 @@ private struct DisplayScreen: View {
         }
         .onChange(of: virtualPen) { _ in erasing = false }
         .onChange(of: mode) { _ in erasing = false }
+        .onChange(of: writingMode) { _ in sendOverlay(.clear) }
         .onChange(of: connection.status) { status in
             UIApplication.shared.isIdleTimerDisabled = status == .streaming || usb.active
         }
@@ -91,6 +93,7 @@ private struct DisplayScreen: View {
                 if usb.microphone.active { usb.microphone.stop() }
             }
             guard phase == .background else { return }
+            writingMode = false
             connection.microphone.stop()
             usb.microphone.stop()
             requestID = UUID()
@@ -103,8 +106,14 @@ private struct DisplayScreen: View {
 
     // MARK: - Streaming
 
+    private func sendOverlay(_ command: PenSample.OverlayCommand) {
+        let sample = PenSample.command(command)
+        if usb.active { usb.send(sample) } else { connection.send(sample) }
+    }
+
     private var streamMetrics: String {
         var labels = [String]()
+        if writingMode { labels.append("Write") }
         if let latency = usb.active ? usb.decodeLatencyMS : connection.decodeLatencyMS {
             labels.append("Decode \(latency) ms")
         }
@@ -128,22 +137,37 @@ private struct DisplayScreen: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    Picker("Input mode", selection: $mode) {
-                        ForEach(InputMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
+                    if !writingMode {
+                        Picker("Input mode", selection: $mode) {
+                            ForEach(InputMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .controlSize(.large)
+                        .frame(width: 220)
+                        if virtualPen && mode == .pen {
+                            Button { erasing.toggle() } label: {
+                                Image(systemName: erasing ? "eraser.fill" : "eraser")
+                                    .frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel("Eraser")
+                            .accessibilityValue(erasing ? "On" : "Off")
                         }
                     }
-                    .pickerStyle(.segmented)
-                    .controlSize(.large)
-                    .frame(width: 220)
-                    if virtualPen && mode == .pen {
-                        Button { erasing.toggle() } label: {
-                            Image(systemName: erasing ? "eraser.fill" : "eraser")
-                                .frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("Eraser")
-                        .accessibilityValue(erasing ? "On" : "Off")
+                    Button {
+                        writingMode.toggle()
+                    } label: {
+                        Label("Write", systemImage: writingMode ? "pencil.circle.fill" : "pencil.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .frame(height: 38)
+                            .background(writingMode ? Color.accentColor : Color.clear, in: Capsule())
+                            .foregroundStyle(writingMode ? Color.white : Color.primary)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Writing mode")
+                    .accessibilityValue(writingMode ? "On" : "Off")
                     Button {
                         settings.audioMuted.toggle()
                     } label: {
@@ -154,6 +178,7 @@ private struct DisplayScreen: View {
                     }
                     .accessibilityLabel(settings.audioMuted ? "Unmute PC audio" : "Mute PC audio")
                     Button {
+                        writingMode = false
                         snapshot = frame
                     } label: {
                         Image(systemName: "pencil.and.outline").frame(width: 44, height: 44)
@@ -176,6 +201,7 @@ private struct DisplayScreen: View {
                     }
                     .accessibilityLabel("Hide toolbar")
                     Button {
+                        writingMode = false
                         heldFrame = nil
                         connection.disconnect()
                         usb.stop()
@@ -195,6 +221,7 @@ private struct DisplayScreen: View {
                 frame: frame,
                 mode: mode,
                 virtualPen: virtualPen, erasing: erasing,
+                writingMode: writingMode,
                 connected: usb.active || connection.status == .streaming,
                 send: { sample in
                     if usb.active { usb.send(sample) } else { connection.send(sample) }
@@ -208,7 +235,8 @@ private struct DisplayScreen: View {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) { barCollapsed = false }
                     } label: {
-                        Label(mode.title, systemImage: mode.symbol)
+                        Label(writingMode ? "Write" : mode.title,
+                              systemImage: writingMode ? "pencil.circle.fill" : mode.symbol)
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)

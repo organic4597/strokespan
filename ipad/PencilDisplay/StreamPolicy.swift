@@ -3,6 +3,7 @@ import Foundation
 struct PenSample: Encodable {
     enum Phase: String, Encodable { case down, move, up }
     enum Click: String, Encodable { case left, right, drag, smart, scroll, hover, eraser }
+    enum OverlayCommand: String, Encodable { case stroke, clear, hide }
 
     var phase: Phase
     let x: Double
@@ -14,6 +15,20 @@ struct PenSample: Encodable {
     var click: Click? = nil
     /// Vertical wheel scroll notches (+ up, - down) for `.scroll`.
     var scroll_y: Double? = nil
+    /// Live writing-mode command. Omitted for ordinary mouse/pen input.
+    var overlay: OverlayCommand? = nil
+
+    static func command(_ overlay: OverlayCommand) -> PenSample {
+        PenSample(phase: .up, x: 0, y: 0, pressure: 0, tilt_x: 0, tilt_y: 0, overlay: overlay)
+    }
+}
+
+/// Keeps ordinary pen input from drawing on the PC. Only an explicitly
+/// activated writing mode may emit live overlay strokes.
+struct WritingModePolicy {
+    var active = false
+    var acceptsPenInput: Bool { active }
+    var overlay: PenSample.OverlayCommand? { active ? .stroke : nil }
 }
 
 struct PenQueue {
@@ -28,7 +43,7 @@ struct PenQueue {
     // False means even the stroke boundaries and clicks no longer fit.
     mutating func enqueue(_ sample: PenSample) -> Bool {
         if sample.phase == .move, let last = samples.last,
-           last.phase == .move, last.click == sample.click {
+           last.phase == .move, last.click == sample.click, last.overlay == sample.overlay {
             if sample.click == .scroll, let a = last.scroll_y, let b = sample.scroll_y {
                 var merged = sample
                 merged.scroll_y = max(-18, min(18, a + b))

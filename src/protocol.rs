@@ -51,6 +51,16 @@ pub enum ClickButton {
     Eraser,
 }
 
+/// Live writing-mode commands rendered on the PC screen itself instead of
+/// being injected into the foreground application.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayCommand {
+    Stroke,
+    Clear,
+    Hide,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PenSample {
@@ -65,6 +75,9 @@ pub struct PenSample {
     /// Vertical wheel scroll notches (positive = up, negative = down) for `ClickButton::Scroll`.
     #[serde(default)]
     pub scroll_y: Option<f64>,
+    /// Live writing overlay command. Older iPad clients omit this field.
+    #[serde(default)]
+    pub overlay: Option<OverlayCommand>,
 }
 
 #[derive(Clone, Copy, Debug)]

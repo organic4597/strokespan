@@ -128,7 +128,8 @@ struct AnnotationMirror {
             y: y,
             pressure: pressure,
             tilt_x: 0,
-            tilt_y: 0
+            tilt_y: 0,
+            overlay: .stroke
         )
     }
 }

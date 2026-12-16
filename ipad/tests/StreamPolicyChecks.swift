@@ -33,6 +33,24 @@ struct StreamPolicyChecks {
         wheel.scroll_y = 10
         precondition(queue.enqueue(wheel) && queue.enqueue(wheel))
         precondition(queue.pop()?.scroll_y == 18 && queue.pop() == nil)
+
+        var policy = WritingModePolicy()
+        precondition(!policy.acceptsPenInput && policy.overlay == nil)
+        policy.active = true
+        precondition(policy.acceptsPenInput && policy.overlay == .stroke)
+        policy.active = false
+        precondition(!policy.acceptsPenInput && policy.overlay == nil)
+
+        func encoded(_ sample: PenSample) -> [String: Any] {
+            let data = try! JSONEncoder().encode(sample)
+            return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+        }
+        precondition(encoded(sample(0.5, .down))["overlay"] == nil)
+        let overlay = PenSample(phase: .down, x: 0.5, y: 0.5, pressure: 0.5,
+                                tilt_x: 0, tilt_y: 0, overlay: .stroke)
+        precondition(encoded(overlay)["overlay"] as? String == "stroke")
+        precondition(encoded(.command(.clear))["overlay"] as? String == "clear")
+        precondition(encoded(.command(.hide))["overlay"] as? String == "hide")
         var retry = RetryPolicy()
         precondition(retry.target == nil)
         retry.select(.manual("unsaved"))
