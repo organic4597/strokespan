@@ -88,6 +88,11 @@ struct Encoder {
         else {v.vt=VT_UI4;v.ulVal=value;}
         if(api->IsSupported(&key)==S_OK) check(api->SetValue(&key,&v));
     }
+    bool set_optional(const GUID& key,ULONG value){
+        VARIANT v{};v.vt=VT_UI4;v.ulVal=value;
+        if(api->IsSupported(&key)!=S_OK) return false;
+        return SUCCEEDED(api->SetValue(&key,&v));
+    }
     void open(int x,int y,UINT width,UINT height,UINT rate,UINT bitrate,bool hevc){
         w=width;h=height;fps=rate;
         check(CoInitializeEx(nullptr,COINIT_MULTITHREADED)); runtime.com=true;
