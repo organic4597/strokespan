@@ -92,7 +92,9 @@ struct AnnotationChecks {
         var live = WritingMirror()
         let liveStart = live.update(strokes: [liveFirst], canvasWidth: 200, canvasHeight: 100)
         precondition(liveStart.map(\.phase) == [.down, .move])
-        precondition(liveStart.allSatisfy { $0.overlay == .stroke && $0.style == penStyle })
+        var firstStyle = penStyle
+        firstStyle.stroke_id = 1
+        precondition(liveStart.allSatisfy { $0.overlay == .stroke && $0.style == firstStyle })
         let extendedFirst = WritingStroke(id: liveFirst.id, style: penStyle, points: liveFirst.points + [
             AnnotationMirrorPoint(x: 200, y: 100, force: 1),
         ])
@@ -100,10 +102,13 @@ struct AnnotationChecks {
         precondition(liveMove.map(\.phase) == [.move] && liveMove[0].x == 1 && liveMove[0].y == 1)
         let liveAppend = live.update(strokes: [extendedFirst, liveSecond], canvasWidth: 200, canvasHeight: 100)
         precondition(liveAppend.map(\.phase) == [.up, .down])
-        precondition(liveAppend[1].style == markerStyle)
+        var secondStyle = markerStyle
+        secondStyle.stroke_id = 2
+        precondition(liveMove[0].style == firstStyle && liveAppend[0].style == firstStyle)
+        precondition(liveAppend[1].style == secondStyle)
         let liveEnd = live.finish(canvasWidth: 200, canvasHeight: 100)
         precondition(liveEnd.map(\.phase) == [.up])
-        precondition(liveEnd[0].style == markerStyle)
+        precondition(liveEnd[0].style == secondStyle)
 
         let corrected = WritingStroke(id: liveSecond.id, style: markerStyle, points: [
             AnnotationMirrorPoint(x: 150, y: 50, force: 1),
@@ -115,7 +120,9 @@ struct AnnotationChecks {
         let erased = live.update(strokes: [liveSecond], canvasWidth: 200, canvasHeight: 100)
         precondition(erased[0].overlay == .clear)
         precondition(erased.dropFirst().map(\.phase) == [.down, .up])
-        precondition(erased.dropFirst().allSatisfy { $0.style == markerStyle })
+        precondition(replay.dropFirst().compactMap { $0.style?.stroke_id } == [3, 3, 3, 3, 4, 4])
+        secondStyle.stroke_id = 5
+        precondition(erased.dropFirst().allSatisfy { $0.style == secondStyle })
         let cleared = live.update(strokes: [], canvasWidth: 200, canvasHeight: 100)
         precondition(cleared.count == 1 && cleared[0].overlay == .clear)
         live.reset()

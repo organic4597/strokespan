@@ -79,6 +79,8 @@ pub struct InkStyle {
     /// 0..=1 opacity; Windows uses the color without alpha blending.
     pub opacity: f64,
     pub tool: InkTool,
+    /// Write contact number, absent on legacy clients.
+    pub stroke_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]

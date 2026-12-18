@@ -19,6 +19,7 @@ enum Command {
 }
 
 struct Stroke {
+    id: Option<u64>,
     points: Vec<(i32, i32)>,
     width: i32,
     color: u32,
@@ -308,36 +309,31 @@ fn apply_stroke(state: &mut State, sample: PenSample) {
             2 + (sample.pressure.clamp(0.0, 1.0) * 6.0).round() as i32,
         ),
     };
-    match sample.phase {
-        PenPhase::Down => {
-            state.strokes.push(Stroke {
-                points: vec![(x, y)],
-                width,
-                color,
-            });
-            state.current = Some(state.strokes.len() - 1);
+    let id = sample.style.and_then(|style| style.stroke_id);
+    // Never draw a segment across contacts, even if the boundary events are missing.
+    if let Some(index) = state.current {
+        let stroke = &mut state.strokes[index];
+        if let (Some(incoming), Some(active)) = (id, stroke.id)
+            && incoming < active
+        {
+            return;
         }
-        PenPhase::Move => {
-            if let Some(index) = state.current
-                && let Some(stroke) = state.strokes.get_mut(index)
-            {
-                stroke.points.push((x, y));
-            } else {
-                state.strokes.push(Stroke {
-                    points: vec![(x, y)],
-                    width,
-                    color,
-                });
-                state.current = Some(state.strokes.len() - 1);
+        if stroke.id == id && sample.phase != PenPhase::Down {
+            stroke.points.push((x, y));
+            if sample.phase == PenPhase::Up {
+                state.current = None;
             }
+            return;
         }
-        PenPhase::Up => {
-            if let Some(index) = state.current.take()
-                && let Some(stroke) = state.strokes.get_mut(index)
-            {
-                stroke.points.push((x, y));
-            }
-        }
+    }
+    if sample.phase != PenPhase::Up {
+        state.current = Some(state.strokes.len());
+        state.strokes.push(Stroke {
+            id,
+            points: vec![(x, y)],
+            width,
+            color,
+        });
     }
 }
 
@@ -497,4 +493,31 @@ fn paint(hwnd: windows_sys::Win32::Foundation::HWND) {
         BitBlt(hdc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
         EndPaint(hwnd, &paint);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn separate_write_contacts_never_share_a_polyline() {
+    let mut state = State {
+        display: DisplayRect::new(0, 0, 101, 101).unwrap(),
+        rx: mpsc::channel().1,
+        strokes: Vec::new(),
+        current: None,
+        backbuffer: None,
+    };
+    let mut push = |phase: &str, x: f64, id: u64| {
+        let sample = serde_json::from_value(serde_json::json!({
+            "phase":phase, "x":x, "y":0.5, "pressure":1, "tilt_x":0, "tilt_y":0,
+            "overlay":"stroke", "style":{"color":255,"width":0.01,"opacity":1,"tool":"pen","stroke_id":id}
+        })).unwrap();
+        apply_stroke(&mut state, sample);
+    };
+    push("down", 0.1, 1);
+    push("move", 0.2, 1);
+    // The next contact arrives without the intervening up/down pair.
+    push("move", 0.8, 2);
+    push("up", 0.3, 1);
+    push("up", 0.9, 2);
+    assert_eq!(state.strokes[0].points, [(10, 50), (20, 50)]);
+    assert_eq!(state.strokes[1].points, [(80, 50), (90, 50)]);
 }

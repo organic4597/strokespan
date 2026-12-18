@@ -79,6 +79,7 @@ fn overlay_commands_are_optional_and_known() {
             width: 0.02,
             opacity: 0.45,
             tool: InkTool::Marker,
+            stroke_id: None,
         })
     );
 }

@@ -11,6 +11,7 @@ struct PenSample: Encodable {
         var width: Double
         var opacity: Double
         var tool: InkTool
+        var stroke_id: UInt64? = nil
     }
 
     var phase: Phase

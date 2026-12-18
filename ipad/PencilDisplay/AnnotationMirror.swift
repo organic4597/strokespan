@@ -145,6 +145,15 @@ struct WritingStroke: Equatable {
 /// overlay with a clear followed by every remaining stroke.
 struct WritingMirror {
     private var known: [WritingStroke] = []
+    private var strokeNumber: UInt64 = 0
+
+    private mutating func beginStyle(_ ink: PenSample.InkStyle?) -> PenSample.InkStyle? {
+        strokeNumber += 1
+        var style = ink
+        style?.stroke_id = strokeNumber
+        return style
+    }
+
     private var open = false
     private var activeID: UUID?
     private var openStyle: PenSample.InkStyle?
@@ -193,7 +202,7 @@ struct WritingMirror {
                     output.append(sample(lastPoint, .up, canvasWidth, canvasHeight, style: openStyle))
                     open = false
                 }
-                let style = stroke.style
+                let style = beginStyle(stroke.style)
                 if let first = stroke.points.first {
                     output.append(sample(first, .down, canvasWidth, canvasHeight, style: style))
                     activeID = stroke.id
@@ -236,12 +245,13 @@ struct WritingMirror {
         var output: [PenSample] = [PenSample.command(.clear)]
         for stroke in strokes {
             guard let first = stroke.points.first else { continue }
-            output.append(sample(first, .down, canvasWidth, canvasHeight, style: stroke.style))
+            let style = beginStyle(stroke.style)
+            output.append(sample(first, .down, canvasWidth, canvasHeight, style: style))
             for point in stroke.points.dropFirst() {
-                output.append(sample(point, .move, canvasWidth, canvasHeight, style: stroke.style))
+                output.append(sample(point, .move, canvasWidth, canvasHeight, style: style))
             }
             if let last = stroke.points.last {
-                output.append(sample(last, .up, canvasWidth, canvasHeight, style: stroke.style))
+                output.append(sample(last, .up, canvasWidth, canvasHeight, style: style))
             }
         }
         known = strokes
