@@ -1,5 +1,12 @@
 # 변경 기록
 
+## v0.5.0-beta.6 · iPad 0.5.0 (26) · Pencil 입력 모드와 Write 분리
+
+- **Write 모드를 꺼도 Apple Pencil로 PC를 조작할 수 있도록 입력 모드를 분리했습니다.** Write가 꺼져 있으면 선택한 Mouse/Pen/Smart 모드에 따라 Apple Pencil 접촉을 PC 입력으로 전달하고, Write를 켜면 기존 PencilKit 도구 팔레트로 라이브 PC 화면에 필기합니다.
+- Mouse 모드에서 Apple Pencil과 손가락으로 PC 버튼을 클릭·드래그하고 두 손가락으로 스크롤합니다. 처음 사용할 때 기본 모드는 Mouse이며 기존에 선택한 모드는 유지됩니다.
+- Write가 꺼진 상태에서 지원하는 Apple Pencil 몸체를 두 번 탭하면 Mouse와 Pen이 전환되고, Smart에서는 Mouse로 전환됩니다.
+- Write 필기 중에는 별도 wet ink·로컬 획 레이어 대신 PencilKit 캔버스와 PC 오버레이 미러링으로 입력을 통일했습니다.
+
 ## v0.5.0-beta.5 · iPad 0.5.0 (25) · 필기 팔레트와 펜 입력 안정화
 
 - **Write 필기 모드에 기존 PencilKit 도구 팔레트를 연결했습니다.** 펜·연필·마커, 색상, 굵기, 지우개 등 기존 팔레트의 도구로 라이브 PC 화면에 쓰고, 같은 색·굵기·도구 스타일을 PC 오버레이에 실시간 반영합니다.
