@@ -751,3 +751,36 @@ async fn negotiated_video_recovers_on_a_static_desktop_then_returns_to_jpeg() {
     socket.close(None).await.unwrap();
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn wifi_mic_allows_large_replacement_before_desktop_input() {
+    let server = TestServer::start().await;
+    let mut request = format!("wss://{}{SESSION_PATH}", server.addr)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", server.token).parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert("x-strokespan-mic", HeaderValue::from_static("MIC1"));
+    let (mut socket, _) = client_async(request, server.connect_tls().await)
+        .await
+        .unwrap();
+    let drawing =
+        serde_json::json!({"overlay":"replace","strokes":[{"points":vec![32768u16; 65537*3]}]});
+    socket
+        .send(WsMessage::Text(drawing.to_string().into()))
+        .await
+        .unwrap();
+    socket
+        .send(WsMessage::Text(
+            r#"{"phase":"down","x":0.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#.into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(server.wait_for_pen_events(1).await[0].phase, PenPhase::Down);
+    socket.close(None).await.unwrap();
+    server.shutdown().await;
+}

@@ -493,14 +493,10 @@ async fn upgrade(
         .map(crate::video::offers)
         .unwrap_or_default();
     let mic = headers.get("x-strokespan-mic").is_some_and(|v| v == "MIC1");
-    let limit = if mic {
-        crate::audio::MIC_SIZE
-    } else {
-        INPUT_LIMIT
-    };
+    // MIC1 is a binary packet size, not the limit for drawing messages.
     socket
-        .max_frame_size(limit)
-        .max_message_size(limit)
+        .max_frame_size(INPUT_LIMIT)
+        .max_message_size(INPUT_LIMIT)
         .on_upgrade(move |socket| async move {
             if let Some(deadline) = deadline {
                 // Do not cancel stream cleanup: ending the reader is handled by the
@@ -744,10 +740,17 @@ async fn stream_until(
                 };
                 match message {
                     Message::Text(text) => {
-                        if text.len()>INPUT_LIMIT {break "oversized_input";}
-                        if control.handle(text.as_str()){continue;}
-                        let Ok(message) = serde_json::from_str::<ClientInput>(text.as_str()) else {
-                            break "invalid_json";
+                        let message = if text.len() > 512 {
+                            let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || {
+                                serde_json::from_str::<OverlaySnapshot>(text.as_str())
+                            }).await else { break "invalid_snapshot"; };
+                            ClientInput::Snapshot(snapshot)
+                        } else {
+                            if control.handle(text.as_str()){continue;}
+                            let Ok(message) = serde_json::from_str::<ClientInput>(text.as_str()) else {
+                                break "invalid_json";
+                            };
+                            message
                         };
                         let accepted = match message {
                             ClientInput::Sample(sample) => queue_sample_counted(&input, sample, display, &mut queue_drops).await,
