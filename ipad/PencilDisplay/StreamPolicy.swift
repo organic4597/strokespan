@@ -33,12 +33,55 @@ struct PenSample: Encodable {
     }
 }
 
-/// Keeps ordinary pen input from drawing on the PC. Only an explicitly
-/// activated writing mode may emit live overlay strokes.
-struct WritingModePolicy {
-    var active = false
-    var acceptsPenInput: Bool { active }
-    var overlay: PenSample.OverlayCommand? { active ? .stroke : nil }
+/// PencilKit owns Write contacts. Only the live desktop accepts routed input.
+enum DesktopInput {
+    static func enabled(writing: Bool, connected: Bool) -> Bool {
+        connected && !writing
+    }
+}
+
+/// Mouse mode only. Keep small Pencil movements from turning a button tap
+/// into a selection or drag, especially on a high-resolution desktop.
+struct PencilMouse {
+    private var pending: PenSample?
+    private var dragging: PenSample?
+
+    mutating func begin(_ point: PenSample) {
+        pending = point
+    }
+
+    mutating func hold() -> PenSample? {
+        guard let start = pending else { return nil }
+        pending = nil
+        dragging = start
+        return start
+    }
+
+    mutating func update(_ point: PenSample, width: Double, height: Double) -> [PenSample] {
+        var output = [PenSample]()
+        if var start = pending {
+            let distance = hypot((point.x - start.x) * width, (point.y - start.y) * height)
+            if distance < 4 {
+                guard point.phase == .up else { return [] }
+                pending = nil
+                start.click = .left
+                return [start]
+            }
+            if let down = hold() { output.append(down) }
+        }
+        guard dragging != nil else { return [] }
+        dragging = point.phase == .up ? nil : point
+        output.append(point)
+        return output
+    }
+
+    mutating func cancel() -> PenSample? {
+        pending = nil
+        guard var last = dragging else { return nil }
+        dragging = nil
+        last.phase = .up
+        return last
+    }
 }
 
 struct PenQueue {

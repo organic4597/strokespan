@@ -15,9 +15,8 @@ extension LatestFrameDecoder where Output == UIImage? {
 
 /// Which input the screen accepts.
 ///
-/// The two modes exist because one surface cannot serve both jobs: a pen that
-/// draws cannot also press buttons, and a finger that presses buttons cannot
-/// stay out of the way of a resting palm.
+/// Smart follows the host app. Pen and Mouse explicitly choose how to
+/// interpret Apple Pencil contacts regardless of the foreground app.
 enum InputMode: String, CaseIterable, Identifiable {
     case smart
     case pen
@@ -45,15 +44,15 @@ enum InputMode: String, CaseIterable, Identifiable {
         switch self {
         case .smart: "Smart: Mouse in browsers/apps, Pen in drawing apps. 2-finger drag scrolls."
         case .pen: "Pen draws with pressure. 2-finger drag scrolls; palm ignored."
-        case .tap: "Mouse: drag selects text, 1-tap clicks, 2-finger drag scrolls."
+        case .tap: "Mouse: tap or drag with Pencil or finger. Two fingers scroll."
         }
     }
 
     var nextMode: InputMode {
         switch self {
-        case .smart: .pen
+        case .smart: .tap
         case .pen: .tap
-        case .tap: .smart
+        case .tap: .pen
         }
     }
 }

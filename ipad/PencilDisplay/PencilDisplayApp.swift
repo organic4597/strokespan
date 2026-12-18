@@ -21,7 +21,7 @@ private struct DisplayScreen: View {
     @State private var showSettings = false
     @State private var isSignUpMode = false
     @State private var useUSBWithoutAccount = false
-    @AppStorage("inputMode") private var mode: InputMode = .smart
+    @AppStorage("inputMode") private var mode: InputMode = .tap
     @AppStorage("annotationMirrorToPC") private var mirrorAnnotations = false
     @State private var erasing = false
     @State private var writingMode = false
@@ -1071,6 +1071,9 @@ private struct SettingsSheet: View {
                             Text(item.title).tag(item)
                         }
                     }
+                    Text(mode.summary).font(.footnote)
+                    Text("Write uses the live palette. Turn it off to control the PC. Double-tap Apple Pencil to switch between Mouse and Pen.")
+                        .font(.footnote)
                     Toggle("Natural 2-Finger Scroll", isOn: $settings.naturalScroll)
                 }
 

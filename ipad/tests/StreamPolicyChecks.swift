@@ -34,17 +34,40 @@ struct StreamPolicyChecks {
         precondition(queue.enqueue(wheel) && queue.enqueue(wheel))
         precondition(queue.pop()?.scroll_y == 18 && queue.pop() == nil)
 
-        var policy = WritingModePolicy()
-        precondition(!policy.acceptsPenInput && policy.overlay == nil)
-        policy.active = true
-        precondition(policy.acceptsPenInput && policy.overlay == .stroke)
-        policy.active = false
-        precondition(!policy.acceptsPenInput && policy.overlay == nil)
+        precondition(DesktopInput.enabled(writing: false, connected: true))
+        precondition(!DesktopInput.enabled(writing: true, connected: true))
+        precondition(!DesktopInput.enabled(writing: false, connected: false))
+        precondition(!DesktopInput.enabled(writing: true, connected: false))
+        var mouse = PencilMouse()
+        let start = sample(0, .down, .drag)
+        mouse.begin(start)
+        precondition(mouse.update(sample(0.002, .move, .drag), width: 1000, height: 600).isEmpty)
+        let tap = mouse.update(sample(0.001, .up, .drag), width: 1000, height: 600)
+        precondition(tap.count == 1 && tap[0].click == .left && tap[0].phase == .down && tap[0].x == 0)
+        precondition(mouse.cancel() == nil && mouse.hold() == nil)
+        mouse.begin(start)
+        precondition(mouse.cancel() == nil)
+        precondition(mouse.update(sample(0, .up, .drag), width: 1000, height: 600).isEmpty)
+        mouse.begin(start)
+        let drag = mouse.update(sample(0.01, .move, .drag), width: 1000, height: 600)
+        precondition(drag.map(\.phase) == [.down, .move] && drag.allSatisfy { $0.click == .drag })
+        precondition(mouse.hold() == nil)
+        let release = mouse.cancel()
+        precondition(release?.phase == .up && release?.x == 0.01 && mouse.cancel() == nil)
+        mouse.begin(start)
+        precondition(mouse.hold()?.phase == .down)
+        let end = mouse.update(sample(0, .up, .drag), width: 1000, height: 600)
+        precondition(end.count == 1 && end[0].phase == .up && end[0].click == .drag)
+        mouse.begin(start)
+        let fast = mouse.update(sample(0.1, .up, .drag), width: 1000, height: 600)
+        precondition(fast.map(\.phase) == [.down, .up] && mouse.cancel() == nil)
 
         func encoded(_ sample: PenSample) -> [String: Any] {
             let data = try! JSONEncoder().encode(sample)
             return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
         }
+        precondition(encoded(tap[0])["click"] as? String == "left")
+        precondition(encoded(tap[0])["overlay"] == nil)
         precondition(encoded(sample(0.5, .down))["overlay"] == nil)
         let style = PenSample.InkStyle(color: 0xFF0000, width: 0.01, opacity: 1, tool: .marker)
         let overlay = PenSample(phase: .down, x: 0.5, y: 0.5, pressure: 0.5,
