@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
@@ -228,7 +228,8 @@ async fn run(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let mut drops = 0;
-    let (audio_tx, mut audio_rx) = mpsc::channel(16);
+    let (audio_tx, mut audio_rx) = broadcast::channel(16);
+    let mut skipped_audio = 0;
     let _audio_guard = if backend.audio_enabled() {
         crate::audio::spawn_loopback_capture(audio_tx)
     } else {
@@ -261,7 +262,7 @@ async fn run(
                 let mut video = None;
                 let message = tokio::select! {
                     biased;
-                    Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
+                    Some(audio_pkt) = crate::audio::next_audio(&mut audio_rx, &mut skipped_audio) => Message::Binary(audio_pkt),
                     Some(packet)=compressed.recv()=>{
                         video = progress.classify(&packet);
                         Message::Binary(packet)

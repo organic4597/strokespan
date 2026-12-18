@@ -1,7 +1,25 @@
 //! Low-latency PC-to-iPad audio mirroring packets (`AUD1`) and Windows WASAPI loopback capture.
 
 use axum::body::Bytes;
-use tokio::sync::mpsc;
+use tokio::sync::broadcast;
+
+// A lagging receiver resumes at the newest four 20 ms packets.
+pub(crate) fn wifi_audio() -> (broadcast::Sender<Bytes>, broadcast::Receiver<Bytes>) {
+    broadcast::channel(4)
+}
+
+pub(crate) async fn next_audio(
+    rx: &mut broadcast::Receiver<Bytes>,
+    skipped: &mut u64,
+) -> Option<Bytes> {
+    loop {
+        match rx.recv().await {
+            Ok(packet) => return Some(packet),
+            Err(broadcast::error::RecvError::Lagged(n)) => *skipped += n,
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
 
 /// 4-byte magic prefix distinguishing audio PCM packets from JPEG frames (`0xFF 0xD8`).
 pub const AUDIO_MAGIC: &[u8; 4] = b"AUD1";
@@ -57,7 +75,7 @@ impl Drop for AudioCaptureGuard {
 /// Spawns Windows WASAPI loopback capture on a dedicated OS thread (`cpal::Stream` is `!Send`).
 /// Returns `None` gracefully if no audio device is available (e.g. headless CI).
 #[cfg(windows)]
-pub fn spawn_loopback_capture(tx: mpsc::Sender<Bytes>) -> Option<AudioCaptureGuard> {
+pub fn spawn_loopback_capture(tx: broadcast::Sender<Bytes>) -> Option<AudioCaptureGuard> {
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     std::thread::Builder::new()
         .name("strokespan-audio-loopback".into())
@@ -71,7 +89,7 @@ pub fn spawn_loopback_capture(tx: mpsc::Sender<Bytes>) -> Option<AudioCaptureGua
 }
 
 #[cfg(windows)]
-fn run_wasapi_loopback(tx: mpsc::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiver<()>) {
+fn run_wasapi_loopback(tx: broadcast::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiver<()>) {
     use cpal::SampleFormat;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -114,7 +132,7 @@ fn run_wasapi_loopback(tx: mpsc::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiv
                             }
                             if silent_chunks <= 25 {
                                 let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
-                                let _ = tx.try_send(pkt);
+                                let _ = tx.send(pkt);
                             }
                             acc.clear();
                         }
@@ -141,7 +159,7 @@ fn run_wasapi_loopback(tx: mpsc::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiv
                             }
                             if silent_chunks <= 25 {
                                 let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
-                                let _ = tx.try_send(pkt);
+                                let _ = tx.send(pkt);
                             }
                             acc.clear();
                         }
@@ -160,7 +178,7 @@ fn run_wasapi_loopback(tx: mpsc::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiv
                         acc.push((i32::from(s) - 32768) as i16);
                         if acc.len() >= chunk_samples {
                             let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
-                            let _ = tx.try_send(pkt);
+                            let _ = tx.send(pkt);
                             acc.clear();
                         }
                     }
@@ -181,7 +199,7 @@ fn run_wasapi_loopback(tx: mpsc::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiv
 }
 
 #[cfg(not(windows))]
-pub fn spawn_loopback_capture(_tx: mpsc::Sender<Bytes>) -> Option<AudioCaptureGuard> {
+pub fn spawn_loopback_capture(_tx: broadcast::Sender<Bytes>) -> Option<AudioCaptureGuard> {
     None
 }
 

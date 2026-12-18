@@ -49,9 +49,12 @@ impl Encoder for Native {
         if reduction == self.reduction {
             return Ok(());
         }
-        self.reduction = reduction;
         let bitrate = super::congested_bitrate(self.base_bitrate, reduction);
-        let _ = unsafe { ss_set_bitrate(self.ctx.as_ptr(), bitrate) };
+        ensure!(
+            unsafe { ss_set_bitrate(self.ctx.as_ptr(), bitrate) } == 0,
+            "encoder rejected bitrate"
+        );
+        self.reduction = reduction;
         Ok(())
     }
 }

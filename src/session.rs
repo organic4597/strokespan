@@ -654,7 +654,10 @@ async fn stream_until(
     }
     let _ = config.connected.send(true);
     let _connected_guard = ConnectionGuard(Arc::clone(&config.connected));
-    let (audio_tx, mut audio_rx) = mpsc::channel(16);
+    let (audio_tx, mut audio_rx) = crate::audio::wifi_audio();
+    let mut skipped_audio = 0;
+    let mut slow_writes = 0u64;
+    let mut peak_video_queue = 0;
     let _audio_guard = if config.backend.audio_enabled() {
         crate::audio::spawn_loopback_capture(audio_tx)
     } else {
@@ -702,8 +705,9 @@ async fn stream_until(
                 let mut video = None;
                 let msg = tokio::select! {
                     biased;
-                    Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
+                    Some(audio_pkt) = crate::audio::next_audio(&mut audio_rx, &mut skipped_audio) => Message::Binary(audio_pkt),
                     Some(packet)=compressed.recv()=>{
+                        peak_video_queue = peak_video_queue.max(compressed.len()+1);
                         video = progress.classify(&packet);
                         Message::Binary(packet)
                     },
@@ -722,7 +726,9 @@ async fn stream_until(
                 let before = Instant::now();
                 match timeout(write_timeout, writer.send(msg)).await {
                     Ok(Ok(())) => {
-                        if video.is_some() { budget.record_wifi(before.elapsed()); }
+                        let elapsed = before.elapsed();
+                        if elapsed > Duration::from_millis(25) { slow_writes += 1; }
+                        if video.is_some() || elapsed > Duration::from_millis(25) { budget.record_wifi(elapsed); }
                         progress.written(video, config.backend.as_ref());
                     },
                     Ok(Err(_)) => break "write_error",
@@ -776,7 +782,7 @@ async fn stream_until(
     }
     log_worker("Desktop capture", capture.await);
     eprintln!(
-        "session closed reason={reason} duration_ms={} queue_drops={queue_drops}",
+        "session closed reason={reason} duration_ms={} queue_drops={queue_drops} audio_skipped={skipped_audio} slow_writes={slow_writes} peak_video_queue={peak_video_queue}",
         started.elapsed().as_millis()
     );
 }

@@ -146,7 +146,14 @@ impl Control {
         let mut waiting = true;
         let mut requested = start;
         let mut last_reduction = u8::MAX;
+        let mut bitrate_failed = false;
+        let mut last_forced = None::<Instant>;
         while !tx.is_closed() && !self.fallback.load(Ordering::Acquire) {
+            // This is the only producer. Waiting before capture preserves the reference chain.
+            if tx.capacity() == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
             if self.request.swap(false, Ordering::AcqRel) && !waiting {
                 waiting = true;
                 requested = Instant::now();
@@ -157,13 +164,25 @@ impl Control {
             );
             let level = reduction.load(Ordering::Relaxed);
             if level != last_reduction {
-                let _ = encoder.set_congestion(level);
+                bitrate_failed = encoder.set_congestion(level).is_err();
+                if bitrate_failed {
+                    eprintln!(
+                        "video: bitrate change rejected; limiting capture rate (level={level})"
+                    );
+                }
                 last_reduction = level;
             }
             if level > 0 && !waiting {
-                std::thread::sleep(interval * u32::from(level) / 20);
+                let delay = if bitrate_failed { 20 } else { level };
+                std::thread::sleep(interval * u32::from(delay) / 20);
             }
-            let Some(bytes) = encoder.next(waiting)? else {
+            // Keep polling asynchronous encoders while a requested IDR is in flight.
+            let force =
+                waiting && last_forced.is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
+            if force {
+                last_forced = Some(Instant::now());
+            }
+            let Some(bytes) = encoder.next(force)? else {
                 continue;
             };
             let frame = packet(codec, seq, start.elapsed().as_micros() as u64, &bytes)?;
@@ -214,3 +233,55 @@ pub use native::open;
 
 #[cfg(target_os = "macos")]
 pub(crate) use native::open_selected;
+
+#[cfg(test)]
+#[test]
+fn stalled_writer_does_not_reencode_or_flush_old_audio() {
+    struct Screen(usize);
+    impl Encoder for Screen {
+        fn next(&mut self, force: bool) -> Result<Option<Vec<u8>>> {
+            self.0 += 1;
+            ensure!(self.0 == 1, "encoded while blocked");
+            assert!(force);
+            Ok(Some(vec![
+                0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0x80,
+            ]))
+        }
+    }
+    let (tx, mut rx) = mpsc::channel::<Bytes>(2);
+    let (audio, mut packets) = crate::audio::wifi_audio();
+    let writer = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while rx.len() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::yield_now();
+        }
+        for n in 0..16 {
+            audio.send(Bytes::from(vec![n])).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        rx.close();
+        assert_eq!(rx.blocking_recv().unwrap(), Bytes::from_static(b"VSELh264"));
+        assert!(rx.blocking_recv().unwrap().starts_with(b"VID1"));
+        let mut skipped = 0;
+        let packet = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::audio::next_audio(&mut packets, &mut skipped))
+            .unwrap();
+        assert_eq!(skipped, 12);
+        packet[0]
+    });
+    let mut screen = Screen(0);
+    let result = Control::default().stream(
+        &mut screen,
+        Codec::H264,
+        &tx,
+        Arc::new(AtomicU8::new(0)),
+        Duration::from_millis(16),
+    );
+    drop(tx);
+    let oldest = writer.join().unwrap();
+    result.unwrap();
+    assert_eq!(oldest, 12);
+}
