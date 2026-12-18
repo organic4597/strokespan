@@ -85,6 +85,7 @@ struct Encoder {
     WCHAR adapter_name[128] = L"(unknown)";
     WCHAR mft_name[256] = L"(unknown)";
     bool has_frame = false;
+    bool pending_idr = false;
     bool low_latency_ok = false;
     UINT64 index = 0;
     Clock::time_point start = Clock::now(), next = start;
@@ -428,6 +429,8 @@ struct Encoder {
     }
 
     int poll(bool force, const BYTE **out) {
+        // Output events may return before the transform accepts the next input.
+        pending_idr |= force;
         for (int i = 0; i < 16; i++) {
             ComPtr<IMFMediaEvent> event;
             HRESULT hr = events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
@@ -443,8 +446,10 @@ struct Encoder {
             if (kind == MEError) check("MEError", E_FAIL);
         }
         if (need && Clock::now() >= next) {
-            if (capture(force)) feed(force);
-            else Sleep(1);
+            if (capture(pending_idr)) {
+                feed(pending_idr);
+                pending_idr = false;
+            } else Sleep(1);
         } else {
             Sleep(1);
         }

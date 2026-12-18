@@ -76,6 +76,11 @@ final class AudioMirrorPlayer {
     private var isMuted = false
     private var volume: Float = 1.0
     private var audioQueue = AudioQueuePolicy()
+    private var wifiSession: UUID?
+
+    func beginWiFi(_ id: UUID) {
+        queue.async { self.wifiSession = id }
+    }
 
     static func isAudioPacket(_ data: Data) -> Bool {
         data.count >= 12
@@ -98,10 +103,10 @@ final class AudioMirrorPlayer {
         }
     }
 
-    func enqueue(packet: Data) {
+    func enqueue(packet: Data, session: UUID? = nil) {
         guard Self.isAudioPacket(packet) else { return }
         queue.async {
-            guard self.isEnabled else { return }
+            guard self.isEnabled, session == nil || session == self.wifiSession else { return }
             let sampleRate = Double(
                 UInt32(packet[4])
                     | (UInt32(packet[5]) << 8)
@@ -160,6 +165,7 @@ final class AudioMirrorPlayer {
 
     func stop() {
         queue.async {
+            self.wifiSession = nil
             self.audioQueue.reset()
             self.playerNode.stop()
             if self.engine.isRunning {

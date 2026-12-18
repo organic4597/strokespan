@@ -89,7 +89,6 @@ final class DisplayConnection: ObservableObject {
     private var sendTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var pending = PenQueue()
-    private var decoder: StreamDecoder?
     private var fpsFrameCount = 0
     private var fpsWindowStart: TimeInterval = 0
     private var retryPolicy = RetryPolicy()
@@ -193,7 +192,9 @@ final class DisplayConnection: ObservableObject {
                     let data: Data
                     switch item {
                     case .sample(let sample): data = try encoder.encode(sample)
-                    case .snapshot(let snapshot): data = try encoder.encode(snapshot)
+                    case .snapshot(let snapshot):
+                        data = try await snapshot.encoded()
+                        guard !Task.isCancelled, self.socket === socket else { return }
                     }
                     try await socket.send(.string(String(decoding: data, as: UTF8.self)))
                 }
@@ -231,7 +232,7 @@ final class DisplayConnection: ObservableObject {
         self.session = session
         self.socket = socket
         status = .connecting
-        decoder = StreamDecoder(control: { [weak self] command in
+        let decoder = StreamDecoder(control: { [weak self] command in
             guard self?.socket === socket else { return }
             socket.send(.string(command)) { _ in }
         }) { [weak self] image, ms in
@@ -254,40 +255,24 @@ final class DisplayConnection: ObservableObject {
         }
         socket.resume()
 
-        receiveTask = Task { [weak self] in
+        let playback = UUID()
+        AudioMirrorPlayer.shared.beginWiFi(playback)
+        receiveTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 while !Task.isCancelled {
                     let message = try await socket.receive()
-                    guard let self, self.socket === socket else { return }
-                    guard case let .data(data) = message else {
-                        self.fail("The PC sent an image this iPad cannot read.")
-                        return
+                    guard !Task.isCancelled else { return }
+                    guard case let .data(data) = message else { throw URLError(.cannotDecodeContentData) }
+                    if data.count == 4 && (data == Data("POK1".utf8) || data == Data("MOK1".utf8)) {
+                        await self?.acknowledge(data, on: socket, micID: micID)
+                    } else if AudioMirrorPlayer.isAudioPacket(data) {
+                        AudioMirrorPlayer.shared.enqueue(packet: data, session: playback)
+                    } else {
+                        decoder.submit(data)
                     }
-                    if data == Data("POK1".utf8) { self.virtualPen = true; continue }
-                    if data == Data("MOK1".utf8) {
-                        guard !self.microphone.available else { continue }
-                        self.microphone.connect(micID) { [weak self] packet, done in
-                            guard self?.socket === socket else { done(); return }
-                            socket.send(.data(packet)) { _ in done() }
-                        }
-                        continue
-                    }
-                    if AudioMirrorPlayer.isAudioPacket(data) {
-                        AudioMirrorPlayer.shared.enqueue(packet: data)
-                        continue
-                    }
-                    self.decoder?.submit(data)
                 }
             } catch {
-                guard let self, self.socket === socket else { return }
-                if (error as NSError).code == NSURLErrorServerCertificateUntrusted {
-                    self.fail(
-                        "The PC's certificate changed. Copy a new pairing link from the PC.",
-                        retry: false
-                    )
-                } else {
-                    self.fail("The connection to the PC dropped.")
-                }
+                await self?.receiveFailed(error, on: socket)
             }
         }
         heartbeatTask = Task { [weak self] in
@@ -320,6 +305,28 @@ final class DisplayConnection: ObservableObject {
         }
     }
 
+    private func acknowledge(_ data: Data, on socket: URLSessionWebSocketTask, micID: String) {
+        guard self.socket === socket else { return }
+        if data == Data("POK1".utf8) { virtualPen = true; return }
+        guard !microphone.available else { return }
+        microphone.connect(micID) { [weak self] packet, done in
+            guard self?.socket === socket else { done(); return }
+            socket.send(.data(packet)) { _ in done() }
+        }
+    }
+
+    private func receiveFailed(_ error: Error, on socket: URLSessionWebSocketTask) {
+        guard self.socket === socket else { return }
+        switch (error as NSError).code {
+        case NSURLErrorServerCertificateUntrusted:
+            fail("The PC's certificate changed. Copy a new pairing link from the PC.", retry: false)
+        case NSURLErrorCannotDecodeContentData:
+            fail("The PC sent an image this iPad cannot read.")
+        default:
+            fail("The connection to the PC dropped.")
+        }
+    }
+
     private func recordFrameFPS() {
         let now = ProcessInfo.processInfo.systemUptime
         if fpsWindowStart == 0 {
@@ -349,7 +356,6 @@ final class DisplayConnection: ObservableObject {
         sendTask = nil
         socket = nil
         session = nil
-        decoder = nil
         decodeLatencyMS = nil
         rttMS = nil
         pending = PenQueue()

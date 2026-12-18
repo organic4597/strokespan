@@ -382,10 +382,20 @@ final class USBConnection: ObservableObject {
             guard let encoded = try? JSONEncoder().encode(sample) else { connection.cancel(); return }
             data = encoded
         case .snapshot(let snapshot):
-            guard let encoded = try? JSONEncoder().encode(snapshot) else { connection.cancel(); return }
-            data = encoded
+            writing = true
+            Task { [weak self] in
+                let encoded = try? await snapshot.encoded()
+                guard let self, self.peer === connection else { return }
+                guard let encoded else { connection.cancel(); return }
+                self.writePending(encoded, on: connection)
+            }
+            return
         }
         writing = true
+        writePending(data, on: connection)
+    }
+
+    private func writePending(_ data: Data, on connection: NWConnection) {
         write(data, on: connection) { [weak self] error in
             Task { @MainActor in
                 guard let self, self.peer === connection else { return }

@@ -73,7 +73,10 @@ struct StreamPolicyChecks {
         precondition(replaced.strokes.count == 1 && replaced.strokes[0].points.count == 6)
         precondition(replaced.strokes[0].style?.stroke_id == 7)
         precondition(superseded.popOutgoing() == nil)
-        let snapshotData = try! JSONEncoder().encode(snapshot)
+        let large = OverlaySnapshot(strokes: [.init(style: snapshotStyle, points: Array(repeating: 32768, count: 65_537 * 3))])
+        let largeData = try! await large.encoded()
+        precondition(largeData.count > 1932 && largeData.count < 8 * 1024 * 1024)
+        let snapshotData = try! await snapshot.encoded()
         let encodedSnapshot = try! JSONSerialization.jsonObject(with: snapshotData) as! [String: Any]
         precondition(encodedSnapshot["overlay"] as? String == "replace")
         let encodedStrokes = encodedSnapshot["strokes"] as? [[String: Any]]
@@ -154,6 +157,12 @@ struct StreamPolicyChecks {
         precondition(audio.count == 0 && !audio.shouldStart)
         for _ in 0..<3 { precondition(audio.enqueue() && !audio.shouldStart) }
         precondition(audio.enqueue() && audio.shouldStart)
+        for _ in 0..<100 {
+            audio.completed(generation: first)
+            precondition(audio.enqueue())
+        }
+        audio.completed(generation: first)
+        precondition(audio.shouldStart)
         audio.reset()
         let current = audio.generation
         precondition(current != first && audio.count == 0)

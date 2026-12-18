@@ -65,7 +65,17 @@ impl PenSink for RecordingPenSink {
     }
 }
 
+#[derive(Clone, Default)]
+struct RecordingOverlay(Arc<Mutex<usize>>);
+impl pencil_display::session::OverlaySink for RecordingOverlay {
+    fn replace(&mut self, snapshot: &pencil_display::protocol::OverlaySnapshot) -> Result<()> {
+        *self.0.lock().unwrap() = snapshot.strokes.iter().map(|s| s.points.len() / 3).sum();
+        Ok(())
+    }
+}
+
 struct TestBackend {
+    overlay: RecordingOverlay,
     fail_at: &'static [usize],
     events: Arc<Mutex<Vec<PixelPen>>>,
     notify: Arc<Notify>,
@@ -74,6 +84,7 @@ struct TestBackend {
 impl TestBackend {
     fn new() -> Self {
         Self {
+            overlay: RecordingOverlay::default(),
             fail_at: &[],
             events: Arc::new(Mutex::new(Vec::new())),
             notify: Arc::new(Notify::new()),
@@ -103,6 +114,12 @@ impl pencil_display::video::Encoder for StaticScreen {
     }
 }
 impl SessionBackend for TestBackend {
+    fn open_overlay(
+        &self,
+        _: DisplayRect,
+    ) -> Result<Box<dyn pencil_display::session::OverlaySink>> {
+        Ok(Box::new(self.overlay.clone()))
+    }
     fn open_video(
         &self,
         _: DisplayRect,
@@ -776,11 +793,16 @@ async fn wifi_mic_allows_large_replacement_before_desktop_input() {
         .unwrap();
     socket
         .send(WsMessage::Text(
-            r#"{"phase":"down","x":0.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#.into(),
+            r#"{"phase":"up","click":"left","x":0.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#
+                .into(),
         ))
         .await
         .unwrap();
-    assert_eq!(server.wait_for_pen_events(1).await[0].phase, PenPhase::Down);
+    assert_eq!(
+        server.wait_for_pen_events(1).await[0].click,
+        Some(pencil_display::protocol::ClickButton::Left)
+    );
+    assert_eq!(*server.backend.overlay.0.lock().unwrap(), 65_537);
     socket.close(None).await.unwrap();
     server.shutdown().await;
 }

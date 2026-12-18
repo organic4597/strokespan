@@ -19,12 +19,13 @@ Windows는 DPAPI를 사용합니다. macOS는 Keychain의 키로 로컬 파일�
 
 - **하드웨어 코덱 (`VID1`)**: 호스트와 iPad가 HEVC를 우선 협상하고 미지원 환경은 H.264/JPEG로 대체합니다. 하드웨어 스트림은 `VSEL` + 17B `VID1` 헤더 + Annex-B로 전송합니다. 프레임 손실 시 `video:idr`로 키프레임을 복구하고, 디코더/인코더 실패 또는 `STROKESPAN_DISABLE_HW_VIDEO=1` 시 DXGI + 4스레드 병렬 JPEG로 자동 폴백합니다.
 - **적응형 전송**: 쓰기가 연속 지연되면 하드웨어 비트레이트를 100%에서 60%까지, 프레임률을 최대 절반까지 낮춥니다. JPEG 경로는 품질과 프레임률을 낮췄다가 여유가 생기면 복구합니다.
+- **Wi-Fi 혼잡 진단**: 종료 로그의 `audio_skipped`는 밀려서 건너뛴 음성 패킷 수, `slow_writes`는 25ms를 넘긴 쓰기 횟수, `peak_video_queue`는 꺼내는 시점에 관찰한 최대 영상 대기 개수입니다. Wi-Fi는 최신 음성 4개(약 80ms)를 유지하며 이 수치는 전송·재생 시간을 포함하지 않습니다.
 - **양방향 오디오**: PC→iPad(`AUD1`)는 Windows WASAPI Loopback으로 전송합니다. iPad→PC(`MIC1`, 48kHz mono PCM16 20ms = 1932B)는 호스트가 VB-CABLE(`CABLE Input`)을 감지해 `MOK1`을 보냈을 때만 활성화되며, 기본 출력 장치와 충돌할 경우 에코 방지를 위해 자동 차단합니다.
 - **입력과 주석**: 일반 모드에서는 Apple Pencil 샘플과 wet ink를 만들지 않으며 손가락 마우스·스크롤만 PC로 보냅니다. 툴바의 **Write** 필기 모드(기본 꺼짐)를 켜면 펜 샘플이 `overlay: "stroke"`로 전송되고, iPad는 로컬 잉크를 유지합니다. 혼잡 시 이동 샘플 일부를 생략할 수 있습니다. iPad의 PencilKit 주석은 고정된 화면 위에 로컬로 표시됩니다.
 
 ## 필기 모드와 PC 오버레이
 
-`PenSample`의 선택 필드 `overlay`가 `stroke`/`clear`/`hide` 명령을 전달하고, 선택 필드 `style`이 `0xRRGGBB` 색상·모니터 폭 기준 정규화 굵기·불투명도·도구(`pen`/`pencil`/`marker`)를 전달합니다. 호스트는 이 샘플을 운영체제 펜·마우스 입력으로 주입하지 않고 선택한 모니터를 덮는 별도 오버레이로 보냅니다. Windows는 Win32 레이어드·최상위·클릭 통과·캡처 제외 창을, macOS GUI는 AppKit 투명 창(`sharingType = .none`)을 사용합니다. 오버레이 명령이 도착하면 캡처 유휴 상태도 깨어납니다. iPad의 Write 모드는 PencilKit 캔버스와 기존 `PKToolPicker`를 사용해 펜·연필·마커·색상·굵기·지우개를 지원합니다. 지우개·올가미·실행 취소처럼 기존 획을 바꾸는 동작은 `clear` 뒤 남은 획을 다시 보내 오버레이를 맞춥니다. iPad는 필기 모드를 끄거나 연결 화면을 벗어날 때 `clear`를 보내고, 세션이 종료되면 호스트가 오버레이를 정리합니다. macOS CLI 호스트의 오버레이는 현재 no-op입니다.
+`PenSample`의 선택 필드 `overlay`가 `stroke`/`clear`/`hide` 명령을 전달하고, 선택 필드 `style`이 `0xRRGGBB` 색상·모니터 폭 기준 정규화 굵기·불투명도·도구(`pen`/`pencil`/`marker`)를 전달합니다. 호스트는 이 샘플을 운영체제 펜·마우스 입력으로 주입하지 않고 선택한 모니터를 덮는 별도 오버레이로 보냅니다. Windows는 Win32 레이어드·최상위·클릭 통과·캡처 제외 창을, macOS GUI는 AppKit 투명 창(`sharingType = .none`)을 사용합니다. 오버레이 명령이 도착하면 캡처 유휴 상태도 깨어납니다. iPad의 Write 모드는 PencilKit 캔버스와 기존 `PKToolPicker`를 사용해 펜·연필·마커·색상·굵기·지우개를 지원합니다. 지우개·올가미·실행 취소처럼 기존 획을 바꾸는 동작은 `overlay: "replace"`로 남은 획의 x·y·필압을 UInt16 배열로 한 번에 전송해(최대 8 MiB) 오버레이를 맞춥니다. iPad는 필기 모드를 끄거나 연결 화면을 벗어날 때 `clear`를 보내고, 세션이 종료되면 호스트가 오버레이를 정리합니다. macOS CLI 호스트의 오버레이는 현재 no-op입니다.
 
 ## 주석 PC 미러링
 

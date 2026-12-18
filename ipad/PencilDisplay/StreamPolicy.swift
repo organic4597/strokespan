@@ -46,6 +46,10 @@ struct OverlaySnapshot: Encodable {
 
     let overlay = "replace"
     let strokes: [Stroke]
+
+    func encoded() async throws -> Data {
+        try await Task.detached(priority: .userInitiated) { try JSONEncoder().encode(self) }.value
+    }
 }
 
 /// PencilKit owns Write contacts. Only the live desktop accepts routed input.
@@ -248,6 +252,7 @@ struct AudioQueuePolicy {
     private(set) var generation: UInt64 = 0
     private(set) var count = 0
     private var startThreshold = 3
+    private var stablePackets = 0
 
     var shouldStart: Bool { count >= startThreshold }
 
@@ -260,12 +265,19 @@ struct AudioQueuePolicy {
     mutating func completed(generation: UInt64) {
         guard generation == self.generation, count > 0 else { return }
         count -= 1
-        if count == 0 { startThreshold = 4 }
+        if count == 0 {
+            startThreshold = stablePackets >= 100 ? 3 : 4
+            stablePackets = 0
+        } else {
+            stablePackets = min(100, stablePackets + 1)
+            if stablePackets == 100 { startThreshold = 3 }
+        }
     }
 
     mutating func reset() {
         generation &+= 1
         count = 0
+        stablePackets = 0
         startThreshold = 3
     }
 }

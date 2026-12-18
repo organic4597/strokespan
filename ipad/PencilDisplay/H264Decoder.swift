@@ -152,7 +152,7 @@ final class H264Decoder {
     }
 }
 
-@MainActor
+// Each connection owns one decoder and calls submit serially from its receive loop.
 final class StreamDecoder {
     private var hardware: H264Decoder?
     private var jpeg: LatestFrameDecoder<UIImage?>?
@@ -170,7 +170,7 @@ final class StreamDecoder {
         if !selected, jpeg == nil, data.count == 8, data.starts(with: "VSEL".utf8),
            let codec = VideoCodec(rawValue: String(decoding: data.suffix(4), as: UTF8.self)) {
             selected = true
-            guard H264Decoder.codecs.contains(codec.rawValue) else { control("video:jpeg"); return }
+            guard H264Decoder.codecs.contains(codec.rawValue) else { Task { @MainActor [control] in control("video:jpeg") }; return }
             hardware = H264Decoder(codec: codec, deliver: { [weak self] image, ms in
                 self?.deliver(image, ms)
             }, control: control)
