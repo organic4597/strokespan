@@ -26,10 +26,12 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::authorization::{DirectVerifier, unix_time};
-use crate::protocol::{DisplayRect, OverlayCommand, PenSample, PixelPen, Stroke};
+use crate::protocol::{
+    ClientInput, DisplayRect, OverlayCommand, OverlaySnapshot, PenSample, PixelPen, Stroke,
+};
 
 pub const SESSION_PATH: &str = "/session";
-const INPUT_LIMIT: usize = 512;
+pub(crate) const INPUT_LIMIT: usize = 8 * 1024 * 1024;
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -64,7 +66,48 @@ pub trait PenSink {
 
 /// Draws live writing-mode strokes on the PC screen itself.
 pub trait OverlaySink {
-    fn stroke(&mut self, sample: PenSample) -> Result<()>;
+    fn stroke(&mut self, sample: PenSample) -> Result<()> {
+        let _ = sample;
+        Ok(())
+    }
+    fn replace(&mut self, snapshot: &OverlaySnapshot) -> Result<()> {
+        self.clear()?;
+        for stroke in &snapshot.strokes {
+            let points: Vec<[f64; 3]> = stroke.normalized_points().collect();
+            let Some(&first) = points.first() else {
+                continue;
+            };
+            let mut emit = |phase, point: [f64; 3]| {
+                self.stroke(PenSample {
+                    phase,
+                    x: point[0],
+                    y: point[1],
+                    pressure: if phase == crate::protocol::PenPhase::Up {
+                        0.0
+                    } else {
+                        point[2]
+                    },
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    click: None,
+                    scroll_y: None,
+                    overlay: Some(OverlayCommand::Stroke),
+                    style: stroke.style,
+                })
+            };
+            emit(crate::protocol::PenPhase::Down, first)?;
+            if points.len() > 2 {
+                for &point in &points[1..points.len() - 1] {
+                    emit(crate::protocol::PenPhase::Move, point)?;
+                }
+            }
+            emit(
+                crate::protocol::PenPhase::Up,
+                *points.last().expect("non-empty stroke"),
+            )?;
+        }
+        Ok(())
+    }
     fn clear(&mut self) -> Result<()> {
         Ok(())
     }
@@ -518,11 +561,16 @@ impl VideoBudget {
     }
 }
 
+pub enum InputEvent {
+    Sample(PenSample),
+    Replace(OverlaySnapshot),
+}
+
 pub(crate) struct Workers {
     pub compressed: mpsc::Receiver<Bytes>,
     pub control: crate::video::Control,
     pub frames: watch::Receiver<Option<Bytes>>,
-    pub input: mpsc::Sender<PenSample>,
+    pub input: mpsc::Sender<InputEvent>,
     pub capture: tokio::task::JoinHandle<Result<()>>,
     pub pen: tokio::task::JoinHandle<Result<()>>,
     pub budget: VideoBudget,
@@ -698,10 +746,14 @@ async fn stream_until(
                     Message::Text(text) => {
                         if text.len()>INPUT_LIMIT {break "oversized_input";}
                         if control.handle(text.as_str()){continue;}
-                        let Ok(sample) = serde_json::from_str::<PenSample>(text.as_str()) else {
+                        let Ok(message) = serde_json::from_str::<ClientInput>(text.as_str()) else {
                             break "invalid_json";
                         };
-                        if !queue_sample_counted(&input, sample, display, &mut queue_drops).await {
+                        let accepted = match message {
+                            ClientInput::Sample(sample) => queue_sample_counted(&input, sample, display, &mut queue_drops).await,
+                            ClientInput::Snapshot(snapshot) => queue_snapshot_counted(&input, snapshot, display).await,
+                        };
+                        if !accepted {
                             break "invalid_or_stalled_input";
                         }
                     }
@@ -1010,7 +1062,7 @@ pub(crate) fn capture_frames(
 }
 
 pub(crate) async fn queue_sample_counted(
-    input: &mpsc::Sender<PenSample>,
+    input: &mpsc::Sender<InputEvent>,
     sample: PenSample,
     display: DisplayRect,
     drops: &mut u64,
@@ -1028,7 +1080,7 @@ pub(crate) async fn queue_sample_counted(
         ) && sample.phase == PenPhase::Move)
             || matches!(sample.click, Some(ClickButton::Scroll)));
     if droppable_motion {
-        return match input.try_send(sample) {
+        return match input.try_send(InputEvent::Sample(sample)) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Closed(_)) => false,
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1038,7 +1090,48 @@ pub(crate) async fn queue_sample_counted(
         };
     }
     matches!(
-        timeout(Duration::from_secs(2), input.send(sample)).await,
+        timeout(
+            Duration::from_secs(2),
+            input.send(InputEvent::Sample(sample))
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+pub(crate) async fn queue_snapshot_counted(
+    input: &mpsc::Sender<InputEvent>,
+    snapshot: OverlaySnapshot,
+    display: DisplayRect,
+) -> bool {
+    if !snapshot.is_valid()
+        || snapshot.strokes.iter().any(|stroke| {
+            stroke.normalized_points().any(|point| {
+                PenSample {
+                    phase: crate::protocol::PenPhase::Move,
+                    x: point[0],
+                    y: point[1],
+                    pressure: point[2],
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    click: None,
+                    scroll_y: None,
+                    overlay: Some(OverlayCommand::Stroke),
+                    style: stroke.style,
+                }
+                .to_pixels(display)
+                .is_none()
+            })
+        })
+    {
+        return false;
+    }
+    matches!(
+        timeout(
+            Duration::from_secs(2),
+            input.send(InputEvent::Replace(snapshot))
+        )
+        .await,
         Ok(Ok(()))
     )
 }
@@ -1072,8 +1165,14 @@ async fn saturated_queue_only_skips_motion() {
         rx.recv()
     );
     assert!(queued);
-    assert_eq!(first.unwrap().phase, PenPhase::Down);
-    assert_eq!(rx.try_recv().unwrap().phase, PenPhase::Up);
+    let Some(InputEvent::Sample(first)) = first else {
+        panic!("missing sample")
+    };
+    assert_eq!(first.phase, PenPhase::Down);
+    let Some(InputEvent::Sample(last)) = rx.try_recv().ok() else {
+        panic!("missing sample")
+    };
+    assert_eq!(last.phase, PenPhase::Up);
 }
 
 #[cfg(test)]
@@ -1104,14 +1203,20 @@ async fn overlay_moves_are_not_dropped_when_queue_is_full() {
     );
     assert!(queued);
     assert_eq!(drops, 0);
-    assert_eq!(first.unwrap().phase, PenPhase::Down);
-    assert_eq!(rx.try_recv().unwrap().phase, PenPhase::Move);
+    let Some(InputEvent::Sample(first)) = first else {
+        panic!("missing sample")
+    };
+    assert_eq!(first.phase, PenPhase::Down);
+    let Some(InputEvent::Sample(last)) = rx.try_recv().ok() else {
+        panic!("missing sample")
+    };
+    assert_eq!(last.phase, PenPhase::Move);
 }
 
 pub fn inject_samples(
     backend: Arc<dyn SessionBackend>,
     display: DisplayRect,
-    events: mpsc::Receiver<PenSample>,
+    events: mpsc::Receiver<InputEvent>,
 ) -> Result<()> {
     inject_with_activity(backend, display, events, watch::channel(Instant::now()).0)
 }
@@ -1119,7 +1224,7 @@ pub fn inject_samples(
 fn inject_with_activity(
     backend: Arc<dyn SessionBackend>,
     display: DisplayRect,
-    mut events: mpsc::Receiver<PenSample>,
+    mut events: mpsc::Receiver<InputEvent>,
     activity: watch::Sender<Instant>,
 ) -> Result<()> {
     use crate::protocol::{ClickButton, PenPhase};
@@ -1137,7 +1242,19 @@ fn inject_with_activity(
     let mut consecutive_errors = 0;
     let mut dropped = 0u64;
     let mut injected = 0u64;
-    while let Some(sample) = events.blocking_recv() {
+    while let Some(event) = events.blocking_recv() {
+        let sample = match event {
+            InputEvent::Replace(snapshot) => {
+                match overlay.replace(&snapshot) {
+                    Ok(()) => {
+                        activity.send_replace(Instant::now());
+                    }
+                    Err(error) => eprintln!("overlay: {error}"),
+                }
+                continue;
+            }
+            InputEvent::Sample(sample) => sample,
+        };
         if let Some(command) = sample.overlay {
             let outcome = match command {
                 OverlayCommand::Stroke => overlay.stroke(sample),
@@ -1227,6 +1344,32 @@ fn unchanged_display_backs_off_without_exceeding_configured_rate() {
 
 #[cfg(test)]
 #[tokio::test]
+async fn atomic_replacement_is_queued_as_one_item() {
+    let display = DisplayRect::new(0, 0, 100, 100).unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let snapshot: OverlaySnapshot = serde_json::from_value(serde_json::json!({
+        "overlay": "replace",
+        "strokes": [{
+            "style": {"color":255,"width":0.01,"opacity":1,"tool":"pen","stroke_id":9},
+            "points": (0..500).flat_map(|i| [(i * 130) as u16, 32768, 32768]).collect::<Vec<_>>()
+        }]
+    }))
+    .unwrap();
+    assert!(snapshot.is_valid());
+    let (queued, event) = tokio::join!(
+        biased;
+        queue_snapshot_counted(&tx, snapshot, display),
+        rx.recv()
+    );
+    assert!(queued);
+    let Some(InputEvent::Replace(received)) = event else {
+        panic!("expected replacement event")
+    };
+    assert_eq!(received.strokes[0].points.len(), 1500);
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn idle_capture_wakes_on_successful_injection() {
     struct Backend;
     impl PenSink for Backend {
@@ -1245,12 +1388,12 @@ async fn idle_capture_wakes_on_successful_injection() {
     let backend: Arc<dyn SessionBackend> = Arc::new(Backend);
     let (activity, mut wake) = watch::channel(Instant::now());
     let (tx, rx) = mpsc::channel(1);
-    tx.try_send(
+    tx.try_send(InputEvent::Sample(
         serde_json::from_str(
             r#"{"phase":"down","x":0.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#,
         )
         .unwrap(),
-    )
+    ))
     .unwrap();
     drop(tx);
     let pen = tokio::task::spawn_blocking(move || {
@@ -1327,7 +1470,8 @@ fn overlay_commands_route_to_the_overlay_without_pen_injection() {
         r#"{"phase":"up","x":0,"y":0,"pressure":0,"tilt_x":0,"tilt_y":0,"overlay":"clear"}"#,
         r#"{"phase":"up","x":0,"y":0,"pressure":0,"tilt_x":0,"tilt_y":0,"overlay":"hide"}"#,
     ] {
-        tx.try_send(serde_json::from_str(input).unwrap()).unwrap();
+        tx.try_send(InputEvent::Sample(serde_json::from_str(input).unwrap()))
+            .unwrap();
     }
     drop(tx);
     let (activity, wake) = watch::channel(Instant::now());

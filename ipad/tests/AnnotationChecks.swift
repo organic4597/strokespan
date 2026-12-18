@@ -90,7 +90,15 @@ struct AnnotationChecks {
             AnnotationMirrorPoint(x: 20, y: 20, force: 1),
         ])
         var live = WritingMirror()
-        let liveStart = live.update(strokes: [liveFirst], canvasWidth: 200, canvasHeight: 100)
+        func samples(_ update: WritingUpdate) -> [PenSample] {
+            guard case .samples(let samples) = update else { fatalError("expected incremental samples") }
+            return samples
+        }
+        func replaced(_ update: WritingUpdate) -> OverlaySnapshot {
+            guard case .snapshot(let snapshot) = update else { fatalError("expected drawing replacement") }
+            return snapshot
+        }
+        let liveStart = samples(live.update(strokes: [liveFirst], canvasWidth: 200, canvasHeight: 100))
         precondition(liveStart.map(\.phase) == [.down, .move])
         var firstStyle = penStyle
         firstStyle.stroke_id = 1
@@ -98,9 +106,9 @@ struct AnnotationChecks {
         let extendedFirst = WritingStroke(id: liveFirst.id, style: penStyle, points: liveFirst.points + [
             AnnotationMirrorPoint(x: 200, y: 100, force: 1),
         ])
-        let liveMove = live.update(strokes: [extendedFirst], canvasWidth: 200, canvasHeight: 100)
+        let liveMove = samples(live.update(strokes: [extendedFirst], canvasWidth: 200, canvasHeight: 100))
         precondition(liveMove.map(\.phase) == [.move] && liveMove[0].x == 1 && liveMove[0].y == 1)
-        let liveAppend = live.update(strokes: [extendedFirst, liveSecond], canvasWidth: 200, canvasHeight: 100)
+        let liveAppend = samples(live.update(strokes: [extendedFirst, liveSecond], canvasWidth: 200, canvasHeight: 100))
         precondition(liveAppend.map(\.phase) == [.up, .down])
         var secondStyle = markerStyle
         secondStyle.stroke_id = 2
@@ -113,19 +121,54 @@ struct AnnotationChecks {
         let corrected = WritingStroke(id: liveSecond.id, style: markerStyle, points: [
             AnnotationMirrorPoint(x: 150, y: 50, force: 1),
         ])
-        let replay = live.update(strokes: [extendedFirst, corrected], canvasWidth: 200, canvasHeight: 100)
-        precondition(replay.first?.overlay == .clear && replay.last?.x == 0.75)
-        precondition(live.update(strokes: [extendedFirst, corrected], canvasWidth: 200, canvasHeight: 100).isEmpty)
+        let replay = replaced(live.update(strokes: [extendedFirst, corrected], canvasWidth: 200, canvasHeight: 100))
+        precondition(replay.overlay == "replace" && replay.strokes.count == 2)
+        precondition(replay.strokes.map(\.points.count) == [9, 3])
+        precondition(Array(replay.strokes[0].points.suffix(3)) == [65535, 65535, 32768])
+        precondition(replay.strokes[1].points == [49151, 32768, 32768])
+        var replayFirst = penStyle
+        replayFirst.stroke_id = 3
+        var replaySecond = markerStyle
+        replaySecond.stroke_id = 4
+        precondition(replay.strokes.compactMap(\.style) == [replayFirst, replaySecond])
+        precondition(samples(live.update(strokes: [extendedFirst, corrected], canvasWidth: 200, canvasHeight: 100)).isEmpty)
 
-        let erased = live.update(strokes: [liveSecond], canvasWidth: 200, canvasHeight: 100)
-        precondition(erased[0].overlay == .clear)
-        precondition(erased.dropFirst().map(\.phase) == [.down, .up])
-        precondition(replay.dropFirst().compactMap { $0.style?.stroke_id } == [3, 3, 3, 3, 4, 4])
-        secondStyle.stroke_id = 5
-        precondition(erased.dropFirst().allSatisfy { $0.style == secondStyle })
-        let cleared = live.update(strokes: [], canvasWidth: 200, canvasHeight: 100)
-        precondition(cleared.count == 1 && cleared[0].overlay == .clear)
+        let erased = replaced(live.update(strokes: [liveSecond], canvasWidth: 200, canvasHeight: 100))
+        precondition(erased.strokes.count == 1 && erased.strokes[0].points.count == 3)
+        var erasedStyle = markerStyle
+        erasedStyle.stroke_id = 5
+        precondition(erased.strokes[0].style == erasedStyle)
+        let cleared = replaced(live.update(strokes: [], canvasWidth: 200, canvasHeight: 100))
+        precondition(cleared.strokes.isEmpty)
         live.reset()
+
+        var conversions = 0
+        var cache = StrokeSnapshotCache<Int>()
+        let cacheKeys = (0..<4).map { index in
+            (id: WritingStrokeIdentity(creationDate: Date(timeIntervalSince1970: Double(index)), randomSeed: UInt32(index)), signature: 1)
+        }
+        let initial = cache.values(keys: cacheKeys, refreshLast: 1) { index in
+            conversions += 1
+            return index
+        }
+        precondition(initial == [0, 1, 2, 3] && conversions == 4)
+        let repeated = cache.values(keys: cacheKeys, refreshLast: 1) { index in
+            conversions += 1
+            return index * 10
+        }
+        precondition(repeated == [0, 1, 2, 30] && conversions == 5)
+        var changedKeys = cacheKeys
+        changedKeys[1].signature = 2
+        _ = cache.values(keys: changedKeys, refreshLast: 1) { index in
+            conversions += 1
+            return index * 100
+        }
+        precondition(conversions == 7)
+        let removed = cache.values(keys: Array(changedKeys.prefix(2)), refreshLast: 1) { index in
+            conversions += 1
+            return index
+        }
+        precondition(removed.count == 2 && conversions == 8)
 
         print("Annotation checks passed")
     }

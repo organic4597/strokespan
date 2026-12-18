@@ -171,16 +171,30 @@ final class DisplayConnection: ObservableObject {
             fail("The connection is too slow for pen input.")
             return
         }
+        startSending(on: socket)
+    }
+
+    func send(_ snapshot: OverlaySnapshot) {
+        guard status == .streaming, let socket else { return }
+        pending.enqueue(snapshot: snapshot)
+        startSending(on: socket)
+    }
+
+    private func startSending(on socket: URLSessionWebSocketTask) {
         guard sendTask == nil else { return }
         sendTask = Task { [weak self] in
             let encoder = JSONEncoder()
             do {
                 while !Task.isCancelled, let self, self.socket === socket {
-                    guard let sample = self.pending.pop() else {
+                    guard let item = self.pending.popOutgoing() else {
                         self.sendTask = nil
                         return
                     }
-                    let data = try encoder.encode(sample)
+                    let data: Data
+                    switch item {
+                    case .sample(let sample): data = try encoder.encode(sample)
+                    case .snapshot(let snapshot): data = try encoder.encode(snapshot)
+                    }
                     try await socket.send(.string(String(decoding: data, as: UTF8.self)))
                 }
             } catch {

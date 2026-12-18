@@ -34,6 +34,20 @@ struct PenSample: Encodable {
     }
 }
 
+/// One atomic replacement of the desktop ink overlay. Used after edits that
+/// change or remove existing strokes, so large drawings do not flood the
+/// per-point queue.
+struct OverlaySnapshot: Encodable {
+    struct Stroke: Encodable {
+        let style: PenSample.InkStyle?
+        /// Flat normalized x, y, pressure triples quantized to 0...65535.
+        let points: [UInt16]
+    }
+
+    let overlay = "replace"
+    let strokes: [Stroke]
+}
+
 /// PencilKit owns Write contacts. Only the live desktop accepts routed input.
 enum DesktopInput {
     static func enabled(writing: Bool, connected: Bool) -> Bool {
@@ -85,9 +99,14 @@ struct PencilMouse {
     }
 }
 
+enum Outgoing {
+    case sample(PenSample)
+    case snapshot(OverlaySnapshot)
+}
+
 struct PenQueue {
     private let capacity: Int
-    private var samples: ArraySlice<PenSample> = []
+    private var items: ArraySlice<Outgoing> = []
     private var desktopCount = 0
 
     init(capacity: Int = 128) {
@@ -95,48 +114,79 @@ struct PenQueue {
         self.capacity = capacity
     }
 
-    // A clear supersedes pending ink, but must never cancel a desktop click or release.
+    private var lastSample: PenSample? {
+        if case .sample(let sample) = items.last { return sample }
+        return nil
+    }
+
+    // Desktop clicks stay bounded; overlay updates are never silently discarded.
     mutating func enqueue(_ sample: PenSample) -> Bool {
         if let command = sample.overlay {
             if command == .clear || command == .hide {
-                samples.removeAll { $0.overlay != nil }
+                items.removeAll {
+                    switch $0 {
+                    case .snapshot: return true
+                    case .sample(let pending): return pending.overlay != nil
+                    }
+                }
             }
-            // Bound stalled connections without silently discarding part of a drawing.
-            guard samples.count - desktopCount < 65_536 else { return false }
-            samples.append(sample)
+            guard items.count - desktopCount < 65_536 else { return false }
+            items.append(.sample(sample))
             return true
         }
-        if sample.phase == .move, let last = samples.last,
-           last.phase == .move, last.click == sample.click, last.overlay == sample.overlay,
+        if sample.phase == .move, let last = lastSample,
+           last.phase == .move, last.click == sample.click, last.overlay == nil,
            last.style == sample.style {
             if sample.click == .scroll, let a = last.scroll_y, let b = sample.scroll_y {
                 var merged = sample
                 merged.scroll_y = max(-18, min(18, a + b))
-                samples[samples.endIndex - 1] = merged
+                items[items.endIndex - 1] = .sample(merged)
                 return true
             }
             if sample.click == .drag || sample.click == .hover {
-                samples[samples.endIndex - 1] = sample
+                items[items.endIndex - 1] = .sample(sample)
                 return true
             }
         }
         if desktopCount == capacity {
-            guard let index = samples.firstIndex(where: { $0.overlay == nil && $0.phase == .move }) else {
+            guard let index = items.firstIndex(where: {
+                guard case .sample(let pending) = $0 else { return false }
+                return pending.overlay == nil && pending.phase == .move
+            }) else {
                 return sample.phase == .move
             }
-            samples.remove(at: index)
+            items.remove(at: index)
         } else {
             desktopCount += 1
         }
-        samples.append(sample)
+        items.append(.sample(sample))
         return true
     }
 
+    // The newest complete drawing supersedes older pending overlay output.
+    mutating func enqueue(snapshot: OverlaySnapshot) -> Bool {
+        items.removeAll {
+            switch $0 {
+            case .snapshot: return true
+            case .sample(let pending): return pending.overlay != nil
+            }
+        }
+        items.append(.snapshot(snapshot))
+        return true
+    }
+
+    mutating func popOutgoing() -> Outgoing? {
+        guard let item = items.popFirst() else { return nil }
+        if case .sample(let sample) = item, sample.overlay == nil { desktopCount -= 1 }
+        if items.isEmpty { items = [] }
+        return item
+    }
+
     mutating func pop() -> PenSample? {
-        guard let sample = samples.popFirst() else { return nil }
-        if sample.overlay == nil { desktopCount -= 1 }
-        if samples.isEmpty { samples = [] }
-        return sample
+        while let item = popOutgoing() {
+            if case .sample(let sample) = item { return sample }
+        }
+        return nil
     }
 }
 

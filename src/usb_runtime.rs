@@ -9,8 +9,10 @@ use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-use crate::protocol::{DisplayRect, PenSample};
-use crate::session::{SessionBackend, Workers, queue_sample_counted};
+use crate::protocol::{ClientInput, DisplayRect};
+use crate::session::{
+    INPUT_LIMIT, SessionBackend, Workers, queue_sample_counted, queue_snapshot_counted,
+};
 use crate::usb::{self, UsbStream};
 use crate::usb_auth;
 use crate::usb_pairing_store::PairingCredential;
@@ -192,7 +194,7 @@ async fn v2_socket(stream: Box<dyn UsbStream>) -> Result<Socket> {
         tokio_tungstenite::client_async_with_config(
             "ws://localhost/usb",
             stream,
-            Some(WebSocketConfig::default().max_message_size(Some(4096))),
+            Some(WebSocketConfig::default().max_message_size(Some(INPUT_LIMIT))),
         ),
     )
     .await
@@ -204,7 +206,7 @@ async fn authenticate(stream: Box<dyn UsbStream>, token: String) -> Result<Socke
     let (mut socket, _) = tokio_tungstenite::client_async_with_config(
         "ws://localhost/usb",
         stream,
-        Some(WebSocketConfig::default().max_message_size(Some(512))),
+        Some(WebSocketConfig::default().max_message_size(Some(INPUT_LIMIT))),
     )
     .await?;
     let body = serde_json::json!({"usb_token": token.to_ascii_lowercase()});
@@ -284,10 +286,14 @@ async fn run(
                 match timeout(Duration::from_secs(20), reader.next()).await? {
                     Some(Ok(Message::Binary(data)))=>ensure!(microphone.accept(&data),"unexpected binary packet"),
                     Some(Ok(Message::Text(text))) => {
-                        ensure!(text.len()<=512,"oversized USB control");
+                        ensure!(text.len()<=INPUT_LIMIT,"oversized USB control");
                         if control.handle(text.as_str()){continue;}
-                        let sample: PenSample = serde_json::from_str(&text)?;
-                        ensure!(queue_sample_counted(&input, sample, display, &mut drops).await, "invalid USB input or stalled queue");
+                        let message: ClientInput = serde_json::from_str(&text)?;
+                        let accepted = match message {
+                            ClientInput::Sample(sample) => queue_sample_counted(&input, sample, display, &mut drops).await,
+                            ClientInput::Snapshot(snapshot) => queue_snapshot_counted(&input, snapshot, display).await,
+                        };
+                        ensure!(accepted, "invalid USB input or stalled queue");
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None => break Ok(()),

@@ -11,6 +11,7 @@ struct PencilSurface: UIViewControllerRepresentable {
     let writingMode: Bool
     let connected: Bool
     let send: (PenSample) -> Void
+    let sendSnapshot: (OverlaySnapshot) -> Void
     let onCycleMode: () -> Void
 
     func makeUIViewController(context: Context) -> PencilSurfaceController {
@@ -20,6 +21,7 @@ struct PencilSurface: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: PencilSurfaceController, context: Context) {
         controller.pencilView.display(frame)
         controller.pencilView.send = send
+        controller.pencilView.sendSnapshot = sendSnapshot
         controller.pencilView.onCycleMode = onCycleMode
         controller.pencilView.virtualPen = virtualPen
         controller.pencilView.erasing = erasing
@@ -43,11 +45,6 @@ final class PencilSurfaceController: UIViewController {
     }
 }
 
-private struct WritingStrokeIdentity: Hashable {
-    let creationDate: Date
-    let randomSeed: UInt32
-}
-
 final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecognizerDelegate, UIPencilInteractionDelegate, PKCanvasViewDelegate {
     private let imageView = UIImageView()
     private let video = AVSampleBufferDisplayLayer()
@@ -58,6 +55,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     private var writingApplyingDrawing = false
     private var writingDeferredSync = false
     private var writingStrokeIDs: [WritingStrokeIdentity: UUID] = [:]
+    private var writingCache = StrokeSnapshotCache<WritingStroke>()
     private var pencilMouse = PencilMouse()
     private var holdTask: Task<Void, Never>?
     private var desktopInputEnabled: Bool {
@@ -90,6 +88,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         imageView.image = image
     }
     var send: ((PenSample) -> Void)?
+    var sendSnapshot: ((OverlaySnapshot) -> Void)?
     var onCycleMode: (() -> Void)?
 
     /// Palm rejection thresholds: ignore wide palm contacts (>28pt) and
@@ -578,6 +577,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
             writingApplyingDrawing = false
             writingMirror.reset()
             writingStrokeIDs.removeAll()
+            writingCache.removeAll()
             writingDeferredSync = false
             writingCanvas.isHidden = false
             writingCanvas.isUserInteractionEnabled = true
@@ -594,6 +594,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
             writingApplyingDrawing = false
             writingMirror.reset()
             writingStrokeIDs.removeAll()
+            writingCache.removeAll()
             writingDeferredSync = false
         }
     }
@@ -621,7 +622,18 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
 
     private func currentWritingStrokes() -> [WritingStroke] {
         let canvasWidth = max(Double(writingCanvas.bounds.width), 1)
-        return writingCanvas.drawing.strokes.map { stroke in
+        let raw = writingCanvas.drawing.strokes
+        let keys = raw.map { stroke in
+            (
+                id: WritingStrokeIdentity(
+                    creationDate: stroke.path.creationDate,
+                    randomSeed: stroke.randomSeed
+                ),
+                signature: stroke.path.count
+            )
+        }
+        return writingCache.values(keys: keys) { index in
+            let stroke = raw[index]
             let samples = Array(stroke.path.interpolatedPoints(by: .distance(2)))
             let points = samples.map { point -> AnnotationMirrorPoint in
                 let location = point.location.applying(stroke.transform)
@@ -695,13 +707,16 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         let width = Double(canvasView.bounds.width)
         let height = Double(canvasView.bounds.height)
         guard width > 0, height > 0 else { return }
-        sendWritingSamples(
-            writingMirror.update(
-                strokes: currentWritingStrokes(),
-                canvasWidth: width,
-                canvasHeight: height
-            )
-        )
+        switch writingMirror.update(
+            strokes: currentWritingStrokes(),
+            canvasWidth: width,
+            canvasHeight: height
+        ) {
+        case .samples(let samples):
+            sendWritingSamples(samples)
+        case .snapshot(let snapshot):
+            sendSnapshot?(snapshot)
+        }
     }
 
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
@@ -711,7 +726,9 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         guard width > 0, height > 0 else { return }
         if writingDeferredSync {
             writingDeferredSync = false
-            sendWritingSamples(
+            // Eraser, lasso and undo can change any stroke; refresh them once.
+            writingCache.removeAll()
+            sendSnapshot?(
                 writingMirror.rebuild(
                     strokes: currentWritingStrokes(),
                     canvasWidth: width,

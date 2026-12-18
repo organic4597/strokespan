@@ -25,11 +25,6 @@ struct AnnotationCanvas: UIViewControllerRepresentable {
     }
 }
 
-private struct StrokeIdentity: Hashable {
-    let creationDate: Date
-    let randomSeed: UInt32
-}
-
 final class AnnotationController: UIViewController {
     var send: (PenSample) -> Void
     var onClose: () -> Void
@@ -44,7 +39,8 @@ final class AnnotationController: UIViewController {
     private let history = UndoManager()
     private var mirror = AnnotationMirror()
     private var mirroringStroke = false
-    private var strokeIDs: [StrokeIdentity: UUID] = [:]
+    private var strokeIDs: [WritingStrokeIdentity: UUID] = [:]
+    private var strokeCache = StrokeSnapshotCache<AnnotationStroke>()
     private var mirrorButton: UIBarButtonItem?
     override var undoManager: UndoManager? { history }
 
@@ -261,7 +257,18 @@ final class AnnotationController: UIViewController {
     }
 
     private func currentStrokes() -> [AnnotationStroke] {
-        canvas.drawing.strokes.map { stroke in
+        let raw = canvas.drawing.strokes
+        let keys = raw.map { stroke in
+            (
+                id: WritingStrokeIdentity(
+                    creationDate: stroke.path.creationDate,
+                    randomSeed: stroke.randomSeed
+                ),
+                signature: stroke.path.count
+            )
+        }
+        return strokeCache.values(keys: keys) { index in
+            let stroke = raw[index]
             let points = stroke.path.interpolatedPoints(by: .distance(2)).map { point in
                 let location = point.location.applying(stroke.transform)
                 return AnnotationMirrorPoint(
@@ -275,7 +282,7 @@ final class AnnotationController: UIViewController {
     }
 
     private func strokeID(_ stroke: PKStroke) -> UUID {
-        let key = StrokeIdentity(
+        let key = WritingStrokeIdentity(
             creationDate: stroke.path.creationDate,
             randomSeed: stroke.randomSeed
         )
@@ -337,6 +344,7 @@ final class AnnotationController: UIViewController {
 extension AnnotationController: PKCanvasViewDelegate {
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         mirroringStroke = canvasView.tool is PKInkingTool
+        if !mirroringStroke { strokeCache.removeAll() }
         guard mirrorEnabled else { return }
         flushMirror()
         if !mirroringStroke {
@@ -347,6 +355,7 @@ extension AnnotationController: PKCanvasViewDelegate {
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard mirrorEnabled else { return }
         guard mirroringStroke else {
+            strokeCache.removeAll()
             mirror.seed(strokes: currentStrokes())
             return
         }

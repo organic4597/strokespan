@@ -368,9 +368,23 @@ final class USBConnection: ObservableObject {
         drain(peer)
     }
 
+    func send(_ snapshot: OverlaySnapshot) {
+        guard active, let peer else { return }
+        pending.enqueue(snapshot: snapshot)
+        drain(peer)
+    }
+
     private func drain(_ connection: NWConnection) {
-        guard peer === connection, !writing, let sample = pending.pop() else { return }
-        guard let data = try? JSONEncoder().encode(sample) else { connection.cancel(); return }
+        guard peer === connection, !writing, let item = pending.popOutgoing() else { return }
+        let data: Data
+        switch item {
+        case .sample(let sample):
+            guard let encoded = try? JSONEncoder().encode(sample) else { connection.cancel(); return }
+            data = encoded
+        case .snapshot(let snapshot):
+            guard let encoded = try? JSONEncoder().encode(snapshot) else { connection.cancel(); return }
+            data = encoded
+        }
         writing = true
         write(data, on: connection) { [weak self] error in
             Task { @MainActor in

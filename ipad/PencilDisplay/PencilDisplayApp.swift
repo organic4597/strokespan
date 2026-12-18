@@ -226,6 +226,9 @@ private struct DisplayScreen: View {
                 send: { sample in
                     if usb.active { usb.send(sample) } else { connection.send(sample) }
                 },
+                sendSnapshot: { snapshot in
+                    if usb.active { usb.send(snapshot) } else { connection.send(snapshot) }
+                },
                 onCycleMode: {
                     mode = mode.nextMode
                 }

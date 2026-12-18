@@ -58,6 +58,30 @@ struct StreamPolicyChecks {
         precondition(burst.pop()?.click == .left)
         precondition(burst.pop()?.overlay == .clear && burst.pop() == nil)
 
+        var snapshotStyle = inkStyle
+        snapshotStyle.stroke_id = 7
+        let snapshot = OverlaySnapshot(strokes: [
+            .init(style: snapshotStyle, points: [6554, 13107, 19661, 58982, 52428, 26214]),
+        ])
+        var superseded = PenQueue(capacity: 2)
+        precondition(superseded.enqueue(sample(0, .down, .left)))
+        precondition(superseded.enqueue(ink(.down, 0)))
+        precondition(superseded.enqueue(snapshot: snapshot))
+        guard case .sample(let click) = superseded.popOutgoing() else { fatalError() }
+        precondition(click.click == .left)
+        guard case .snapshot(let replaced) = superseded.popOutgoing() else { fatalError() }
+        precondition(replaced.strokes.count == 1 && replaced.strokes[0].points.count == 6)
+        precondition(replaced.strokes[0].style?.stroke_id == 7)
+        precondition(superseded.popOutgoing() == nil)
+        let snapshotData = try! JSONEncoder().encode(snapshot)
+        let encodedSnapshot = try! JSONSerialization.jsonObject(with: snapshotData) as! [String: Any]
+        precondition(encodedSnapshot["overlay"] as? String == "replace")
+        let encodedStrokes = encodedSnapshot["strokes"] as? [[String: Any]]
+        let encodedPoints = encodedStrokes?[0]["points"] as? [NSNumber]
+        precondition(encodedPoints?.count == 6 && encodedPoints?[0].intValue == 6554)
+        let encodedInk = encodedStrokes?[0]["style"] as? [String: Any]
+        precondition((encodedInk?["stroke_id"] as? NSNumber)?.intValue == 7)
+
         precondition(DesktopInput.enabled(writing: false, connected: true))
         precondition(!DesktopInput.enabled(writing: true, connected: true))
         precondition(!DesktopInput.enabled(writing: false, connected: false))

@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
 
-use crate::protocol::{DisplayRect, PenPhase, PenSample};
+use crate::protocol::{DisplayRect, OverlaySnapshot, PenPhase, PenSample};
 use crate::session::OverlaySink;
 
 const COLOR_KEY: u32 = 0x00ff_00ff;
@@ -13,6 +13,7 @@ const TIMER_ID: usize = 1;
 
 enum Command {
     Stroke(PenSample),
+    Replace(OverlaySnapshot),
     Clear,
     Hide,
     Close,
@@ -132,6 +133,10 @@ impl Overlay {
 impl OverlaySink for Overlay {
     fn stroke(&mut self, sample: PenSample) -> Result<()> {
         self.send(Command::Stroke(sample))
+    }
+
+    fn replace(&mut self, snapshot: &OverlaySnapshot) -> Result<()> {
+        self.send(Command::Replace(snapshot.clone()))
     }
 
     fn clear(&mut self) -> Result<()> {
@@ -337,6 +342,39 @@ fn apply_stroke(state: &mut State, sample: PenSample) {
     }
 }
 
+fn apply_snapshot(state: &mut State, snapshot: &OverlaySnapshot) {
+    state.strokes.clear();
+    state.current = None;
+    for item in &snapshot.strokes {
+        let points: Vec<[f64; 3]> = item.normalized_points().collect();
+        let Some(&first) = points.first() else {
+            continue;
+        };
+        let make = |phase, point: [f64; 3]| PenSample {
+            phase,
+            x: point[0],
+            y: point[1],
+            pressure: if phase == PenPhase::Up { 0.0 } else { point[2] },
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            click: None,
+            scroll_y: None,
+            overlay: Some(crate::protocol::OverlayCommand::Stroke),
+            style: item.style,
+        };
+        apply_stroke(state, make(PenPhase::Down, first));
+        if points.len() > 2 {
+            for &point in &points[1..points.len() - 1] {
+                apply_stroke(state, make(PenPhase::Move, point));
+            }
+        }
+        apply_stroke(
+            state,
+            make(PenPhase::Up, *points.last().expect("non-empty stroke")),
+        );
+    }
+}
+
 enum WindowAction {
     None,
     Show,
@@ -366,6 +404,12 @@ fn drain(hwnd: windows_sys::Win32::Foundation::HWND) {
             Command::Stroke(sample) => {
                 if let Some(state) = state(hwnd) {
                     apply_stroke(state, sample);
+                }
+                action = WindowAction::Show;
+            }
+            Command::Replace(snapshot) => {
+                if let Some(state) = state(hwnd) {
+                    apply_snapshot(state, &snapshot);
                 }
                 action = WindowAction::Show;
             }
@@ -520,4 +564,36 @@ fn separate_write_contacts_never_share_a_polyline() {
     push("up", 0.9, 2);
     assert_eq!(state.strokes[0].points, [(10, 50), (20, 50)]);
     assert_eq!(state.strokes[1].points, [(80, 50), (90, 50)]);
+}
+
+#[cfg(test)]
+#[test]
+fn replacement_discards_old_ink_and_redraws_separate_strokes() {
+    let mut state = State {
+        display: DisplayRect::new(0, 0, 101, 101).unwrap(),
+        rx: mpsc::channel().1,
+        strokes: Vec::new(),
+        current: None,
+        backbuffer: None,
+    };
+    let message: crate::protocol::ClientInput = serde_json::from_value(serde_json::json!({
+        "overlay":"replace",
+        "strokes":[
+            {"style":{"color":255,"width":0.01,"opacity":1,"tool":"pen","stroke_id":4},
+             "points":[6554,32768,65535,13107,32768,65535,19661,32768,65535]},
+            {"style":{"color":16711680,"width":0.02,"opacity":0.45,"tool":"marker","stroke_id":5},
+             "points":[52428,32768,32768,58982,32768,32768]}
+        ]
+    }))
+    .unwrap();
+    let crate::protocol::ClientInput::Snapshot(snapshot) = message else {
+        panic!("expected replacement");
+    };
+    apply_snapshot(&mut state, &snapshot);
+    assert_eq!(state.strokes.len(), 2);
+    assert_eq!(state.strokes[0].id, Some(4));
+    assert_eq!(state.strokes[0].points, [(10, 50), (20, 50), (30, 50)]);
+    assert_eq!(state.strokes[1].id, Some(5));
+    assert_eq!(state.strokes[1].points, [(80, 50), (90, 50)]);
+    assert!(state.current.is_none());
 }

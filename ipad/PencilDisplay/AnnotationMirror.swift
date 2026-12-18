@@ -1,5 +1,48 @@
 import Foundation
 
+struct WritingStrokeIdentity: Hashable {
+    let creationDate: Date
+    let randomSeed: UInt32
+}
+
+/// Reuses converted strokes that did not change. The last strokes are always
+/// refreshed because PencilKit can still refine an active or just-ended stroke.
+struct StrokeSnapshotCache<Value> {
+    private struct Entry {
+        let signature: Int
+        let value: Value
+    }
+
+    private var entries: [WritingStrokeIdentity: Entry] = [:]
+
+    mutating func removeAll() {
+        entries.removeAll(keepingCapacity: true)
+    }
+
+    mutating func values(
+        keys: [(id: WritingStrokeIdentity, signature: Int)],
+        refreshLast: Int = 2,
+        convert: (Int) -> Value
+    ) -> [Value] {
+        var next = [WritingStrokeIdentity: Entry](minimumCapacity: keys.count)
+        var result: [Value] = []
+        result.reserveCapacity(keys.count)
+        let fixedEnd = max(0, keys.count - max(0, refreshLast))
+        for (index, key) in keys.enumerated() {
+            if index < fixedEnd, let entry = entries[key.id], entry.signature == key.signature {
+                next[key.id] = entry
+                result.append(entry.value)
+            } else {
+                let value = convert(index)
+                next[key.id] = Entry(signature: key.signature, value: value)
+                result.append(value)
+            }
+        }
+        entries = next
+        return result
+    }
+}
+
 struct AnnotationMirrorPoint: Equatable {
     var x: Double
     var y: Double
@@ -140,6 +183,11 @@ struct WritingStroke: Equatable {
     let points: [AnnotationMirrorPoint]
 }
 
+enum WritingUpdate {
+    case samples([PenSample])
+    case snapshot(OverlaySnapshot)
+}
+
 /// Mirrors a live PencilKit canvas to the PC overlay. Appends stream
 /// incrementally; erasing, lasso moves, undo, and other edits rebuild the
 /// overlay with a clear followed by every remaining stroke.
@@ -171,10 +219,10 @@ struct WritingMirror {
         strokes: [WritingStroke],
         canvasWidth: Double,
         canvasHeight: Double
-    ) -> [PenSample] {
-        if known.isEmpty && strokes.isEmpty { return [] }
+    ) -> WritingUpdate {
+        if known.isEmpty && strokes.isEmpty { return .samples([]) }
         guard canAppend(strokes) else {
-            return rebuild(strokes: strokes, canvasWidth: canvasWidth, canvasHeight: canvasHeight)
+            return .snapshot(rebuild(strokes: strokes, canvasWidth: canvasWidth, canvasHeight: canvasHeight))
         }
         var output: [PenSample] = []
         let oldCount = known.count
@@ -222,7 +270,7 @@ struct WritingMirror {
                 known.append(stroke)
             }
         }
-        return output
+        return .samples(output)
     }
 
     mutating func finish(canvasWidth: Double, canvasHeight: Double) -> [PenSample] {
@@ -241,32 +289,48 @@ struct WritingMirror {
         strokes: [WritingStroke],
         canvasWidth: Double,
         canvasHeight: Double
-    ) -> [PenSample] {
-        var output: [PenSample] = [PenSample.command(.clear)]
+    ) -> OverlaySnapshot {
+        let width = max(canvasWidth, 1)
+        let height = max(canvasHeight, 1)
+        var snapshotStrokes: [OverlaySnapshot.Stroke] = []
+        snapshotStrokes.reserveCapacity(strokes.count)
         for stroke in strokes {
-            guard let first = stroke.points.first else { continue }
+            guard !stroke.points.isEmpty else { continue }
             let style = beginStyle(stroke.style)
-            output.append(sample(first, .down, canvasWidth, canvasHeight, style: style))
-            for point in stroke.points.dropFirst() {
-                output.append(sample(point, .move, canvasWidth, canvasHeight, style: style))
+            func quantize(_ value: Double) -> UInt16 {
+                UInt16((min(1, max(0, value)) * 65535).rounded())
             }
-            if let last = stroke.points.last {
-                output.append(sample(last, .up, canvasWidth, canvasHeight, style: style))
+            var points: [UInt16] = []
+            points.reserveCapacity(stroke.points.count * 3)
+            for point in stroke.points {
+                points.append(quantize(point.x / width))
+                points.append(quantize(point.y / height))
+                points.append(quantize(point.force / 2))
             }
+            snapshotStrokes.append(OverlaySnapshot.Stroke(style: style, points: points))
         }
+        let snapshot = OverlaySnapshot(strokes: snapshotStrokes)
         known = strokes
         open = false
         activeID = nil
         openStyle = nil
         lastPoint = nil
-        return output
+        return snapshot
     }
 
     private func canAppend(_ strokes: [WritingStroke]) -> Bool {
         guard strokes.count >= known.count else { return false }
-        for (index, previous) in known.enumerated() {
+        let stable = max(0, known.count - 2)
+        for index in 0..<stable {
+            let previous = known[index]
             let stroke = strokes[index]
-            // PencilKit can correct an existing point after the tool ends.
+            guard stroke.id == previous.id, stroke.style == previous.style,
+                  stroke.points.count == previous.points.count else { return false }
+        }
+        for index in stable..<known.count {
+            let previous = known[index]
+            let stroke = strokes[index]
+            // PencilKit can correct points after the tool ends; only nearby strokes are rechecked.
             guard stroke.id == previous.id, stroke.style == previous.style,
                   stroke.points.starts(with: previous.points) else { return false }
             if stroke.points.count > previous.points.count {

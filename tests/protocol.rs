@@ -204,3 +204,31 @@ fn vhf_contact_hover_and_eraser_are_distinct() {
     assert_eq!(&lifted[0..2], &[1, 0]);
     assert_eq!(&lifted[6..8], &[0, 0]);
 }
+
+#[test]
+fn parses_atomic_overlay_snapshot_after_sample_variants() {
+    use pencil_display::protocol::ClientInput;
+    let text = r#"{"overlay":"replace","strokes":[{"style":{"color":255,"width":0.01,"opacity":1,"tool":"pen","stroke_id":7},"points":[6554,13107,19661,58982,52428,26214]}]}"#;
+    let ClientInput::Snapshot(snapshot) = serde_json::from_str(text).unwrap() else {
+        panic!("expected overlay snapshot");
+    };
+    assert!(snapshot.is_valid());
+    assert_eq!(snapshot.strokes.len(), 1);
+    assert_eq!(snapshot.strokes[0].points.len(), 6);
+    assert_eq!(snapshot.strokes[0].style.unwrap().stroke_id, Some(7));
+    let legacy: ClientInput = serde_json::from_str(
+        r#"{"phase":"down","x":0.2,"y":0.3,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#,
+    )
+    .unwrap();
+    assert!(matches!(legacy, ClientInput::Sample(_)));
+}
+
+#[test]
+fn rejects_truncated_overlay_snapshot_points() {
+    use pencil_display::protocol::ClientInput;
+    let text = r#"{"overlay":"replace","strokes":[{"points":[6554,13107]}]}"#;
+    let ClientInput::Snapshot(snapshot) = serde_json::from_str(text).unwrap() else {
+        panic!("expected snapshot");
+    };
+    assert!(!snapshot.is_valid());
+}

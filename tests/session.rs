@@ -7,7 +7,8 @@ use futures_util::{SinkExt, StreamExt};
 use jpeg_encoder::{ColorType, Encoder};
 use pencil_display::protocol::{DisplayRect, PenPhase, PixelPen};
 use pencil_display::session::{
-    BoundSessionServer, FrameSource, PenSink, SESSION_PATH, SessionBackend, SessionServerOptions,
+    BoundSessionServer, FrameSource, InputEvent, PenSink, SESSION_PATH, SessionBackend,
+    SessionServerOptions,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
@@ -635,7 +636,7 @@ fn inject_script(phases: &[PenPhase], fail_at: &'static [usize]) -> (Result<()>,
     });
     let (tx, rx) = tokio::sync::mpsc::channel(phases.len());
     for (i, &phase) in phases.iter().enumerate() {
-        tx.try_send(PenSample {
+        tx.try_send(InputEvent::Sample(PenSample {
             phase,
             x: i as f64 / 10.0,
             y: 0.5,
@@ -646,7 +647,7 @@ fn inject_script(phases: &[PenPhase], fail_at: &'static [usize]) -> (Result<()>,
             scroll_y: None,
             overlay: None,
             style: None,
-        })
+        }))
         .unwrap();
     }
     drop(tx);
@@ -699,7 +700,7 @@ fn a_one_shot_click_is_never_replayed_as_an_up_retry() {
         ..TestBackend::new()
     });
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    tx.try_send(PenSample {
+    tx.try_send(InputEvent::Sample(PenSample {
         phase: PenPhase::Up,
         x: 0.,
         y: 0.,
@@ -710,7 +711,7 @@ fn a_one_shot_click_is_never_replayed_as_an_up_retry() {
         scroll_y: None,
         overlay: None,
         style: None,
-    })
+    }))
     .unwrap();
     drop(tx);
     let _ = pencil_display::session::inject_samples(

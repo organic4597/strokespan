@@ -105,6 +105,56 @@ pub struct PenSample {
     pub style: Option<InkStyle>,
 }
 
+/// One atomic redraw of the live ink overlay after erasing or another edit.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OverlaySnapshot {
+    /// Must be `"replace"`; kept separately from per-point commands.
+    pub overlay: ReplaceOverlay,
+    pub strokes: Vec<OverlayStroke>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceOverlay {
+    Replace,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayStroke {
+    pub style: Option<InkStyle>,
+    /// Flat normalized `x, y, pressure` triples quantized to 0...65535.
+    pub points: Vec<u16>,
+}
+
+impl OverlayStroke {
+    pub fn normalized_points(&self) -> impl Iterator<Item = [f64; 3]> + '_ {
+        self.points.as_chunks::<3>().0.iter().map(|point| {
+            [
+                f64::from(point[0]) / 65535.0,
+                f64::from(point[1]) / 65535.0,
+                f64::from(point[2]) / 65535.0,
+            ]
+        })
+    }
+}
+
+impl OverlaySnapshot {
+    pub fn is_valid(&self) -> bool {
+        self.strokes
+            .iter()
+            .all(|stroke| stroke.points.len() % 3 == 0)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ClientInput {
+    Sample(PenSample),
+    Snapshot(OverlaySnapshot),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PixelPen {
     pub phase: PenPhase,
