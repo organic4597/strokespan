@@ -164,11 +164,11 @@ struct AnnotationChecks {
             return index * 100
         }
         precondition(conversions == 7)
-        let removed = cache.values(keys: Array(changedKeys.prefix(2)), refreshLast: 1) { index in
+        let pruned = cache.values(keys: Array(changedKeys.prefix(2)), refreshLast: 1) { index in
             conversions += 1
             return index
         }
-        precondition(removed.count == 2 && conversions == 8)
+        precondition(pruned.count == 2 && conversions == 8)
 
         print("Annotation checks passed")
     }
