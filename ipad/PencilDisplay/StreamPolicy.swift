@@ -86,41 +86,56 @@ struct PencilMouse {
 
 struct PenQueue {
     private let capacity: Int
-    private var samples: [PenSample] = []
+    private var samples: ArraySlice<PenSample> = []
+    private var desktopCount = 0
 
     init(capacity: Int = 128) {
         precondition(capacity > 0)
         self.capacity = capacity
     }
 
-    // False means even the stroke boundaries and clicks no longer fit.
+    // A clear supersedes pending ink, but must never cancel a desktop click or release.
     mutating func enqueue(_ sample: PenSample) -> Bool {
+        if let command = sample.overlay {
+            if command == .clear || command == .hide {
+                samples.removeAll { $0.overlay != nil }
+            }
+            // Bound stalled connections without silently discarding part of a drawing.
+            guard samples.count - desktopCount < 65_536 else { return false }
+            samples.append(sample)
+            return true
+        }
         if sample.phase == .move, let last = samples.last,
            last.phase == .move, last.click == sample.click, last.overlay == sample.overlay,
            last.style == sample.style {
             if sample.click == .scroll, let a = last.scroll_y, let b = sample.scroll_y {
                 var merged = sample
                 merged.scroll_y = max(-18, min(18, a + b))
-                samples[samples.count - 1] = merged
+                samples[samples.endIndex - 1] = merged
                 return true
             }
             if sample.click == .drag || sample.click == .hover {
-                samples[samples.count - 1] = sample
+                samples[samples.endIndex - 1] = sample
                 return true
             }
         }
-        if samples.count == capacity {
-            guard let index = samples.firstIndex(where: { $0.phase == .move }) else {
+        if desktopCount == capacity {
+            guard let index = samples.firstIndex(where: { $0.overlay == nil && $0.phase == .move }) else {
                 return sample.phase == .move
             }
             samples.remove(at: index)
+        } else {
+            desktopCount += 1
         }
         samples.append(sample)
         return true
     }
 
     mutating func pop() -> PenSample? {
-        samples.isEmpty ? nil : samples.removeFirst()
+        guard let sample = samples.popFirst() else { return nil }
+        if sample.overlay == nil { desktopCount -= 1 }
+        if samples.isEmpty { samples = [] }
+        return sample
     }
 }
 

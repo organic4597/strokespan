@@ -1019,14 +1019,15 @@ pub(crate) async fn queue_sample_counted(
     if sample.to_pixels(display).is_none() {
         return false;
     }
-    if (matches!(
-        sample.click,
-        None | Some(
-            ClickButton::Drag | ClickButton::Smart | ClickButton::Hover | ClickButton::Eraser
-        )
-    ) && sample.phase == PenPhase::Move)
-        || matches!(sample.click, Some(ClickButton::Scroll))
-    {
+    let droppable_motion = sample.overlay.is_none()
+        && ((matches!(
+            sample.click,
+            None | Some(
+                ClickButton::Drag | ClickButton::Smart | ClickButton::Hover | ClickButton::Eraser
+            )
+        ) && sample.phase == PenPhase::Move)
+            || matches!(sample.click, Some(ClickButton::Scroll)));
+    if droppable_motion {
         return match input.try_send(sample) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -1073,6 +1074,38 @@ async fn saturated_queue_only_skips_motion() {
     assert!(queued);
     assert_eq!(first.unwrap().phase, PenPhase::Down);
     assert_eq!(rx.try_recv().unwrap().phase, PenPhase::Up);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn overlay_moves_are_not_dropped_when_queue_is_full() {
+    use crate::protocol::{OverlayCommand, PenPhase};
+    let display = DisplayRect::new(0, 0, 10, 10).unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut drops = 0;
+    let mut sample = PenSample {
+        phase: PenPhase::Down,
+        x: 0.5,
+        y: 0.5,
+        pressure: 0.5,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        click: None,
+        scroll_y: None,
+        overlay: Some(OverlayCommand::Stroke),
+        style: None,
+    };
+    assert!(queue_sample_counted(&tx, sample, display, &mut drops).await);
+    sample.phase = PenPhase::Move;
+    let (queued, first) = tokio::join!(
+        biased;
+        queue_sample_counted(&tx, sample, display, &mut drops),
+        rx.recv()
+    );
+    assert!(queued);
+    assert_eq!(drops, 0);
+    assert_eq!(first.unwrap().phase, PenPhase::Down);
+    assert_eq!(rx.try_recv().unwrap().phase, PenPhase::Move);
 }
 
 pub fn inject_samples(

@@ -105,6 +105,13 @@ struct AnnotationChecks {
         precondition(liveEnd.map(\.phase) == [.up])
         precondition(liveEnd[0].style == markerStyle)
 
+        let corrected = WritingStroke(id: liveSecond.id, style: markerStyle, points: [
+            AnnotationMirrorPoint(x: 150, y: 50, force: 1),
+        ])
+        let replay = live.update(strokes: [extendedFirst, corrected], canvasWidth: 200, canvasHeight: 100)
+        precondition(replay.first?.overlay == .clear && replay.last?.x == 0.75)
+        precondition(live.update(strokes: [extendedFirst, corrected], canvasWidth: 200, canvasHeight: 100).isEmpty)
+
         let erased = live.update(strokes: [liveSecond], canvasWidth: 200, canvasHeight: 100)
         precondition(erased[0].overlay == .clear)
         precondition(erased.dropFirst().map(\.phase) == [.down, .up])

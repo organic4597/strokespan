@@ -1,5 +1,10 @@
 # 변경 기록
 
+## v0.5.0-beta.7 · iPad 0.5.0 (27) · Write 필기 누락 완화
+
+- USB와 Wi-Fi 전송이 밀릴 때 iPad와 PC에서 Write 획의 중간 점을 보존하도록 수정했습니다.
+- Build 24·25에서 일반 펜 입력이 차단된 경우 iPad 앱도 업데이트해 주세요. Write를 끈 상태에서 Mouse 모드로 PC 버튼을 누를 수 있습니다.
+
 ## v0.5.0-beta.6 · iPad 0.5.0 (26) · Pencil 입력 모드와 Write 분리
 
 - **Write 모드를 꺼도 Apple Pencil로 PC를 조작할 수 있도록 입력 모드를 분리했습니다.** Write가 꺼져 있으면 선택한 Mouse/Pen/Smart 모드에 따라 Apple Pencil 접촉을 PC 입력으로 전달하고, Write를 켜면 기존 PencilKit 도구 팔레트로 라이브 PC 화면에 필기합니다.

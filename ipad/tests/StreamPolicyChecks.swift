@@ -34,6 +34,30 @@ struct StreamPolicyChecks {
         precondition(queue.enqueue(wheel) && queue.enqueue(wheel))
         precondition(queue.pop()?.scroll_y == 18 && queue.pop() == nil)
 
+        let inkStyle = PenSample.InkStyle(color: 0xFF0000, width: 0.01, opacity: 1, tool: .pen)
+        func ink(_ phase: PenSample.Phase, _ x: Double) -> PenSample {
+            PenSample(phase: phase, x: x, y: 0.5, pressure: 0.5,
+                      tilt_x: 0, tilt_y: 0, overlay: .stroke, style: inkStyle)
+        }
+        var burst = PenQueue()
+        let burstMoves = 10_000
+        precondition(burst.enqueue(ink(.down, 0)))
+        for n in 1...burstMoves { precondition(burst.enqueue(ink(.move, Double(n) / Double(burstMoves)))) }
+        precondition(burst.enqueue(ink(.up, 1)))
+        precondition(burst.pop()?.phase == .down)
+        for n in 1...burstMoves {
+            let item = burst.pop()
+            precondition(item?.overlay == .stroke && item?.phase == .move)
+            precondition(item?.x == Double(n) / Double(burstMoves))
+        }
+        precondition(burst.pop()?.phase == .up && burst.pop() == nil)
+        precondition(burst.enqueue(ink(.down, 0)))
+        precondition(burst.enqueue(sample(0, .down, .left)))
+        precondition(burst.enqueue(ink(.move, 1)))
+        precondition(burst.enqueue(.command(.clear)))
+        precondition(burst.pop()?.click == .left)
+        precondition(burst.pop()?.overlay == .clear && burst.pop() == nil)
+
         precondition(DesktopInput.enabled(writing: false, connected: true))
         precondition(!DesktopInput.enabled(writing: true, connected: true))
         precondition(!DesktopInput.enabled(writing: false, connected: false))
