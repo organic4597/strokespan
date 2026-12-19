@@ -1457,16 +1457,16 @@ impl Palette {
 
     const fn dark() -> Self {
         Self {
-            canvas: Color32::from_rgb(17, 17, 19),         // #111113
-            sidebar: Color32::from_rgb(20, 20, 23),        // #141417
-            surface: Color32::from_rgb(24, 24, 27),        // #18181B
-            inset: Color32::from_rgb(31, 31, 35),          // #1F1F23
-            line: Color32::from_rgb(39, 39, 42),           // #27272A
-            ink: Color32::from_rgb(250, 250, 250),         // #FAFAFA
-            muted: Color32::from_rgb(161, 161, 170),       // #A1A1AA
-            accent: Color32::from_rgb(59, 130, 246),       // #3B82F6
-            selected_bg: Color32::from_rgb(30, 41, 59),    // #1E293B
-            warn: Color32::from_rgb(245, 158, 11),         // #F59E0B
+            canvas: Color32::from_rgb(17, 17, 19),      // #111113
+            sidebar: Color32::from_rgb(20, 20, 23),     // #141417
+            surface: Color32::from_rgb(24, 24, 27),     // #18181B
+            inset: Color32::from_rgb(31, 31, 35),       // #1F1F23
+            line: Color32::from_rgb(39, 39, 42),        // #27272A
+            ink: Color32::from_rgb(250, 250, 250),      // #FAFAFA
+            muted: Color32::from_rgb(161, 161, 170),    // #A1A1AA
+            accent: Color32::from_rgb(59, 130, 246),    // #3B82F6
+            selected_bg: Color32::from_rgb(30, 41, 59), // #1E293B
+            warn: Color32::from_rgb(245, 158, 11),      // #F59E0B
         }
     }
 }
