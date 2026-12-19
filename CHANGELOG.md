@@ -1,5 +1,11 @@
 # 변경 기록
 
+## v0.7.4-beta · iPad 0.7.4 (48) · UDP 프로브 타임아웃 보완, 회전 반응 단축, 개발자 오버레이 개선
+
+- **UDP 프로브 창 확장 (`src/video/udp_transport.rs`, `UDPVideoReceiver.swift`)**: PC의 `PROBE_TIMEOUT`을 `500ms → 3000ms`로 늘리고 iPad `UPRB` 프로브 재전송을 `0/0.1/0.25/0.6/1.2/2.0초`로 보완해 첫 연결 시 iOS `NWConnection` 초기화 지연으로 TCP 폴백되던 문제를 수정했습니다.
+- **개발자 진단 오버레이 개선 (`PencilDisplayApp.swift`, `UDPVideoReceiver.swift`)**: `NO-OFFER` / `PROBING` / `UDP-FAIL` / `UDP:45903` 상태를 정확히 표시하고, TCP 폴백 중에도 실제 `liveFPS`/`rtt`/`decode` 수치를 보여주도록 수정했습니다.
+- **회전 반응 속도 개선 (`DisplayConnection.swift`)**: iPad 회전 디바운스를 `350ms → 180ms`로 단축했습니다.
+
 ## v0.7.3-beta · iPad 0.7.3 (47) · Phase 5 Step A: 암호화 UDP 영상 채널 + 자동 TCP 폴백 + 개발자 진단 모드
 
 - **PC (`src/video/udp_transport.rs`, `src/session.rs`)**:

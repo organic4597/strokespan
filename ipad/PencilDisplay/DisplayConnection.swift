@@ -407,7 +407,7 @@ final class DisplayConnection: ObservableObject {
         guard supportsFeedback, socket != nil else { return }
         viewportTask?.cancel()
         viewportTask = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
             guard !Task.isCancelled, let self, let socket = self.socket,
                   let viewport = self.viewport else { return }
             self.negotiatedViewport = viewport

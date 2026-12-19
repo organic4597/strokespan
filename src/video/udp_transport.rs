@@ -25,7 +25,7 @@ pub const MAX_CHUNK: usize = MAX_DATAGRAM - OUTER_LEN - INNER_LEN - TAG_LEN; // 
 pub const MAX_FRAGMENTS: usize = 512;
 pub const PKT_SEQ_ROTATE_LIMIT: u32 = u32::MAX - 1024;
 pub const NONCE_CLIENT_MASK: u32 = 0xFFFF_FFFF;
-pub const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+pub const PROBE_TIMEOUT: Duration = Duration::from_millis(3000);
 
 /// Returns true when developer diagnostics should be active.
 /// Enabled by default on beta builds or when `STROKESPAN_DEV=1`.
