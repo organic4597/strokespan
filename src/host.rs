@@ -62,6 +62,7 @@ struct Options {
     mic_device: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct DesktopBackend {
     pub(crate) max_edge: u16,
     pub(crate) quality: u8,
@@ -74,6 +75,11 @@ pub(crate) struct DesktopBackend {
 }
 
 impl SessionBackend for DesktopBackend {
+    fn with_edge_limit(&self, edge: u16) -> Option<Arc<dyn SessionBackend>> {
+        let mut capped = self.clone();
+        capped.max_edge = self.max_edge.min(edge);
+        Some(Arc::new(capped))
+    }
     fn open_video(
         &self,
         display: DisplayRect,

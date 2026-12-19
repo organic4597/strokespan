@@ -171,6 +171,11 @@ impl Drop for MacOverlay {
 }
 
 impl SessionBackend for Options {
+    fn with_edge_limit(&self, edge: u16) -> Option<Arc<dyn SessionBackend>> {
+        let mut capped = *self;
+        capped.edge = self.edge.min(edge);
+        Some(Arc::new(capped))
+    }
     fn open_video(
         &self,
         rect: DisplayRect,

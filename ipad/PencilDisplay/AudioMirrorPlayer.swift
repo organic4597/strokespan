@@ -62,7 +62,11 @@ final class AppSettings: ObservableObject {
     }
 }
 
-/// Low-latency PCM16 (`AUD1`) player for PC-to-iPad system audio mirroring.
+extension Notification.Name {
+    static let strokeSpanPCMRequired = Notification.Name("StrokeSpan.PCMRequired")
+}
+
+/// Serial playback of legacy PCM16 (AUD1) and negotiated Opus (AUD2).
 final class AudioMirrorPlayer {
     static let shared = AudioMirrorPlayer()
 
@@ -77,17 +81,21 @@ final class AudioMirrorPlayer {
     private var volume: Float = 1.0
     private var audioQueue = AudioQueuePolicy()
     private var wifiSession: UUID?
+    private var opusDecoder: AVAudioConverter?
+    private var requestedPCM = false
 
     func beginWiFi(_ id: UUID) {
-        queue.async { self.wifiSession = id }
+        queue.async {
+            self.wifiSession = id
+            self.requestedPCM = false
+            self.opusDecoder = nil
+            self.audioQueue.reset()
+            self.playerNode.stop()
+        }
     }
 
     static func isAudioPacket(_ data: Data) -> Bool {
-        data.count >= 12
-            && data[0] == 0x41 // 'A'
-            && data[1] == 0x55 // 'U'
-            && data[2] == 0x44 // 'D'
-            && data[3] == 0x31 // '1'
+        AudioPacketHeader.matches(data)
     }
 
     func applySettings(enabled: Bool, muted: Bool, volume: Float) {
@@ -97,6 +105,7 @@ final class AudioMirrorPlayer {
             self.volume = max(0, min(1, volume))
             self.playerNode.volume = (enabled && !muted) ? self.volume : 0
             if !enabled {
+                self.opusDecoder = nil
                 self.audioQueue.reset()
                 self.playerNode.stop()
             }
@@ -107,50 +116,41 @@ final class AudioMirrorPlayer {
         guard Self.isAudioPacket(packet) else { return }
         queue.async {
             guard self.isEnabled, session == nil || session == self.wifiSession else { return }
-            let sampleRate = Double(
-                UInt32(packet[4])
-                    | (UInt32(packet[5]) << 8)
-                    | (UInt32(packet[6]) << 16)
-                    | (UInt32(packet[7]) << 24)
-            )
-            let channels = AVAudioChannelCount(UInt16(packet[8]) | (UInt16(packet[9]) << 8))
-            let formatCode = UInt16(packet[10]) | (UInt16(packet[11]) << 8)
-            guard formatCode == 1, sampleRate >= 8000, sampleRate <= 192000,
-                  channels >= 1, channels <= 2
+            guard let header = AudioPacketHeader(packet) else {
+                if packet.starts(with: "AUD2".utf8) { self.requirePCM(session) }
+                return
+            }
+            if header.isOpus && self.requestedPCM { return }
+            guard let format = self.ensureEngine(sampleRate: header.sampleRate, channels: header.channels),
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: header.frames)
             else { return }
 
-            let payloadCount = packet.count - 12
-            let frameCount = payloadCount / (Int(channels) * 2)
-            guard frameCount > 0 else { return }
-
-            guard let format = self.ensureEngine(sampleRate: sampleRate, channels: channels),
-                  self.audioQueue.count < 5,
-                  let buffer = AVAudioPCMBuffer(
-                    pcmFormat: format,
-                    frameCapacity: AVAudioFrameCount(frameCount)
-                  )
-            else { return }
-
-            buffer.frameLength = AVAudioFrameCount(frameCount)
-            guard let floatChannels = buffer.floatChannelData else { return }
-
-            packet.withUnsafeBytes { raw in
-                let chCount = Int(channels)
-                let scale: Float = 1.0 / 32768.0
-                for frame in 0..<frameCount {
-                    for ch in 0..<chCount {
-                        let offset = 12 + (frame * chCount + ch) * 2
-                        let bits = UInt16(raw[offset]) | (UInt16(raw[offset + 1]) << 8)
-                        let s = Int16(bitPattern: bits)
-                        floatChannels[ch][frame] = Float(s) * scale
+            if header.isOpus {
+                guard self.decodeOpus(packet, into: buffer) else {
+                    self.requirePCM(session)
+                    return
+                }
+            } else {
+                self.opusDecoder = nil
+                buffer.frameLength = header.frames
+                guard let floatChannels = buffer.floatChannelData else { return }
+                packet.withUnsafeBytes { raw in
+                    let channels = Int(header.channels)
+                    for frame in 0..<Int(header.frames) {
+                        for ch in 0..<channels {
+                            let offset = AudioPacketHeader.size + (frame * channels + ch) * 2
+                            let bits = UInt16(raw[offset]) | (UInt16(raw[offset + 1]) << 8)
+                            floatChannels[ch][frame] = Float(Int16(bitPattern: bits)) / 32768
+                        }
                     }
                 }
             }
 
             guard self.audioQueue.enqueue() else { return }
             let generation = self.audioQueue.generation
-            self.playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] type in
-                guard type == .dataPlayedBack else { return }
+            // Device output latency should not occupy jitter buffer slots.
+            self.playerNode.scheduleBuffer(buffer, completionCallbackType: .dataRendered) { [weak self] type in
+                guard type == .dataRendered else { return }
                 self?.queue.async {
                     guard let self, generation == self.audioQueue.generation else { return }
                     self.audioQueue.completed(generation: generation)
@@ -163,9 +163,53 @@ final class AudioMirrorPlayer {
         }
     }
 
+    private func requirePCM(_ session: UUID?) {
+        guard let session, !requestedPCM else { return }
+        requestedPCM = true
+        opusDecoder = nil
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .strokeSpanPCMRequired, object: session)
+        }
+    }
+
+    private func decodeOpus(_ packet: Data, into output: AVAudioPCMBuffer) -> Bool {
+        if opusDecoder?.inputFormat.channelCount != output.format.channelCount {
+            var stream = AudioStreamBasicDescription()
+            stream.mFormatID = kAudioFormatOpus
+            stream.mSampleRate = 48_000
+            stream.mChannelsPerFrame = output.format.channelCount
+            stream.mFramesPerPacket = 960
+            guard let format = AVAudioFormat(streamDescription: &stream) else { return false }
+            opusDecoder = AVAudioConverter(from: format, to: output.format)
+        }
+        guard let decoder = opusDecoder else { return false }
+        let size = packet.count - AudioPacketHeader.size
+        let input = AVAudioCompressedBuffer(format: decoder.inputFormat, packetCapacity: 1, maximumPacketSize: 1275)
+        guard let descriptions = input.packetDescriptions else { return false }
+        packet.withUnsafeBytes { raw in
+            input.data.copyMemory(from: raw.baseAddress!.advanced(by: AudioPacketHeader.size), byteCount: size)
+        }
+        input.byteLength = UInt32(size)
+        input.packetCount = 1
+        descriptions[0] = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 960,
+                                                       mDataByteSize: UInt32(size))
+        var supplied = false
+        let result = decoder.convert(to: output, error: nil) { _, status in
+            guard !supplied else {
+                status.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            status.pointee = .haveData
+            return input
+        }
+        return result != .error && supplied && output.frameLength == 960
+    }
+
     func stop() {
         queue.async {
             self.wifiSession = nil
+            self.opusDecoder = nil
             self.audioQueue.reset()
             self.playerNode.stop()
             if self.engine.isRunning {

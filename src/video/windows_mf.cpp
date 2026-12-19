@@ -12,7 +12,6 @@
 #include <wrl/client.h>
 #include <cstdio>
 #include <cwchar>
-#include <vector>
 #include <memory>
 #include <chrono>
 using Microsoft::WRL::ComPtr;
@@ -89,9 +88,20 @@ struct Encoder {
     bool low_latency_ok = false;
     UINT64 index = 0;
     Clock::time_point start = Clock::now(), next = start;
-    std::vector<BYTE> bytes;
+    // A tracked sample may return to the transform's pool on its last Release.
+    ComPtr<IMFSample> output_sample;
+    ComPtr<IMFMediaBuffer> locked_output;
+
+    void release_output() {
+        if (locked_output) {
+            locked_output->Unlock();
+            locked_output.Reset();
+            output_sample.Reset();
+        }
+    }
 
     ~Encoder() {
+        release_output();
         if (mft) {
             mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
@@ -417,14 +427,17 @@ struct Encoder {
         ComPtr<IMFMediaBuffer> data;
         check("ConvertToContiguousBuffer", sample->ConvertToContiguousBuffer(&data));
         DWORD n = 0;
-        check("GetCurrentLength", data->GetCurrentLength(&n));
-        if (!n || n > 8 * 1024 * 1024) check("OutputLengthRange", E_FAIL);
-        bytes.resize(n);
         BYTE *p = nullptr;
-        check("OutputBufferLock", data->Lock(&p, nullptr, nullptr));
-        memcpy(bytes.data(), p, n);
-        data->Unlock();
-        *out = bytes.data();
+        DWORD capacity = 0;
+        check("OutputBufferLock", data->Lock(&p, &capacity, &n));
+        // Rust borrows this compressed buffer only until ss_release_output.
+        output_sample.Attach(sample.Detach());
+        locked_output.Attach(data.Detach());
+        if (!p || !n || n > capacity || n > 8 * 1024 * 1024 - 17) {
+            release_output();
+            check("OutputLengthRange", E_FAIL);
+        }
+        *out = p;
         return static_cast<int>(n);
     }
 
@@ -484,6 +497,10 @@ extern "C" int ss_next(void *p, int force, const BYTE **out) {
         fflush(stderr);
         return -1;
     }
+}
+
+extern "C" void ss_release_output(void *p) {
+    static_cast<Encoder *>(p)->release_output();
 }
 
 extern "C" int ss_set_bitrate(void *p, UINT bitrate) {

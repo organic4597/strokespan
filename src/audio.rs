@@ -1,7 +1,9 @@
 //! Low-latency PC-to-iPad audio mirroring packets (`AUD1`) and Windows WASAPI loopback capture.
 
+mod wire;
 use axum::body::Bytes;
 use tokio::sync::broadcast;
+pub(crate) use wire::WireEncoder;
 
 // A lagging receiver resumes at the newest four 20 ms packets.
 pub(crate) fn wifi_audio() -> (broadcast::Sender<Bytes>, broadcast::Receiver<Bytes>) {

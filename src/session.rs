@@ -1,3 +1,4 @@
+mod audio_lane;
 use std::collections::VecDeque;
 use std::net::{SocketAddr, SocketAddrV4, TcpListener};
 use std::sync::{
@@ -125,6 +126,9 @@ impl OverlaySink for NoopOverlay {
 }
 
 pub trait SessionBackend: Send + Sync + 'static {
+    fn with_edge_limit(&self, _edge: u16) -> Option<Arc<dyn SessionBackend>> {
+        None
+    }
     fn open_video(
         &self,
         _display: DisplayRect,
@@ -142,6 +146,12 @@ pub trait SessionBackend: Send + Sync + 'static {
     fn video_started(&self, _format: &'static str) {}
     fn audio_enabled(&self) -> bool {
         false
+    }
+    fn start_audio(
+        &self,
+        sender: tokio::sync::broadcast::Sender<Bytes>,
+    ) -> Option<crate::audio::AudioCaptureGuard> {
+        crate::audio::spawn_loopback_capture(sender)
     }
     fn mic_enabled(&self) -> bool {
         false
@@ -202,6 +212,9 @@ impl SessionServerOptions {
 
 #[derive(Clone)]
 struct SessionConfig {
+    lane: audio_lane::AudioLane,
+    split: Option<bool>,
+    viewport: Option<Viewport>,
     token: Arc<str>,
     control: SessionControl,
     display: DisplayRect,
@@ -290,6 +303,9 @@ impl BoundSessionServer {
             stopping: watch::channel(false).0,
         };
         let config = SessionConfig {
+            lane: audio_lane::AudioLane::default(),
+            split: None,
+            viewport: None,
             token: Arc::from(token.as_str()),
             control: control.clone(),
             display: options.display,
@@ -302,6 +318,7 @@ impl BoundSessionServer {
         };
         let router = Router::new()
             .route(SESSION_PATH, get(upgrade))
+            .route("/audio", get(audio_lane::upgrade_audio))
             .with_state(config);
         let handle = Handle::new();
         let acceptor = RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor::new());
@@ -492,6 +509,19 @@ async fn upgrade(
         .and_then(|v| v.to_str().ok())
         .map(crate::video::offers)
         .unwrap_or_default();
+    let mut config = config;
+    config.viewport = headers
+        .get("x-strokespan-view")
+        .and_then(|v| v.to_str().ok())
+        .and_then(Viewport::parse);
+    config.split = match headers
+        .get("x-strokespan-audio")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("split1") => Some(false),
+        Some("split1-opus") => Some(true),
+        _ => None,
+    };
     let mic = headers.get("x-strokespan-mic").is_some_and(|v| v == "MIC1");
     // MIC1 is a binary packet size, not the limit for drawing messages.
     socket
@@ -512,7 +542,56 @@ async fn upgrade(
         })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Viewport {
+    width: u16,
+    height: u16,
+    pub adaptive: bool,
+}
+
+impl Viewport {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.strip_prefix("view1:")?.split(':');
+        let width = parts.next()?.parse().ok()?;
+        let height = parts.next()?.parse().ok()?;
+        let adaptive = match parts.next()? {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        if parts.next().is_some()
+            || !(128..=8192).contains(&width)
+            || !(128..=8192).contains(&height)
+        {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            adaptive,
+        })
+    }
+    fn edge(self, display: DisplayRect) -> u16 {
+        let (w, h) = display.size();
+        let longest = i64::from(w.max(h));
+        let edge = longest
+            .min(longest * i64::from(self.width) / i64::from(w))
+            .min(longest * i64::from(self.height) / i64::from(h));
+        (edge as u16) & !1
+    }
+}
+
+pub(crate) fn quality_command(text: &str, updates: &watch::Sender<bool>) -> bool {
+    match text {
+        "video:auto:0" => updates.send_replace(false),
+        "video:auto:1" => updates.send_replace(true),
+        _ => return false,
+    };
+    true
+}
+
 pub(crate) struct VideoBudget {
+    adaptive: bool,
     interval: Duration,
     pressure: i32,
     reduction: Arc<AtomicU8>,
@@ -523,13 +602,24 @@ impl VideoBudget {
         Self {
             interval,
             pressure: 0,
+            adaptive: true,
             reduction: Arc::new(AtomicU8::new(0)),
         }
     }
     fn reduction(&self) -> u8 {
         self.reduction.load(Ordering::Relaxed)
     }
+    pub fn set_adaptive(&mut self, enabled: bool) {
+        self.adaptive = enabled;
+        self.pressure = 0;
+        if !enabled {
+            self.reduction.store(0, Ordering::Relaxed);
+        }
+    }
     fn record_wifi(&mut self, elapsed: Duration) {
+        if !self.adaptive {
+            return;
+        }
         if elapsed > Duration::from_millis(25) {
             self.reduction
                 .store((self.reduction() + 5).min(20), Ordering::Relaxed);
@@ -539,6 +629,9 @@ impl VideoBudget {
         }
     }
     pub(crate) fn record(&mut self, elapsed: Duration) {
+        if !self.adaptive {
+            return;
+        }
         self.pressure = if elapsed > self.interval {
             self.pressure.max(0) + 1
         } else if elapsed < self.interval / 2 {
@@ -578,6 +671,7 @@ impl Workers {
         display: DisplayRect,
         interval: Duration,
         codecs: Vec<crate::video::Codec>,
+        viewport: Option<Viewport>,
     ) -> Self {
         let (video_tx, compressed) = mpsc::channel(3);
         let control = crate::video::Control::default();
@@ -587,7 +681,9 @@ impl Workers {
         let (activity, wake) = watch::channel(Instant::now());
         let budget = VideoBudget::new(interval);
         let reduction = budget.reduction.clone();
-        let screen = backend.clone();
+        let screen = viewport
+            .and_then(|v| backend.with_edge_limit(v.edge(display)))
+            .unwrap_or_else(|| backend.clone());
         let capture = tokio::task::spawn_blocking(move || {
             for codec in crate::video::candidates(
                 &codecs,
@@ -659,7 +755,7 @@ async fn stream_until(
     let mut slow_writes = 0u64;
     let mut peak_video_queue = 0;
     let _audio_guard = if config.backend.audio_enabled() {
-        crate::audio::spawn_loopback_capture(audio_tx)
+        config.backend.start_audio(audio_tx)
     } else {
         None
     };
@@ -676,15 +772,36 @@ async fn stream_until(
         capture,
         mut pen,
         mut budget,
-    } = Workers::start(config.backend.clone(), display, config.interval, codecs);
+    } = Workers::start(
+        config.backend.clone(),
+        display,
+        config.interval,
+        codecs,
+        config.viewport,
+    );
+    let (updates, mut quality) = watch::channel(config.viewport.is_none_or(|v| v.adaptive));
+    budget.set_adaptive(*quality.borrow());
     let (mut writer, mut reader) = socket.split();
 
     let mut microphone = crate::audio::Microphone::open(mic, mic_enabled, mic_device).await;
     let mic_ready = microphone.ready();
     let started = Instant::now();
     let mut queue_drops = 0u64;
+    let mut invitation = None;
+    let offered = config
+        .split
+        .filter(|_| config.backend.audio_enabled())
+        .map(|opus| {
+            let (ticket, rx) = config.lane.offer();
+            invitation = Some(ticket);
+            (rx, opus)
+        });
+    let (active, mut split_audio) = watch::channel(false);
+    let lane_rx = audio_rx.resubscribe();
     let mut pen_finished = false;
     let reason = tokio::select! {
+        // Keep the main session alive after a failed or closed audio connection.
+        _ = async { audio_lane::stream(offered,lane_rx,&active).await; std::future::pending::<()>().await } => unreachable!(),
         _ = stopping.changed() => "stopped",
         _ = async {
             if let Some(deadline) = deadline {
@@ -697,6 +814,8 @@ async fn stream_until(
             "input_worker"
         }
         reason = async {
+            if config.viewport.is_some() && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"QOK1")))).await,Ok(Ok(()))) {return "quality_ack_failed";}
+            if let Some(ticket)=invitation && !matches!(timeout(write_timeout,writer.send(Message::Binary(ticket))).await,Ok(Ok(()))) {return "audio_offer_failed";}
             if mic_ready && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"MOK1")))).await,Ok(Ok(()))) {return "mic_ack_failed";}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
             heartbeat.tick().await;
@@ -705,7 +824,12 @@ async fn stream_until(
                 let mut video = None;
                 let msg = tokio::select! {
                     biased;
-                    Some(audio_pkt) = crate::audio::next_audio(&mut audio_rx, &mut skipped_audio) => Message::Binary(audio_pkt),
+                    Ok(()) = quality.changed()=>{budget.set_adaptive(*quality.borrow_and_update());continue;}
+                    Ok(()) = split_audio.changed() => {
+                        if !*split_audio.borrow_and_update() { audio_rx = audio_rx.resubscribe(); }
+                        continue;
+                    }
+                    Some(audio_pkt) = crate::audio::next_audio(&mut audio_rx, &mut skipped_audio), if !*split_audio.borrow() => Message::Binary(audio_pkt),
                     Some(packet)=compressed.recv()=>{
                         peak_video_queue = peak_video_queue.max(compressed.len()+1);
                         video = progress.classify(&packet);
@@ -752,7 +876,7 @@ async fn stream_until(
                             }).await else { break "invalid_snapshot"; };
                             ClientInput::Snapshot(snapshot)
                         } else {
-                            if control.handle(text.as_str()){continue;}
+                            if quality_command(text.as_str(),&updates) || control.handle(text.as_str()){continue;}
                             let Ok(message) = serde_json::from_str::<ClientInput>(text.as_str()) else {
                                 break "invalid_json";
                             };
@@ -774,6 +898,7 @@ async fn stream_until(
         } => reason,
     };
 
+    config.lane.clear();
     drop(input);
     drop(frames);
     drop(compressed);
@@ -1632,4 +1757,40 @@ fn budget_reduction_is_shared() {
         budget.record(Duration::from_millis(20));
     }
     assert_eq!(reduction.load(Ordering::Relaxed), 5);
+}
+
+#[cfg(test)]
+#[test]
+fn ipad_viewport_and_manual_quality_are_independent() {
+    let view = Viewport::parse("view1:1536:2048:0").unwrap();
+    assert_eq!(
+        view.edge(DisplayRect::new(-3840, 0, 0, 2160).unwrap()),
+        1536
+    );
+    assert_eq!(view.edge(DisplayRect::new(0, 0, 1080, 1920).unwrap()), 1920);
+    let split = Viewport::parse("view1:1600:720:1").unwrap();
+    assert_eq!(
+        split.edge(DisplayRect::new(0, 0, 3840, 2160).unwrap()),
+        1280
+    );
+    for invalid in [
+        "view1:0:720:1",
+        "view1:640:65000:1",
+        "view1:800:800:2",
+        "view1:800:800:1:0",
+    ] {
+        assert!(Viewport::parse(invalid).is_none());
+    }
+    let mut budget = VideoBudget::new(Duration::from_millis(16));
+    budget.record_wifi(Duration::from_millis(120));
+    assert_ne!(budget.reduction(), 0);
+    budget.set_adaptive(view.adaptive);
+    for _ in 0..1000 {
+        budget.record_wifi(Duration::from_secs(1));
+        budget.record(Duration::from_secs(1));
+    }
+    assert_eq!(budget.reduction(), 0);
+    budget.set_adaptive(split.adaptive);
+    budget.record_wifi(Duration::from_millis(120));
+    assert_eq!(budget.reduction(), 5);
 }

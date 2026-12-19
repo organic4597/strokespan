@@ -98,6 +98,19 @@ pub trait Encoder {
     /// Return one Annex B access unit, or None on a bounded capture timeout.
     fn next(&mut self, force_idr: bool) -> Result<Option<Vec<u8>>>;
 
+    /// Native encoders can packetize directly from a borrowed access unit.
+    fn next_packet(
+        &mut self,
+        force: bool,
+        codec: Codec,
+        seq: u32,
+        start: Instant,
+    ) -> Result<Option<Bytes>> {
+        self.next(force)?
+            .map(|bytes| packet(codec, seq, start.elapsed().as_micros() as u64, &bytes))
+            .transpose()
+    }
+
     /// Adapt encoder bitrate to sustained transport pressure.
     fn set_congestion(&mut self, _reduction: u8) -> Result<()> {
         Ok(())
@@ -108,7 +121,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Default)]
@@ -140,13 +153,13 @@ impl Control {
         reduction: Arc<AtomicU8>,
         interval: Duration,
     ) -> Result<()> {
-        use std::time::Instant;
         let start = Instant::now();
         let mut seq = 0u32;
         let mut waiting = true;
         let mut requested = start;
         let mut last_reduction = u8::MAX;
         let mut bitrate_failed = false;
+        let mut sent_at = None::<Instant>;
         let mut last_forced = None::<Instant>;
         while !tx.is_closed() && !self.fallback.load(Ordering::Acquire) {
             // This is the only producer. Waiting before capture preserves the reference chain.
@@ -172,9 +185,18 @@ impl Control {
                 }
                 last_reduction = level;
             }
-            if level > 0 && !waiting {
+            // Charge congestion once per sent frame, including time blocked on the queue.
+            if let Some(sent) = sent_at.take()
+                && level > 0
+                && !waiting
+            {
                 let delay = if bitrate_failed { 20 } else { level };
-                std::thread::sleep(interval * u32::from(delay) / 20);
+                if let Some(remaining) =
+                    (interval * u32::from(delay) / 20).checked_sub(sent.elapsed())
+                {
+                    std::thread::sleep(remaining);
+                    continue;
+                }
             }
             // Keep polling asynchronous encoders while a requested IDR is in flight.
             let force =
@@ -182,10 +204,9 @@ impl Control {
             if force {
                 last_forced = Some(Instant::now());
             }
-            let Some(bytes) = encoder.next(force)? else {
+            let Some(frame) = encoder.next_packet(force, codec, seq, start)? else {
                 continue;
             };
-            let frame = packet(codec, seq, start.elapsed().as_micros() as u64, &bytes)?;
             let mask = if codec == Codec::H264 { 7 } else { 15 };
             if waiting && frame[4] & mask != mask {
                 continue;
@@ -199,7 +220,10 @@ impl Control {
             }
             seq = seq.wrapping_add(1);
             match tx.try_send(frame) {
-                Ok(()) => waiting = false,
+                Ok(()) => {
+                    waiting = false;
+                    sent_at = Some(Instant::now());
+                }
                 Err(mpsc::error::TrySendError::Closed(_)) => break,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     if !waiting {
@@ -217,13 +241,14 @@ pub fn settings(width: u32, height: u32, edge: u16) -> (u32, u32, u32) {
     let longest = width.max(height).max(1);
     let target = u32::from(edge).min(longest);
     let scale = |n: u32| ((u64::from(n) * u64::from(target) / u64::from(longest)) as u32) & !1;
-    let mbps = match edge {
+    let (w, h) = (scale(width), scale(height));
+    let mbps = match w.max(h) {
         ..=1280 => 6,
         1281..=1600 => 12,
         1601..=1920 => 20,
         _ => 35,
     };
-    (scale(width), scale(height), mbps * 1_000_000)
+    (w, h, mbps * 1_000_000)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -284,4 +309,50 @@ fn stalled_writer_does_not_reencode_or_flush_old_audio() {
     let oldest = writer.join().unwrap();
     result.unwrap();
     assert_eq!(oldest, 12);
+}
+
+#[test]
+fn congestion_paces_frames_once_and_idr_recovery_skips_deltas() {
+    struct AsyncScreen(Control, usize);
+    impl Encoder for AsyncScreen {
+        fn next(&mut self, _: bool) -> Result<Option<Vec<u8>>> {
+            self.1 += 1;
+            match self.1 {
+                1 | 12 => Ok(Some(vec![
+                    0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0x80,
+                ])),
+                2..=9 => Ok(None),
+                10 => {
+                    self.0.handle("video:idr");
+                    Ok(None)
+                }
+                11 => Ok(Some(vec![0, 0, 1, 0x41, 0x80])),
+                13 => {
+                    self.0.handle("video:jpeg");
+                    Ok(None)
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    let control = Control::default();
+    let (tx, mut rx) = mpsc::channel(5);
+    let start = std::time::Instant::now();
+    control
+        .stream(
+            &mut AsyncScreen(control.clone(), 0),
+            Codec::H264,
+            &tx,
+            Arc::new(AtomicU8::new(20)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+    assert!(start.elapsed() < Duration::from_millis(350));
+    assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"VSELh264"));
+    for seq in 0..2u32 {
+        let frame = rx.try_recv().unwrap();
+        assert_eq!(frame[4], 7);
+        assert_eq!(&frame[5..9], &seq.to_le_bytes());
+    }
+    assert!(rx.is_empty());
 }

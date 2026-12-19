@@ -57,6 +57,15 @@ enum InputMode: String, CaseIterable, Identifiable {
     }
 }
 
+struct VideoViewport {
+    var width: Int
+    var height: Int
+    var adaptive: Bool
+
+    var offer: String { "view1:\(width):\(height):\(adaptive ? 1 : 0)" }
+    var command: String { adaptive ? "video:auto:1" : "video:auto:0" }
+}
+
 @MainActor
 final class DisplayConnection: ObservableObject {
     enum Status: Equatable {
@@ -84,6 +93,11 @@ final class DisplayConnection: ObservableObject {
     private let defaults = UserDefaults.standard
     private var session: URLSession?
     private var socket: URLSessionWebSocketTask?
+    var viewport: VideoViewport?
+    private var supportsQuality = false
+    private var audioSocket: URLSessionWebSocketTask?
+    private var audioTask: Task<Void, Never>?
+    private var playbackID: UUID?
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var sendTask: Task<Void, Never>?
@@ -223,6 +237,8 @@ final class DisplayConnection: ObservableObject {
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         let micID = registeredHost.map { "account:" + $0 } ?? "tls:" + pairing.fingerprint
         var request = URLRequest(url: pairing.endpoint)
+        request.setValue(viewport?.offer, forHTTPHeaderField: "X-StrokeSpan-View")
+        request.setValue("split1-opus", forHTTPHeaderField: "X-StrokeSpan-Audio")
         request.setValue("PEN1", forHTTPHeaderField: "X-StrokeSpan-Pen")
         request.setValue("MIC1", forHTTPHeaderField: "X-StrokeSpan-Mic")
         request.setValue((H264Decoder.codecs + ["jpeg"]).joined(separator: ","), forHTTPHeaderField: "X-StrokeSpan-Codecs")
@@ -256,6 +272,7 @@ final class DisplayConnection: ObservableObject {
         socket.resume()
 
         let playback = UUID()
+        playbackID = playback
         AudioMirrorPlayer.shared.beginWiFi(playback)
         receiveTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -263,7 +280,9 @@ final class DisplayConnection: ObservableObject {
                     let message = try await socket.receive()
                     guard !Task.isCancelled else { return }
                     guard case let .data(data) = message else { throw URLError(.cannotDecodeContentData) }
-                    if data.count == 4 && (data == Data("POK1".utf8) || data == Data("MOK1".utf8)) {
+                    if data.count == 36 && data.starts(with: "SND1".utf8) {
+                        await self?.openAudio(ticket: data.dropFirst(4), endpoint: pairing.endpoint, playback: playback)
+                    } else if data.count == 4 && (data == Data("POK1".utf8) || data == Data("MOK1".utf8) || data == Data("QOK1".utf8)) {
                         await self?.acknowledge(data, on: socket, micID: micID)
                     } else if AudioMirrorPlayer.isAudioPacket(data) {
                         AudioMirrorPlayer.shared.enqueue(packet: data, session: playback)
@@ -305,8 +324,53 @@ final class DisplayConnection: ObservableObject {
         }
     }
 
+    func setAdaptiveQuality(_ enabled: Bool) {
+        viewport?.adaptive = enabled
+        guard supportsQuality, let viewport, let socket else { return }
+        socket.send(.string(viewport.command)) { _ in }
+    }
+
+    func usePCM(for id: UUID) {
+        guard playbackID == id else { return }
+        audioTask?.cancel()
+        audioSocket?.cancel(with: .goingAway, reason: nil)
+        audioTask = nil
+        audioSocket = nil
+    }
+
+    private func openAudio(ticket: Data, endpoint: URL, playback: UUID) {
+        guard playbackID == playback, audioSocket == nil, let session,
+              ticket.count == 32, ticket.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return }
+        var request = URLRequest(url: endpoint.deletingLastPathComponent().appendingPathComponent("audio"))
+        request.setValue("Bearer " + String(decoding: ticket, as: UTF8.self), forHTTPHeaderField: "Authorization")
+        let stream = session.webSocketTask(with: request)
+        stream.maximumMessageSize = 64 * 1024
+        audioSocket = stream
+        stream.resume()
+        audioTask = Task.detached(priority: .userInitiated) {
+            defer { stream.cancel(with: .goingAway, reason: nil) }
+            do {
+                while !Task.isCancelled {
+                    let message = try await stream.receive()
+                    guard !Task.isCancelled, case let .data(data) = message else { return }
+                    if data == Data("AOK1".utf8) { continue }
+                    guard AudioMirrorPlayer.isAudioPacket(data) else { return }
+                    AudioMirrorPlayer.shared.enqueue(packet: data, session: playback)
+                }
+            } catch {
+                // The host resumes PCM over the main socket when this connection closes.
+                return
+            }
+        }
+    }
+
     private func acknowledge(_ data: Data, on socket: URLSessionWebSocketTask, micID: String) {
         guard self.socket === socket else { return }
+        if data == Data("QOK1".utf8) {
+            supportsQuality = true
+            if let viewport { setAdaptiveQuality(viewport.adaptive) }
+            return
+        }
         if data == Data("POK1".utf8) { virtualPen = true; return }
         guard !microphone.available else { return }
         microphone.connect(micID) { [weak self] packet, done in
@@ -344,6 +408,9 @@ final class DisplayConnection: ObservableObject {
     }
 
     private func stop() {
+        if let playbackID { usePCM(for: playbackID) }
+        playbackID = nil
+        supportsQuality = false
         virtualPen = false
         microphone.disconnect()
         receiveTask?.cancel()

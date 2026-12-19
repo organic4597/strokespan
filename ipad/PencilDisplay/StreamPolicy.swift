@@ -248,6 +248,40 @@ final class LatestFrameDecoder<Output: Sendable> {
     }
 }
 
+struct AudioPacketHeader {
+    static let size = 12
+    let sampleRate: Double
+    let channels: UInt32
+    let frames: UInt32
+    let isOpus: Bool
+
+    static func matches(_ packet: Data) -> Bool {
+        packet.count >= size && (packet.starts(with: "AUD1".utf8) || packet.starts(with: "AUD2".utf8))
+    }
+
+    init?(_ packet: Data) {
+        guard Self.matches(packet) else { return nil }
+        let start = packet.startIndex
+        func word(_ offset: Int) -> UInt32 {
+            UInt32(packet[start + offset]) | (UInt32(packet[start + offset + 1]) << 8)
+        }
+        sampleRate = Double(word(4) | (word(6) << 16))
+        channels = word(8)
+        guard (1...2).contains(channels) else { return nil }
+        isOpus = packet[start + 3] == 0x32
+        let bytes = packet.count - Self.size
+        if isOpus {
+            guard word(10) == 2, sampleRate == 48_000, (1...1275).contains(bytes) else { return nil }
+            frames = 960
+        } else {
+            let stride = Int(channels) * 2
+            guard word(10) == 1, (8000...192000).contains(sampleRate), bytes > 0,
+                  bytes.isMultiple(of: stride), bytes / stride <= Int(sampleRate) / 10 else { return nil }
+            frames = UInt32(bytes / stride)
+        }
+    }
+}
+
 struct AudioQueuePolicy {
     private(set) var generation: UInt64 = 0
     private(set) var count = 0
@@ -257,7 +291,8 @@ struct AudioQueuePolicy {
     var shouldStart: Bool { count >= startThreshold }
 
     mutating func enqueue() -> Bool {
-        guard count < 5 else { return false }
+        // Room for a four-packet Wi-Fi burst on top of recovery preroll.
+        guard count < 8 else { return false }
         count += 1
         return true
     }

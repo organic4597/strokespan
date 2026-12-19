@@ -76,6 +76,7 @@ impl pencil_display::session::OverlaySink for RecordingOverlay {
 
 struct TestBackend {
     overlay: RecordingOverlay,
+    audio: Mutex<Option<tokio::sync::broadcast::Sender<axum::body::Bytes>>>,
     fail_at: &'static [usize],
     events: Arc<Mutex<Vec<PixelPen>>>,
     notify: Arc<Notify>,
@@ -85,6 +86,7 @@ impl TestBackend {
     fn new() -> Self {
         Self {
             overlay: RecordingOverlay::default(),
+            audio: Mutex::new(None),
             fail_at: &[],
             events: Arc::new(Mutex::new(Vec::new())),
             notify: Arc::new(Notify::new()),
@@ -114,6 +116,16 @@ impl pencil_display::video::Encoder for StaticScreen {
     }
 }
 impl SessionBackend for TestBackend {
+    fn audio_enabled(&self) -> bool {
+        true
+    }
+    fn start_audio(
+        &self,
+        sender: tokio::sync::broadcast::Sender<axum::body::Bytes>,
+    ) -> Option<pencil_display::audio::AudioCaptureGuard> {
+        *self.audio.lock().unwrap() = Some(sender);
+        None
+    }
     fn open_overlay(
         &self,
         _: DisplayRect,
@@ -804,5 +816,91 @@ async fn wifi_mic_allows_large_replacement_before_desktop_input() {
     );
     assert_eq!(*server.backend.overlay.0.lock().unwrap(), 65_537);
     socket.close(None).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn audio_lane_is_single_use_and_ends_with_video() {
+    exercise_lane(false).await;
+}
+
+#[tokio::test]
+async fn opus_lane_failure_restores_pcm_and_keeps_video() {
+    exercise_lane(true).await;
+}
+
+async fn exercise_lane(opus: bool) {
+    let server = TestServer::start().await;
+    let mut request = format!("wss://{}{SESSION_PATH}", server.addr)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", server.token).parse().unwrap(),
+    );
+    request.headers_mut().insert(
+        "x-strokespan-audio",
+        HeaderValue::from_static(if opus { "split1-opus" } else { "split1" }),
+    );
+    let (mut video, _) = client_async(request, server.connect_tls().await)
+        .await
+        .unwrap();
+    let ticket = next_binary_frame(&mut video).await;
+    assert!(ticket.starts_with(b"SND1"));
+    let key = std::str::from_utf8(&ticket[4..]).unwrap();
+    let audio_request = |token: &str| {
+        let mut req = format!("wss://{}/audio", server.addr)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        req
+    };
+    assert!(
+        matches!(client_async(audio_request(&server.token),server.connect_tls().await).await,Err(WsError::Http(r)) if r.status()==StatusCode::UNAUTHORIZED)
+    );
+    let (mut audio, _) = client_async(audio_request(key), server.connect_tls().await)
+        .await
+        .unwrap();
+    assert_eq!(next_binary_frame(&mut audio).await, b"AOK1");
+    assert!(
+        matches!(client_async(audio_request(key),server.connect_tls().await).await,Err(WsError::Http(r)) if r.status()==StatusCode::UNAUTHORIZED)
+    );
+    // Leave the video socket unread while sending a synthetic audio stream.
+    let sender = server.backend.audio.lock().unwrap().clone().unwrap();
+    if opus {
+        let pcm = pencil_display::audio::encode_pcm16_packet(48_000, 2, &[1; 1920]);
+        sender.send(pcm.clone()).unwrap();
+        assert!(next_binary_frame(&mut audio).await.starts_with(b"AUD2"));
+        audio.close(None).await.unwrap();
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                sender.send(pcm.clone()).unwrap();
+                let frame = next_binary_frame(&mut video).await;
+                if frame == pcm {
+                    break;
+                }
+                assert_valid_jpeg(&frame);
+            }
+        })
+        .await
+        .unwrap();
+        video.close(None).await.unwrap();
+        server.shutdown().await;
+        return;
+    }
+    for i in 0..64u8 {
+        let packet = axum::body::Bytes::from(vec![i; 3840]);
+        sender.send(packet.clone()).unwrap();
+        assert_eq!(next_binary_frame(&mut audio).await, packet);
+    }
+    video.close(None).await.unwrap();
+    let ended = timeout(TEST_TIMEOUT, audio.next()).await.unwrap();
+    assert!(matches!(
+        ended,
+        None | Some(Err(_)) | Some(Ok(WsMessage::Close(_)))
+    ));
     server.shutdown().await;
 }

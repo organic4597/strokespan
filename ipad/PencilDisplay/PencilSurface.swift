@@ -63,30 +63,71 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     }
     private var updateLink: AnyObject?
     private var current: UIImage?
+    private var videoFormat: CMVideoFormatDescription?
+    private var waitingForVideo = false
 
     func display(_ image: UIImage) {
         guard current !== image else { return }
+        let resized = current?.size != image.size
         current = image
-        updateWritingCanvasFrame()
+        if resized { updateWritingCanvasFrame() }
         if let buffer = image.ciImage?.pixelBuffer {
-            var format: CMVideoFormatDescription?
-            var sample: CMSampleBuffer?
-            var timing = CMSampleTimingInfo(duration: .invalid,
-                presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
-            if video.status == .failed || !video.isReadyForMoreMediaData { video.flush() }
-            if CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer,
-                formatDescriptionOut: &format) == noErr, let format,
-               CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer,
-                formatDescription: format, sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample {
-                imageView.image = nil
-                video.isHidden = false
-                video.enqueue(sample)
+            if video.status == .failed || video.requiresFlushToResumeDecoding {
+                stopWaitingForVideo()
+                video.flush()
+            }
+            guard !waitingForVideo else { return }
+            if !video.isReadyForMoreMediaData {
+                waitingForVideo = true
+                video.requestMediaDataWhenReady(on: .main) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.waitingForVideo, self.video.isReadyForMoreMediaData,
+                              let latest = self.current, let pixel = latest.ciImage?.pixelBuffer else { return }
+                        self.stopWaitingForVideo()
+                        self.enqueue(pixel, image: latest)
+                    }
+                }
                 return
             }
+            enqueue(buffer, image: image)
+        } else {
+            showStill(image)
         }
+    }
+
+    private func stopWaitingForVideo() {
+        guard waitingForVideo else { return }
+        waitingForVideo = false
+        video.stopRequestingMediaData()
+    }
+
+    private func enqueue(_ buffer: CVPixelBuffer, image: UIImage) {
+        if let format = videoFormat, !CMVideoFormatDescriptionMatchesImageBuffer(format, imageBuffer: buffer) {
+            videoFormat = nil
+        }
+        if videoFormat == nil {
+            guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer,
+                formatDescriptionOut: &videoFormat) == noErr else { showStill(image); return }
+        }
+        var sample: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(duration: .invalid,
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+        guard let videoFormat, CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer,
+            formatDescription: videoFormat, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
+            let sample else { showStill(image); return }
+        if video.isHidden {
+            imageView.image = nil
+            video.isHidden = false
+        }
+        video.enqueue(sample)
+    }
+
+    private func showStill(_ image: UIImage) {
+        stopWaitingForVideo()
         if !video.isHidden { video.flushAndRemoveImage(); video.isHidden = true }
         imageView.image = image
     }
+
     var send: ((PenSample) -> Void)?
     var sendSnapshot: ((OverlaySnapshot) -> Void)?
     var onCycleMode: (() -> Void)?
@@ -229,6 +270,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     }
 
     deinit {
+        if waitingForVideo { video.stopRequestingMediaData() }
         NotificationCenter.default.removeObserver(self)
     }
 

@@ -146,14 +146,30 @@ struct StreamPolicyChecks {
         retry.select(nil)
         precondition(!retry.accepts(authorized) && retry.target == nil)
 
+        let opus = Data([65, 85, 68, 50, 128, 187, 0, 0, 2, 0, 2, 0, 252, 255, 254])
+        precondition(AudioPacketHeader(opus)?.frames == 960)
+        precondition(AudioPacketHeader(opus)?.isOpus == true)
+        precondition(AudioPacketHeader(opus.prefix(12)) == nil)
+        precondition(AudioPacketHeader(opus + Data(count: 1273)) == nil)
+        for index in [3, 4, 8, 10] {
+            var invalid = opus
+            invalid[index] = 0
+            precondition(AudioPacketHeader(invalid) == nil)
+        }
+        let pcm = Data([65, 85, 68, 49, 68, 172, 0, 0, 1, 0, 1, 0, 42, 0])
+        precondition(AudioPacketHeader(pcm)?.frames == 1)
+        precondition(AudioPacketHeader(pcm)?.sampleRate == 44_100)
+        precondition(AudioPacketHeader(pcm.dropLast()) == nil)
+        precondition(AudioPacketHeader((Data([0]) + pcm).dropFirst())?.channels == 1)
+
         var audio = AudioQueuePolicy()
         let first = audio.generation
         precondition(!audio.shouldStart)
         for _ in 0..<2 { precondition(audio.enqueue() && !audio.shouldStart) }
         precondition(audio.enqueue() && audio.shouldStart)
-        for _ in 0..<2 { precondition(audio.enqueue()) }
-        precondition(!audio.enqueue() && audio.count == 5)
-        for _ in 0..<5 { audio.completed(generation: first) }
+        for _ in 0..<5 { precondition(audio.enqueue()) }
+        precondition(!audio.enqueue() && audio.count == 8)
+        for _ in 0..<8 { audio.completed(generation: first) }
         precondition(audio.count == 0 && !audio.shouldStart)
         for _ in 0..<3 { precondition(audio.enqueue() && !audio.shouldStart) }
         precondition(audio.enqueue() && audio.shouldStart)
@@ -171,6 +187,17 @@ struct StreamPolicyChecks {
         precondition(audio.count == 1)
         audio.completed(generation: current)
         precondition(audio.count == 0)
+
+        // Thirty minutes at 50 Hz: stalls up to 60 ms, then catch-up bursts.
+        audio.reset()
+        for _ in 0..<4 { precondition(audio.enqueue()) }
+        let arrivals = [1, 0, 0, 0, 4, 1, 0, 2, 1, 1]
+        for tick in 0..<90_000 {
+            for _ in 0..<arrivals[tick % arrivals.count] { precondition(audio.enqueue()) }
+            audio.completed(generation: audio.generation)
+            precondition((1...4).contains(audio.count))
+        }
+        precondition(audio.count == 4)
 
         var delivered: [Int] = []
         let decoder = LatestFrameDecoder<Int>(decode: { Int($0[0]) }) { value, ms in

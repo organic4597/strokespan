@@ -12,6 +12,8 @@ struct PencilDisplayApp: App {
 }
 
 private struct DisplayScreen: View {
+    @Environment(\.displayScale) private var displayScale
+    @AppStorage("adaptiveVideoQuality") private var adaptiveQuality = true
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @StateObject private var connection = DisplayConnection()
@@ -58,6 +60,22 @@ private struct DisplayScreen: View {
                 setup
             }
         }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { updateViewport(proxy.size) }
+                    .onChange(of: proxy.size) { updateViewport($0) }
+                    .onChange(of: barCollapsed) { _ in updateViewport(proxy.size) }
+                    .onChange(of: displayScale) { _ in updateViewport(proxy.size) }
+            }
+        }
+        .onChange(of: adaptiveQuality) { enabled in
+            connection.setAdaptiveQuality(enabled)
+            usb.setAdaptiveQuality(enabled)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .strokeSpanPCMRequired)) { notification in
+            if let id = notification.object as? UUID { connection.usePCM(for: id) }
+        }
         .onChange(of: connection.frame) { frame in
             if let frame { heldFrame = frame }
         }
@@ -77,7 +95,7 @@ private struct DisplayScreen: View {
             MicrophoneStopButton(mic: usb.active ? usb.microphone : connection.microphone)
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(settings: settings, mode: $mode, mic: usb.active ? usb.microphone : connection.microphone)
+            SettingsSheet(settings: settings, adaptiveQuality: $adaptiveQuality, mode: $mode, mic: usb.active ? usb.microphone : connection.microphone)
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
             connection.microphone.stop()
@@ -105,6 +123,15 @@ private struct DisplayScreen: View {
     }
 
     // MARK: - Streaming
+
+    private func updateViewport(_ size: CGSize) {
+        let width = Int(size.width * displayScale)
+        let height = Int((size.height - (barCollapsed ? 0 : 52)) * displayScale)
+        guard width >= 128, height >= 128 else { return }
+        let view = VideoViewport(width: width, height: height, adaptive: adaptiveQuality)
+        connection.viewport = view
+        usb.viewport = view
+    }
 
     private func sendOverlay(_ command: PenSample.OverlayCommand) {
         let sample = PenSample.command(command)
@@ -1014,6 +1041,7 @@ private struct MicrophoneStopButton: View {
 
 private struct SettingsSheet: View {
     @ObservedObject var settings: AppSettings
+    @Binding var adaptiveQuality: Bool
     @Binding var mode: InputMode
     @ObservedObject var mic: Microphone
     @State private var confirmMic = false
@@ -1023,6 +1051,14 @@ private struct SettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Toggle("Automatic Video Quality", isOn: $adaptiveQuality)
+                        .frame(minHeight: 44)
+                } header: {
+                    Text("Video Mirroring")
+                } footer: {
+                    Text("Adjust video quality and frame rate when the connection slows down. When off, the host keeps its selected quality. Both modes fit the iPad window at connection time.")
+                }
                 Section("Audio Mirroring") {
                     Toggle("Play PC Audio on iPad", isOn: $settings.audioEnabled)
                     Toggle("Mute Speaker", isOn: $settings.audioMuted)

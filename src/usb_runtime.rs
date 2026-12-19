@@ -245,7 +245,16 @@ async fn run(
         capture,
         pen,
         mut budget,
-    } = Workers::start(backend.clone(), display, interval, media.codecs);
+    } = Workers::start(
+        backend.clone(),
+        display,
+        interval,
+        media.codecs,
+        media.viewport,
+    );
+    let (updates, mut quality) =
+        tokio::sync::watch::channel(media.viewport.is_none_or(|v| v.adaptive));
+    budget.set_adaptive(*quality.borrow());
     let (mut writer, mut reader) = socket.split();
     let mut microphone =
         crate::audio::Microphone::open(media.microphone, mic_enabled, mic_device).await;
@@ -254,6 +263,7 @@ async fn run(
         _ = cancel => Ok(()),
         _ = input.closed() => Ok(()),
         result = async {
+            if media.viewport.is_some(){timeout(Duration::from_secs(4),writer.send(Message::Binary(axum::body::Bytes::from_static(b"QOK1")))).await??;}
             if mic_ready {timeout(Duration::from_secs(4),writer.send(Message::Binary(axum::body::Bytes::from_static(b"MOK1")))).await??;}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
             heartbeat.tick().await;
@@ -262,6 +272,7 @@ async fn run(
                 let mut video = None;
                 let message = tokio::select! {
                     biased;
+                    Ok(()) = quality.changed()=>{budget.set_adaptive(*quality.borrow_and_update());continue;}
                     Some(audio_pkt) = crate::audio::next_audio(&mut audio_rx, &mut skipped_audio) => Message::Binary(audio_pkt),
                     Some(packet)=compressed.recv()=>{
                         video = progress.classify(&packet);
@@ -288,7 +299,7 @@ async fn run(
                     Some(Ok(Message::Binary(data)))=>ensure!(microphone.accept(&data),"unexpected binary packet"),
                     Some(Ok(Message::Text(text))) => {
                         ensure!(text.len()<=INPUT_LIMIT,"oversized USB control");
-                        if control.handle(text.as_str()){continue;}
+                        if crate::session::quality_command(text.as_str(),&updates) || control.handle(text.as_str()){continue;}
                         let message: ClientInput = serde_json::from_str(&text)?;
                         let accepted = match message {
                             ClientInput::Sample(sample) => queue_sample_counted(&input, sample, display, &mut drops).await,

@@ -19,6 +19,7 @@ final class H264Decoder {
     private var requested = false
     private var failed = false
     private let queue = DispatchQueue(label: "StrokeSpan.video", qos: .userInteractive)
+    private let latest = LatestDecodedFrame<(CVPixelBuffer, Int)>()
     private let slots = DispatchSemaphore(value: 3)
     private let deliver: @MainActor (UIImage, Int) -> Void
     private let control: @MainActor (String) -> Void
@@ -53,24 +54,18 @@ final class H264Decoder {
         }
         queue.async { [weak self] in
             guard let self else { return }
+            defer { self.slots.signal() }
             let start = CACurrentMediaTime()
-            guard !self.failed else { self.slots.signal(); return }
-            guard let packet = VideoPacket(data, codec: self.codec) else {
-                self.slots.signal(); self.fallback(); return
-            }
-            guard self.sequence.accept(packet) else {
-                self.slots.signal()
-                self.requestIDR()
-                return
-            }
+            guard !self.failed else { return }
+            guard let packet = VideoPacket(data, codec: self.codec) else { self.fallback(); return }
+            guard self.sequence.accept(packet) else { self.requestIDR(); return }
             self.requested = false
-            guard let image = self.decode(packet) else {
-                self.slots.signal(); self.fallback(); return
-            }
+            guard let buffer = self.decode(packet) else { self.fallback(); return }
             let ms = Int((CACurrentMediaTime() - start) * 1000)
+            guard self.latest.offer((buffer, ms)) else { return }
             DispatchQueue.main.async { [weak self] in
-                self?.deliver(image, ms)
-                self?.slots.signal()
+                guard let self, let (pixelBuffer, latency) = self.latest.take() else { return }
+                self.deliver(UIImage(ciImage: CIImage(cvPixelBuffer: pixelBuffer)), latency)
             }
         }
     }
@@ -110,43 +105,37 @@ final class H264Decoder {
         return true
     }
 
-    private func decode(_ packet: VideoPacket) -> UIImage? {
-        let types: [UInt8] = codec == .h264 ? [7,8] : [32,33,34]
-        var sets = [UInt8:Data]()
-        var payload = Data()
-        var idr = false
-        for nal in packet.nals {
-            let type = codec == .h264 ? nal[0] & 31 : (nal[0] >> 1) & 63
-            if types.contains(type) { sets[type] = nal; continue }
-            if codec == .h264 ? type == 5 : (type == 19 || type == 20) { idr = true }
-            var length = UInt32(nal.count).bigEndian
-            withUnsafeBytes(of: &length) { payload.append(contentsOf: $0) }
-            payload.append(nal)
-        }
-        guard idr == (packet.flags & 1 != 0), !payload.isEmpty else { return nil }
-        if idr {
-            guard sets.count == types.count, configure(types.compactMap { sets[$0] }) else { return nil }
+    private func decode(_ packet: VideoPacket) -> CVPixelBuffer? {
+        guard packet.sampleSize > 0 else { return nil }
+        if packet.flags & 1 != 0 {
+            let types: [UInt8] = codec == .h264 ? [7,8] : [32,33,34]
+            // Session parameters outlive the packet; detach only these small slices.
+            let sets = types.compactMap { packet.parameterSets[$0] }.map { $0.subdata(in: $0.indices) }
+            guard sets.count == types.count, configure(sets) else { return nil }
         }
         guard let session, let format, packet.ptsUS <= UInt64(Int64.max) else { return nil }
+        var count = packet.sampleSize
         var block: CMBlockBuffer?
+        var pointer: UnsafeMutablePointer<CChar>?
+        var contiguous = 0
         guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil,
-            blockLength: payload.count, blockAllocator: nil, customBlockSource: nil, offsetToData: 0,
-            dataLength: payload.count, flags: 0, blockBufferOut: &block) == noErr, let block,
-            payload.withUnsafeBytes({ CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block,
-                offsetIntoDestination: 0, dataLength: $0.count) }) == noErr else { return nil }
+            blockLength: count, blockAllocator: nil, customBlockSource: nil, offsetToData: 0,
+            dataLength: count, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == noErr,
+            let block, CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &contiguous,
+                totalLengthOut: nil, dataPointerOut: &pointer) == noErr, contiguous == count, let pointer else { return nil }
+        packet.writeSample(to: UnsafeMutableRawBufferPointer(start: pointer, count: count))
         var timing = CMSampleTimingInfo(duration: .invalid,
             presentationTimeStamp: CMTime(value: Int64(packet.ptsUS), timescale: 1_000_000), decodeTimeStamp: .invalid)
-        var count = payload.count
         var sample: CMSampleBuffer?
         guard CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format,
             sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
             sampleSizeEntryCount: 1, sampleSizeArray: &count, sampleBufferOut: &sample) == noErr,
             let sample else { return nil }
         // No asynchronous decompression or frame reordering on this serial queue.
-        var decoded: UIImage?
+        var decoded: CVPixelBuffer?
         let result = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [],
             infoFlagsOut: nil) { status, _, buffer, _, _ in
-            if status == noErr, let buffer { decoded = UIImage(ciImage: CIImage(cvPixelBuffer: buffer)) }
+            if status == noErr { decoded = buffer }
         }
         return result == noErr ? decoded : nil
     }

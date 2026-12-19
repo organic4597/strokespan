@@ -15,7 +15,7 @@ struct VideoChecks {
         precondition(VideoPacket(packet(0, 0, [0,0,1,0x81,1]), codec: .h264) == nil)
         precondition(VideoPacket(packet(0, 8, [0,0,1,0x40,0,1]), codec: .hevc) == nil)
         let mixed = packet(0, 6, [0,0,1,0x67,2,0,0,0,1,0x68,3])
-        precondition(VideoPacket(mixed, codec: .h264)?.nals == [Data([0x67,2]), Data([0x68,3])])
+        precondition(VideoPacket(mixed, codec: .h264)?.parameterSets == [7: Data([0x67,2]), 8: Data([0x68,3])])
         precondition(VideoPacket(packet(0, 8), codec: .h264) == nil)
         precondition(VideoPacket(packet(0, 16), codec: .hevc) == nil)
         precondition(VideoPacket(packet(0, 0, [0,0,1,0x26]), codec: .hevc) == nil)
@@ -24,6 +24,25 @@ struct VideoChecks {
         precondition(VideoPacket(packet(0, 0, [0,0,1]), codec: .h264) == nil)
         precondition(VideoPacket(packet(0, 0, [2,0,0,1,0x65]), codec: .h264) == nil)
         precondition(VideoPacket(Data(vector.prefix(16)), codec: .h264) == nil)
+        var wrapped = Data([0xff, 0xff])
+        wrapped.append(packet(42, 0, [0,0,1,0x41,2,0,0,0,1,0x41,3,4]))
+        let sliced = VideoPacket(wrapped.dropFirst(2), codec: .h264)!
+        wrapped.removeAll()
+        precondition(sliced.seq == 42 && sliced.nals.first?.first == 0x41)
+        var sample = Data(count: 13)
+        sample.withUnsafeMutableBytes { sliced.writeSample(to: $0) }
+        precondition(sample == Data([0,0,0,2,0x41,2,0,0,0,3,0x41,3,4]))
+        let hevc = VideoPacket(packet(1, 15, [0,0,1,64,1,2, 0,0,1,66,1,3,
+            0,0,1,68,1,4, 0,0,1,38,1,5]), codec: .hevc)!
+        precondition(hevc.sampleSize == 7)
+        var key = Data(count: hevc.sampleSize)
+        key.withUnsafeMutableBytes { hevc.writeSample(to: $0) }
+        precondition(key == Data([0,0,0,3,38,1,5]))
+        let pending = LatestDecodedFrame<Int>()
+        precondition(pending.offer(1))
+        for i in 2...100 { precondition(!pending.offer(i)) }
+        precondition(pending.take() == 100 && pending.take() == nil)
+        precondition(pending.offer(101) && pending.take() == 101)
         var bad = vector; bad[0] = 0
         precondition(VideoPacket(Data(bad), codec: .h264) == nil)
         let nal = [UInt8]([0,0,1,0x41,0x80])
