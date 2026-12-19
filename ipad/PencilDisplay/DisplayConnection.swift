@@ -57,6 +57,30 @@ enum InputMode: String, CaseIterable, Identifiable {
     }
 }
 
+final class AckState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var enabled = false
+    private var inFlight = 0
+
+    func setEnabled(_ value: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        enabled = value
+        inFlight = 0
+    }
+
+    func begin() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard enabled, inFlight < 8 else { return false }
+        inFlight += 1
+        return true
+    }
+
+    func finish() {
+        lock.lock(); defer { lock.unlock() }
+        inFlight = max(0, inFlight - 1)
+    }
+}
+
 struct VideoViewport {
     var width: Int
     var height: Int
@@ -96,7 +120,7 @@ final class DisplayConnection: ObservableObject {
     var viewport: VideoViewport?
     private var supportsQuality = false
     private var supportsFeedback = false
-    private var supportsAck = false
+    private let ackState = AckState()
     private var negotiatedViewport: VideoViewport?
     private var viewportTask: Task<Void, Never>?
     private var audioSocket: URLSessionWebSocketTask?
@@ -336,7 +360,7 @@ final class DisplayConnection: ObservableObject {
                     let rtt = Int(((ProcessInfo.processInfo.systemUptime - pingStart) * 1000).rounded())
                     self.rttMS = rtt
                     missedPings = 0
-                    if self.supportsFeedback, !self.supportsAck, self.socket === socket {
+                    if self.supportsFeedback, self.socket === socket {
                         socket.send(.string("video:rtt:\(min(rtt, 10_000))")) { _ in }
                     }
                 }
@@ -344,18 +368,18 @@ final class DisplayConnection: ObservableObject {
         }
     }
 
-    private func acknowledgeVideo(_ data: Data, on socket: URLSessionWebSocketTask) {
-        guard supportsAck, self.socket === socket, data.count >= 9 else { return }
+    nonisolated private func acknowledgeVideo(_ data: Data, on socket: URLSessionWebSocketTask) {
+        guard data.count >= 9, ackState.begin() else { return }
         let start = data.startIndex
         let seq = UInt32(data[start + 5]) | (UInt32(data[start + 6]) << 8)
             | (UInt32(data[start + 7]) << 16) | (UInt32(data[start + 8]) << 24)
-        socket.send(.string("video:ack:\(seq)")) { _ in }
+        socket.send(.string("video:ack:\(seq)")) { [ackState] _ in ackState.finish() }
     }
 
     private func enableFeedback(on socket: URLSessionWebSocketTask, ack: Bool) {
         guard self.socket === socket else { return }
         supportsFeedback = true
-        supportsAck = ack
+        ackState.setEnabled(ack)
         if let viewport, let negotiatedViewport, viewport.width != negotiatedViewport.width {
             scheduleViewportUpdate()
         }
@@ -470,7 +494,7 @@ final class DisplayConnection: ObservableObject {
         playbackID = nil
         supportsQuality = false
         supportsFeedback = false
-        supportsAck = false
+        ackState.setEnabled(false)
         negotiatedViewport = nil
         viewportTask?.cancel()
         viewportTask = nil

@@ -119,7 +119,7 @@ pub trait Encoder {
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -129,6 +129,7 @@ pub(crate) struct Control {
     fallback: Arc<AtomicBool>,
     request: Arc<AtomicBool>,
     restart: Arc<AtomicBool>,
+    seq: Arc<AtomicU32>,
 }
 impl Control {
     pub(crate) fn handle(&self, text: &str) -> bool {
@@ -163,7 +164,8 @@ impl Control {
         interval: Duration,
     ) -> Result<()> {
         let start = Instant::now();
-        let mut seq = 0u32;
+        let mut seq = self.seq.load(Ordering::Acquire);
+        let mut announce = true;
         let mut waiting = true;
         let mut requested = start;
         let mut last_reduction = u8::MAX;
@@ -226,14 +228,16 @@ impl Control {
             if waiting && frame[4] & mask != mask {
                 continue;
             }
-            if seq == 0 && requested == start {
+            if announce {
                 let tag = match codec {
                     Codec::H264 => b"VSELh264",
                     Codec::Hevc => b"VSELhevc",
                 };
                 tx.try_send(Bytes::from_static(tag))?;
+                announce = false;
             }
             seq = seq.wrapping_add(1);
+            self.seq.store(seq, Ordering::Release);
             match tx.try_send(frame) {
                 Ok(()) => {
                     waiting = false;
