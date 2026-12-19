@@ -127,6 +127,7 @@ private struct DisplayScreen: View {
     @State private var confirmDisconnect = false
     @State private var setupTab = 0 // 0: Wi-Fi, 1: USB, 2: Manual LAN
     @AppStorage("railCollapsed") private var railCollapsed = false
+    @AppStorage("devMode") private var devMode = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "").contains("beta")
     @StateObject private var thumbnails = HostThumbnailStore.shared
     @State private var lastThumbSave: Date = .distantPast
     @State private var didAutoConnect = false
@@ -391,6 +392,18 @@ private struct DisplayScreen: View {
                 if Date().timeIntervalSince(lastThumbSave) >= 30 {
                     lastThumbSave = Date()
                     thumbnails.save(newFrame, for: id)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if devMode && !usb.active {
+                    Text(connection.udpDiagnostics.summaryLine)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 6))
+                        .padding(10)
+                        .allowsHitTesting(false)
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -1377,6 +1390,8 @@ private struct MicrophoneStopButton: View {
 
 private struct SettingsSheet: View {
     @AppStorage("appLanguage") private var appLanguage = Locale.preferredLanguages.first?.hasPrefix("ko") == true ? "ko" : "en"
+    @AppStorage("devMode") private var devMode = false
+    @State private var versionTaps = 0
     private func L(_ ko: String, _ en: String) -> String { appLanguage == "en" ? en : ko }
     @ObservedObject var settings: AppSettings
     @Binding var adaptiveQuality: Bool
@@ -1464,13 +1479,24 @@ private struct SettingsSheet: View {
 
                 Section(L("정보", "About")) {
                     HStack {
-                        Text("Version")
+                        Text(L("버전", "Version"))
                         Spacer()
                         let info = Bundle.main.infoDictionary
                         let version = info?["CFBundleShortVersionString"] as? String ?? "–"
                         let build = info?["CFBundleVersion"] as? String ?? "–"
                         Text("\(version) (Build \(build))")
                             .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        versionTaps += 1
+                        if versionTaps >= 5 {
+                            versionTaps = 0
+                            devMode.toggle()
+                        }
+                    }
+                    if devMode {
+                        Toggle(L("개발자 진단 오버레이", "Developer diagnostics overlay"), isOn: $devMode)
                     }
                 }
             }

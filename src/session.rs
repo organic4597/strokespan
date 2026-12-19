@@ -247,6 +247,8 @@ struct SessionConfig {
     viewport: Option<Viewport>,
     feedback: bool,
     feedback_ack: bool,
+    udp_offer: bool,
+    listen_ip: std::net::Ipv4Addr,
     token: Arc<str>,
     control: SessionControl,
     display: DisplayRect,
@@ -340,6 +342,8 @@ impl BoundSessionServer {
             viewport: None,
             feedback: false,
             feedback_ack: false,
+            udp_offer: false,
+            listen_ip: *options.listen.ip(),
             token: Arc::from(token.as_str()),
             control: control.clone(),
             display: options.display,
@@ -555,6 +559,9 @@ async fn upgrade(
         && headers
             .get("x-strokespan-feedback-ack")
             .is_some_and(|value| value == "ack1");
+    config.udp_offer = headers
+        .get("x-strokespan-video-transport")
+        .is_some_and(|value| value == "udp1");
     config.split = match headers
         .get("x-strokespan-audio")
         .and_then(|v| v.to_str().ok())
@@ -928,6 +935,59 @@ async fn stream_until(
     let (rtt_updates, mut rtt) = watch::channel(None::<u32>);
     let mut view_changed = view_updates.subscribe();
     let ack_tracker = Arc::new(AckTracker::default());
+    let udp_stats = Arc::new(crate::video::udp_transport::UdpDevStats::default());
+    let udp_fallback = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let udp_session: Option<(
+        std::net::UdpSocket,
+        crate::video::udp_transport::UdpOffer,
+        Arc<crate::video::udp_transport::UdpCipher>,
+    )> = if config.udp_offer {
+        crate::video::udp_transport::bind_candidate(config.listen_ip).and_then(|(sock, port)| {
+            let offer = crate::video::udp_transport::UdpOffer::generate(port, 1).ok()?;
+            let cipher =
+                crate::video::udp_transport::UdpCipher::new(&offer.key, offer.nonce_salt).ok()?;
+            udp_stats.port.store(u32::from(port), Ordering::Relaxed);
+            udp_stats.epoch.store(1, Ordering::Relaxed);
+            Some((sock, offer, Arc::new(cipher)))
+        })
+    } else {
+        None
+    };
+    let (udp_peer_tx, mut udp_peer_rx) = watch::channel(None::<SocketAddr>);
+    let udp_offer_bytes = udp_session
+        .as_ref()
+        .map(|(_, offer, _)| Bytes::copy_from_slice(&offer.encode()));
+    let udp_sender_ctx = udp_session.as_ref().and_then(|(sock, _, cipher)| {
+        let cloned = sock.try_clone().ok()?;
+        let tx_stats = Arc::clone(&udp_stats);
+        let probe_sock = sock.try_clone().ok()?;
+        let probe_cipher = Arc::clone(cipher);
+        let peer_tx = udp_peer_tx.clone();
+        let probe_fallback = Arc::clone(&udp_fallback);
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + crate::video::udp_transport::PROBE_TIMEOUT;
+            let mut buf = [0u8; 64];
+            while Instant::now() < deadline && !probe_fallback.load(Ordering::Acquire) {
+                match probe_sock.recv_from(&mut buf) {
+                    Ok((n, src)) => match probe_cipher.open_probe(&buf[..n]) {
+                        Ok(_) => {
+                            let _ = peer_tx.send(Some(src));
+                            tx_stats.active.store(true, Ordering::Release);
+                            return;
+                        }
+                        Err(_) => {
+                            tx_stats.aead_fail.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Some((Arc::new(cloned), Arc::clone(cipher)))
+    });
     budget.set_adaptive(*quality.borrow());
     let (mut writer, mut reader) = socket.split();
 
@@ -964,6 +1024,12 @@ async fn stream_until(
         reason = async {
             if config.viewport.is_some() && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"QOK1")))).await,Ok(Ok(()))) {return "quality_ack_failed";}
             if config.feedback && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(if config.feedback_ack { b"FOK2" } else { b"FOK1" })))).await,Ok(Ok(()))) {return "feedback_ack_failed";}
+            if let Some(offer_pkt) = udp_offer_bytes {
+                let _ = timeout(write_timeout, writer.send(Message::Binary(offer_pkt))).await;
+            }
+            let mut udp_announced = false;
+            let mut udp_pkt_seq = 0u32;
+            let mut udp_epoch = 1u32;
             if let Some(ticket)=invitation && !matches!(timeout(write_timeout,writer.send(Message::Binary(ticket))).await,Ok(Ok(()))) {return "audio_offer_failed";}
             if mic_ready && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"MOK1")))).await,Ok(Ok(()))) {return "mic_ack_failed";}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
@@ -981,6 +1047,15 @@ async fn stream_until(
                     Ok(()) = view_changed.changed()=>{
                         budget.viewport_changed();
                         ack_tracker.clear();
+                        udp_epoch = udp_epoch.wrapping_add(1);
+                        udp_stats.epoch.store(udp_epoch, Ordering::Relaxed);
+                        continue;
+                    }
+                    Ok(()) = udp_peer_rx.changed() => {
+                        if udp_peer_rx.borrow_and_update().is_some() && !udp_announced && !udp_fallback.load(Ordering::Acquire) {
+                            udp_announced = true;
+                            let _ = timeout(write_timeout, writer.send(Message::Binary(Bytes::from_static(crate::video::udp_transport::UACT_MAGIC)))).await;
+                        }
                         continue;
                     }
                     Ok(()) = split_audio.changed() => {
@@ -996,6 +1071,51 @@ async fn stream_until(
                             ack_tracker.sent(seq, Instant::now());
                         }
                         video = progress.classify(&packet);
+                        if udp_announced
+                            && !udp_fallback.load(Ordering::Acquire)
+                            && let Some(peer) = { let p = *udp_peer_rx.borrow(); p } && let Some((sock, cipher)) = udp_sender_ctx.as_ref()
+                            && packet.len() > 17
+                            && packet.starts_with(b"VID1")
+                        {
+                            let flags = packet[4];
+                            let fseq = u32::from_le_bytes(packet[5..9].try_into().unwrap());
+                            let pts = u64::from_le_bytes(packet[9..17].try_into().unwrap());
+                            let codec_id = u8::from(matches!(video, Some("HEVC")));
+                            match crate::video::udp_transport::packetize_frame(
+                                cipher,
+                                udp_epoch,
+                                &mut udp_pkt_seq,
+                                fseq,
+                                pts,
+                                flags,
+                                codec_id,
+                                &packet[17..],
+                            ) {
+                                Ok(datagrams) => {
+                                    let pkt_count = datagrams.len() as u64;
+                                    let byte_count: u64 = datagrams.iter().map(|d| d.len() as u64).sum();
+                                    let sock = Arc::clone(sock);
+                                    let interval = config.interval;
+                                    let sent = tokio::task::spawn_blocking(move || {
+                                        crate::video::udp_transport::send_paced(&sock, peer, &datagrams, interval)
+                                    }).await;
+                                    if matches!(sent, Ok(Ok(()))) {
+                                        udp_stats.tx_frames.fetch_add(1, Ordering::Relaxed);
+                                        udp_stats.tx_pkts.fetch_add(pkt_count, Ordering::Relaxed);
+                                        udp_stats.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
+                                        progress.written(video, config.backend.as_ref());
+                                        continue;
+                                    }
+                                    udp_fallback.store(true, Ordering::Release);
+                                    udp_stats.active.store(false, Ordering::Release);
+                                }
+                                Err(_) => {
+                                    // Frame exceeds 512 fragments or seq wrap -> degrade cleanly to TCP
+                                    udp_fallback.store(true, Ordering::Release);
+                                    udp_stats.active.store(false, Ordering::Release);
+                                }
+                            }
+                        }
                         Message::Binary(packet)
                     },
                     changed = frames.changed() => {
@@ -1059,6 +1179,12 @@ async fn stream_until(
                                 }
                                 if rtt_command(text.as_str(), &rtt_updates) { continue; }
                             }
+                            if text.as_str() == "video:tcp" {
+                                udp_fallback.store(true, Ordering::Release);
+                                udp_stats.active.store(false, Ordering::Release);
+                                continue;
+                            }
+                            if udp_stats.record_stats_cmd(text.as_str()) { continue; }
                             if quality_command(text.as_str(),&updates) || control.handle(text.as_str()){continue;}
                             let Ok(message) = serde_json::from_str::<ClientInput>(text.as_str()) else {
                                 break "invalid_json";
@@ -1089,10 +1215,18 @@ async fn stream_until(
         log_worker("Pen", pen.await);
     }
     log_worker("Desktop capture", capture.await);
-    eprintln!(
-        "session closed reason={reason} duration_ms={} queue_drops={queue_drops} audio_skipped={skipped_audio} slow_writes={slow_writes} peak_video_queue={peak_video_queue}",
-        started.elapsed().as_millis()
-    );
+    if crate::video::udp_transport::dev_mode_enabled() {
+        eprintln!(
+            "session closed reason={reason} duration_ms={} queue_drops={queue_drops} audio_skipped={skipped_audio} slow_writes={slow_writes} peak_video_queue={peak_video_queue} {}",
+            started.elapsed().as_millis(),
+            udp_stats.summary()
+        );
+    } else {
+        eprintln!(
+            "session closed reason={reason} duration_ms={} queue_drops={queue_drops} audio_skipped={skipped_audio} slow_writes={slow_writes} peak_video_queue={peak_video_queue}",
+            started.elapsed().as_millis()
+        );
+    }
 }
 
 fn log_worker(worker: &str, result: Result<Result<()>, tokio::task::JoinError>) {

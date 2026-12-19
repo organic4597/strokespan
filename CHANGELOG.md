@@ -1,5 +1,16 @@
 # 변경 기록
 
+## v0.7.3-beta · iPad 0.7.3 (47) · Phase 5 Step A: 암호화 UDP 영상 채널 + 자동 TCP 폴백 + 개발자 진단 모드
+
+- **PC (`src/video/udp_transport.rs`, `src/session.rs`)**:
+  - 후보 포트 **`[45903, 45904, 45905]/UDP`** 순차 바인딩, `UOK1`(47B) 키 교환, `UPRB`/`UACT` 500ms 프로브 및 실패 시 무중단 TCP WebSocket 자동 폴백.
+  - `ChaCha20-Poly1305` (`ring::aead`) + 방향별 Nonce 분리(`salt` / `salt ^ 0xFFFF_FFFF`) + 64패킷 Replay 윈도우 + `epoch` 분리 + MTU 1200B 단편화/페이싱 + `pkt_seq` Wrap 방어.
+  - 베타 빌드 또는 `STROKESPAN_DEV=1` 시 세션 종료 로그에 `UdpDevStats` 요약 출력.
+- **iPad (`ipad/PencilDisplay/UDPVideoReceiver.swift`, `DisplayConnection.swift`, `PencilDisplayApp.swift`)**:
+  - `Network.framework` (`NWConnection(.udp)`) + `CryptoKit` (`ChaChaPoly`) 수신기, 4프레임 상한 재조립기, 25ms 마감 폐기, `video:udp:stats` 보고.
+  - **개발자 진단 모드**: 설정 → 정보 → 버전 번호 **5회 연속 탭**으로 토글 가능(정식 빌드 기본 숨김). 하단 모서리에 실시간 `UDP/TCP-FB`, `epoch`, `fps`, `loss%`, `ooo`, `dup`, `drop`, `aead` 표시.
+- **다음 단계 (`v0.7.4-beta`)**: 실측 `loss%`/`RTT` 로그를 확인한 뒤 같은 `SVU1` 헤더 위에 **동적 XOR FEC** 활성화 예정.
+
 ## v0.7.2 · iPad 0.7.2 (46) · Phase 1 성능 최적화 및 KO/EN 상태 레이블 마무리
 
 - **하드웨어 인코더 상한 해제 (`src/video/native.rs`)**: `60fps` 상한을 `120fps`로 확장했습니다.
