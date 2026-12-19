@@ -290,7 +290,7 @@ struct Encoder {
         check("QI_ICodecAPI", mft.As(&api));
         low_latency_ok = set_optional(CODECAPI_AVLowLatencyMode, 1, true);
         (void)set_optional(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-        (void)set_optional(CODECAPI_AVEncMPVGOPSize, 2 * fps);
+        (void)set_optional(CODECAPI_AVEncMPVGOPSize, 5 * fps);
 
         for (bool compressed : {true, false}) {
             ComPtr<IMFMediaType> type;
@@ -388,7 +388,7 @@ struct Encoder {
     }
 
     void feed(bool force) {
-        if (force || index % (2 * fps) == 0) {
+        if (force || index % (5 * fps) == 0) {
             (void)set_optional(CODECAPI_AVEncVideoForceKeyFrame, 1);
         }
         ComPtr<IMFMediaBuffer> buf;

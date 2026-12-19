@@ -158,7 +158,7 @@ final class H264Decoder {
 final class StreamDecoder {
     private var hardware: H264Decoder?
     private var jpeg: LatestFrameDecoder<UIImage?>?
-    private var selected = false
+    private var selectedCodec: String?
     private let control: @MainActor (String) -> Void
     private let deliver: @MainActor @Sendable (UIImage?, Int) -> Void
 
@@ -177,10 +177,18 @@ final class StreamDecoder {
     }
 
     func submit(_ data: Data) {
-        if !selected, jpeg == nil, data.count == 8, data.starts(with: "VSEL".utf8),
+        if data.count == 8, data.starts(with: "VSEL".utf8),
            let codec = VideoCodec(rawValue: String(decoding: data.suffix(4), as: UTF8.self)) {
-            selected = true
-            guard H264Decoder.codecs.contains(codec.rawValue) else { Task { @MainActor [control] in control("video:jpeg") }; return }
+            guard H264Decoder.codecs.contains(codec.rawValue) else {
+                hardware = nil
+                selectedCodec = nil
+                Task { @MainActor [control] in control("video:jpeg") }
+                return
+            }
+            // Encoder restarts after a viewport rotation announce the same codec again.
+            if selectedCodec == codec.rawValue, hardware != nil { return }
+            selectedCodec = codec.rawValue
+            jpeg = nil
             hardware = H264Decoder(codec: codec, deliver: { [weak self] image, ms in
                 self?.deliver(image, ms)
             }, control: control)
@@ -188,6 +196,7 @@ final class StreamDecoder {
             hardware?.submit(data)
         } else {
             hardware = nil
+            selectedCodec = nil
             if jpeg == nil { jpeg = LatestFrameDecoder(deliver: deliver) }
             jpeg?.submit(data)
         }

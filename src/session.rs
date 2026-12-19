@@ -215,6 +215,7 @@ struct SessionConfig {
     lane: audio_lane::AudioLane,
     split: Option<bool>,
     viewport: Option<Viewport>,
+    feedback: bool,
     token: Arc<str>,
     control: SessionControl,
     display: DisplayRect,
@@ -306,6 +307,7 @@ impl BoundSessionServer {
             lane: audio_lane::AudioLane::default(),
             split: None,
             viewport: None,
+            feedback: false,
             token: Arc::from(token.as_str()),
             control: control.clone(),
             display: options.display,
@@ -514,6 +516,9 @@ async fn upgrade(
         .get("x-strokespan-view")
         .and_then(|v| v.to_str().ok())
         .and_then(Viewport::parse);
+    config.feedback = headers
+        .get("x-strokespan-feedback")
+        .is_some_and(|value| value == "rtt1");
     config.split = match headers
         .get("x-strokespan-audio")
         .and_then(|v| v.to_str().ok())
@@ -581,6 +586,34 @@ impl Viewport {
     }
 }
 
+pub(crate) fn rtt_command(text: &str, updates: &watch::Sender<Option<u32>>) -> bool {
+    let Some(ms) = text
+        .strip_prefix("video:rtt:")
+        .and_then(|value| value.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    if ms > 10_000 {
+        return false;
+    }
+    updates.send_replace(Some(ms));
+    true
+}
+
+pub(crate) fn viewport_command(text: &str) -> Option<Viewport> {
+    let mut parts = text.strip_prefix("video:view:")?.split(':');
+    let width = parts.next()?.parse().ok()?;
+    let height = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(128..=8192).contains(&width) || !(128..=8192).contains(&height) {
+        return None;
+    }
+    Some(Viewport {
+        width,
+        height,
+        adaptive: true,
+    })
+}
+
 pub(crate) fn quality_command(text: &str, updates: &watch::Sender<bool>) -> bool {
     match text {
         "video:auto:0" => updates.send_replace(false),
@@ -615,6 +648,19 @@ impl VideoBudget {
         if !enabled {
             self.reduction.store(0, Ordering::Relaxed);
         }
+    }
+    fn viewport_changed(&mut self) {
+        self.pressure = 0;
+        self.reduction.store(0, Ordering::Relaxed);
+    }
+    fn record_rtt(&mut self, ms: u32) {
+        if !self.adaptive || ms < 70 {
+            return;
+        }
+        let step = if ms >= 130 { 15 } else { 5 };
+        self.reduction
+            .store((self.reduction() + step).min(20), Ordering::Relaxed);
+        self.pressure = 0;
     }
     fn record_wifi(&mut self, elapsed: Duration) {
         if !self.adaptive {
@@ -663,6 +709,7 @@ pub(crate) struct Workers {
     pub capture: tokio::task::JoinHandle<Result<()>>,
     pub pen: tokio::task::JoinHandle<Result<()>>,
     pub budget: VideoBudget,
+    pub view_updates: watch::Sender<Option<Viewport>>,
 }
 
 impl Workers {
@@ -681,33 +728,46 @@ impl Workers {
         let (activity, wake) = watch::channel(Instant::now());
         let budget = VideoBudget::new(interval);
         let reduction = budget.reduction.clone();
-        let screen = viewport
-            .and_then(|v| backend.with_edge_limit(v.edge(display)))
-            .unwrap_or_else(|| backend.clone());
+        let (view_updates, mut view_rx) = watch::channel(viewport);
+        let capture_backend = Arc::clone(&backend);
         let capture = tokio::task::spawn_blocking(move || {
-            for codec in crate::video::candidates(
-                &codecs,
-                &[crate::video::Codec::Hevc, crate::video::Codec::H264],
-            ) {
-                match screen.open_video(display, codec, interval) {
-                    Ok(mut encoder) => {
-                        let _timer = HighResTimerGuard::acquire();
-                        if let Err(err) = commands.stream(
-                            encoder.as_mut(),
-                            codec,
-                            &video_tx,
-                            reduction.clone(),
-                            interval,
-                        ) {
-                            eprintln!("video fallback ({codec:?}): {err}");
+            let timer = HighResTimerGuard::acquire();
+            let mut screen;
+            loop {
+                let view = *view_rx.borrow_and_update();
+                screen = view
+                    .and_then(|v| capture_backend.with_edge_limit(v.edge(display)))
+                    .unwrap_or_else(|| capture_backend.clone());
+                let mut opened = false;
+                for codec in crate::video::candidates(
+                    &codecs,
+                    &[crate::video::Codec::Hevc, crate::video::Codec::H264],
+                ) {
+                    match screen.open_video(display, codec, interval) {
+                        Ok(mut encoder) => {
+                            opened = true;
+                            if let Err(err) = commands.stream(
+                                encoder.as_mut(),
+                                codec,
+                                &video_tx,
+                                reduction.clone(),
+                                interval,
+                            ) {
+                                eprintln!("video fallback ({codec:?}): {err}");
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    Err(err) => {
-                        eprintln!("video open ({codec:?}) skipped: {err}");
+                        Err(err) => {
+                            eprintln!("video open ({codec:?}) skipped: {err}");
+                        }
                     }
                 }
+                if opened && commands.take_restart() {
+                    continue;
+                }
+                break;
             }
+            drop(timer);
             drop(video_tx);
             if tx.is_closed() {
                 return Ok(());
@@ -725,6 +785,7 @@ impl Workers {
             capture,
             pen,
             budget,
+            view_updates,
         }
     }
 }
@@ -772,6 +833,7 @@ async fn stream_until(
         capture,
         mut pen,
         mut budget,
+        view_updates,
     } = Workers::start(
         config.backend.clone(),
         display,
@@ -780,6 +842,8 @@ async fn stream_until(
         config.viewport,
     );
     let (updates, mut quality) = watch::channel(config.viewport.is_none_or(|v| v.adaptive));
+    let (rtt_updates, mut rtt) = watch::channel(None::<u32>);
+    let mut view_changed = view_updates.subscribe();
     budget.set_adaptive(*quality.borrow());
     let (mut writer, mut reader) = socket.split();
 
@@ -815,6 +879,7 @@ async fn stream_until(
         }
         reason = async {
             if config.viewport.is_some() && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"QOK1")))).await,Ok(Ok(()))) {return "quality_ack_failed";}
+            if config.feedback && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"FOK1")))).await,Ok(Ok(()))) {return "feedback_ack_failed";}
             if let Some(ticket)=invitation && !matches!(timeout(write_timeout,writer.send(Message::Binary(ticket))).await,Ok(Ok(()))) {return "audio_offer_failed";}
             if mic_ready && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"MOK1")))).await,Ok(Ok(()))) {return "mic_ack_failed";}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
@@ -825,6 +890,15 @@ async fn stream_until(
                 let msg = tokio::select! {
                     biased;
                     Ok(()) = quality.changed()=>{budget.set_adaptive(*quality.borrow_and_update());continue;}
+                    Ok(()) = rtt.changed()=>{
+                        if let Some(ms)=*rtt.borrow_and_update() { budget.record_rtt(ms); }
+                        continue;
+                    }
+                    Ok(()) = view_changed.changed()=>{
+                        budget.viewport_changed();
+                        while compressed.try_recv().is_ok() {}
+                        continue;
+                    }
                     Ok(()) = split_audio.changed() => {
                         if *split_audio.borrow_and_update() { continue; }
                         audio_rx = audio_rx.resubscribe();
@@ -877,7 +951,14 @@ async fn stream_until(
                             }).await else { break "invalid_snapshot"; };
                             ClientInput::Snapshot(snapshot)
                         } else {
-                            if quality_command(text.as_str(),&updates) || control.handle(text.as_str()){continue;}
+                            if let Some(view) = viewport_command(text.as_str()) {
+                                if config.feedback {
+                                    control.restart();
+                                    view_updates.send_replace(Some(view));
+                                }
+                                continue;
+                            }
+                            if quality_command(text.as_str(),&updates) || rtt_command(text.as_str(),&rtt_updates) || control.handle(text.as_str()){continue;}
                             let Ok(message) = serde_json::from_str::<ClientInput>(text.as_str()) else {
                                 break "invalid_json";
                             };
@@ -1794,4 +1875,40 @@ fn ipad_viewport_and_manual_quality_are_independent() {
     budget.set_adaptive(split.adaptive);
     budget.record_wifi(Duration::from_millis(120));
     assert_eq!(budget.reduction(), 5);
+}
+
+#[cfg(test)]
+#[test]
+fn rtt_feedback_is_bounded_and_respects_manual_quality() {
+    let (tx, rx) = watch::channel(None);
+    assert!(rtt_command("video:rtt:42", &tx));
+    assert_eq!(*rx.borrow(), Some(42));
+    assert!(!rtt_command("video:rtt:10001", &tx));
+    assert!(!rtt_command("video:rtt:-1", &tx));
+    assert!(!rtt_command("video:rtt:", &tx));
+    assert_eq!(*rx.borrow(), Some(42));
+
+    let mut budget = VideoBudget::new(Duration::from_millis(16));
+    budget.record_rtt(69);
+    assert_eq!(budget.reduction(), 0);
+    budget.record_rtt(70);
+    assert_eq!(budget.reduction(), 5);
+    budget.record_rtt(130);
+    assert_eq!(budget.reduction(), 20);
+    budget.set_adaptive(false);
+    budget.record_rtt(220);
+    assert_eq!(budget.reduction(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn live_viewport_updates_are_bounded() {
+    let portrait = viewport_command("video:view:1536:2048").unwrap();
+    assert_eq!(
+        portrait.edge(DisplayRect::new(0, 0, 3840, 2160).unwrap()),
+        1536
+    );
+    assert!(viewport_command("video:view:127:2048").is_none());
+    assert!(viewport_command("video:view:1536:2048:1").is_none());
+    assert!(viewport_command("video:view:65000:2048").is_none());
 }

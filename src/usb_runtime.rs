@@ -245,6 +245,7 @@ async fn run(
         capture,
         pen,
         mut budget,
+        view_updates: _,
     } = Workers::start(
         backend.clone(),
         display,

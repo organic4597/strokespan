@@ -128,6 +128,7 @@ use tokio::sync::mpsc;
 pub(crate) struct Control {
     fallback: Arc<AtomicBool>,
     request: Arc<AtomicBool>,
+    restart: Arc<AtomicBool>,
 }
 impl Control {
     pub(crate) fn handle(&self, text: &str) -> bool {
@@ -143,6 +144,14 @@ impl Control {
             _ => return false,
         }
         true
+    }
+
+    pub(crate) fn restart(&self) {
+        self.restart.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_restart(&self) -> bool {
+        self.restart.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn stream(
@@ -162,7 +171,10 @@ impl Control {
         let mut previous_start = None::<Instant>;
         let mut polling_since = None;
         let mut last_forced = None::<Instant>;
-        while !tx.is_closed() && !self.fallback.load(Ordering::Acquire) {
+        while !tx.is_closed()
+            && !self.fallback.load(Ordering::Acquire)
+            && !self.restart.load(Ordering::Acquire)
+        {
             // This is the only producer. Waiting before capture preserves the reference chain.
             if tx.capacity() == 0 {
                 std::thread::sleep(Duration::from_millis(2));

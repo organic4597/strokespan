@@ -95,6 +95,9 @@ final class DisplayConnection: ObservableObject {
     private var socket: URLSessionWebSocketTask?
     var viewport: VideoViewport?
     private var supportsQuality = false
+    private var supportsFeedback = false
+    private var negotiatedViewport: VideoViewport?
+    private var viewportTask: Task<Void, Never>?
     private var audioSocket: URLSessionWebSocketTask?
     private var audioTask: Task<Void, Never>?
     private var playbackID: UUID?
@@ -237,8 +240,10 @@ final class DisplayConnection: ObservableObject {
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         let micID = registeredHost.map { "account:" + $0 } ?? "tls:" + pairing.fingerprint
         var request = URLRequest(url: pairing.endpoint)
+        negotiatedViewport = viewport
         request.setValue(viewport?.offer, forHTTPHeaderField: "X-StrokeSpan-View")
         request.setValue("split1-opus", forHTTPHeaderField: "X-StrokeSpan-Audio")
+        request.setValue("rtt1", forHTTPHeaderField: "X-StrokeSpan-Feedback")
         request.setValue("PEN1", forHTTPHeaderField: "X-StrokeSpan-Pen")
         request.setValue("MIC1", forHTTPHeaderField: "X-StrokeSpan-Mic")
         request.setValue((H264Decoder.codecs + ["jpeg"]).joined(separator: ","), forHTTPHeaderField: "X-StrokeSpan-Codecs")
@@ -282,6 +287,8 @@ final class DisplayConnection: ObservableObject {
                     guard case let .data(data) = message else { throw URLError(.cannotDecodeContentData) }
                     if data.count == 36 && data.starts(with: "SND1".utf8) {
                         await self?.openAudio(ticket: data.dropFirst(4), endpoint: pairing.endpoint, playback: playback)
+                    } else if data == Data("FOK1".utf8) {
+                        await self?.enableFeedback(on: socket)
                     } else if data.count == 4 && (data == Data("POK1".utf8) || data == Data("MOK1".utf8) || data == Data("QOK1".utf8)) {
                         await self?.acknowledge(data, on: socket, micID: micID)
                     } else if data.count == 4 && data == Data("PCM1".utf8) {
@@ -300,7 +307,7 @@ final class DisplayConnection: ObservableObject {
             var missedPings = 0
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(nanoseconds: 8_000_000_000)
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
                 } catch {
                     return
                 }
@@ -319,10 +326,43 @@ final class DisplayConnection: ObservableObject {
                         return
                     }
                 } else {
-                    self.rttMS = Int(((ProcessInfo.processInfo.systemUptime - pingStart) * 1000).rounded())
+                    let rtt = Int(((ProcessInfo.processInfo.systemUptime - pingStart) * 1000).rounded())
+                    self.rttMS = rtt
                     missedPings = 0
+                    if self.supportsFeedback, self.socket === socket {
+                        socket.send(.string("video:rtt:\(min(rtt, 10_000))")) { _ in }
+                    }
                 }
             }
+        }
+    }
+
+    private func enableFeedback(on socket: URLSessionWebSocketTask) {
+        guard self.socket === socket else { return }
+        supportsFeedback = true
+        if let viewport, let negotiatedViewport, viewport.width != negotiatedViewport.width {
+            scheduleViewportUpdate()
+        }
+    }
+
+    /// View size is updated locally immediately; orientation changes are sent once
+    /// after the rotation settles so the host does not restart its encoder repeatedly.
+    func updateViewport(_ view: VideoViewport) {
+        let widthChanged = viewport?.width != view.width
+        viewport = view
+        guard widthChanged else { return }
+        scheduleViewportUpdate()
+    }
+
+    private func scheduleViewportUpdate() {
+        guard supportsFeedback, socket != nil else { return }
+        viewportTask?.cancel()
+        viewportTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            guard !Task.isCancelled, let self, let socket = self.socket,
+                  let viewport = self.viewport else { return }
+            self.negotiatedViewport = viewport
+            socket.send(.string("video:view:\(viewport.width):\(viewport.height)")) { _ in }
         }
     }
 
@@ -413,6 +453,10 @@ final class DisplayConnection: ObservableObject {
         if let playbackID { usePCM(for: playbackID) }
         playbackID = nil
         supportsQuality = false
+        supportsFeedback = false
+        negotiatedViewport = nil
+        viewportTask?.cancel()
+        viewportTask = nil
         virtualPen = false
         microphone.disconnect()
         receiveTask?.cancel()

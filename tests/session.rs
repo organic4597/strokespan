@@ -910,3 +910,67 @@ async fn exercise_lane(opus: bool) {
     ));
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn rtt_feedback_is_negotiated_only_for_capable_clients() {
+    let server = TestServer::start().await;
+    let request = |feedback: bool| {
+        let mut req = format!("wss://{}{SESSION_PATH}", server.addr)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", server.token).parse().unwrap(),
+        );
+        req.headers_mut().insert(
+            "x-strokespan-view",
+            HeaderValue::from_static("view1:1536:2048:1"),
+        );
+        req.headers_mut()
+            .insert("x-strokespan-codecs", HeaderValue::from_static("h264,jpeg"));
+        if feedback {
+            req.headers_mut()
+                .insert("x-strokespan-feedback", HeaderValue::from_static("rtt1"));
+        }
+        req
+    };
+    let (mut old, _) = client_async(request(false), server.connect_tls().await)
+        .await
+        .unwrap();
+    assert_eq!(next_binary_frame(&mut old).await, b"QOK1");
+    assert_ne!(next_binary_frame(&mut old).await, b"FOK1");
+    old.close(None).await.unwrap();
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            match old.next().await {
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let (mut new, _) = client_async(request(true), server.connect_tls().await)
+        .await
+        .unwrap();
+    assert_eq!(next_binary_frame(&mut new).await, b"QOK1");
+    assert_eq!(next_binary_frame(&mut new).await, b"FOK1");
+    new.send(WsMessage::Text("video:rtt:80".into()))
+        .await
+        .unwrap();
+    // Feed the first encoder until its selection tag arrives, then rotate.
+    let mut first = Vec::new();
+    while first != b"VSELh264" {
+        first = next_binary_frame(&mut new).await;
+    }
+    new.send(WsMessage::Text("video:view:1536:2048".into()))
+        .await
+        .unwrap();
+    let mut restarted = Vec::new();
+    while restarted != b"VSELh264" {
+        restarted = next_binary_frame(&mut new).await;
+    }
+    new.close(None).await.unwrap();
+    server.shutdown().await;
+}

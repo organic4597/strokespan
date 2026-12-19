@@ -115,7 +115,7 @@ void *ss_open(unsigned screen, int x,int y,unsigned w,unsigned h,unsigned fps,un
                 (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
                 (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:@(bitrate),
                 (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:@(fps),
-                (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(fps*2)};
+                (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(fps*5)};
             if (VTSessionSetProperties(encoder,(__bridge CFDictionaryRef)props) || VTCompressionSessionPrepareToEncodeFrames(encoder)) return NULL;
             SCStreamConfiguration *cfg = [SCStreamConfiguration new];
             cfg.width=w; cfg.height=h; cfg.queueDepth=3; cfg.minimumFrameInterval=CMTimeMake(1,fps);

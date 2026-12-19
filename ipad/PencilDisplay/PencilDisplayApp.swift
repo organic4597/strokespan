@@ -129,7 +129,7 @@ private struct DisplayScreen: View {
         let height = Int((size.height - (barCollapsed ? 0 : 52)) * displayScale)
         guard width >= 128, height >= 128 else { return }
         let view = VideoViewport(width: width, height: height, adaptive: adaptiveQuality)
-        connection.viewport = view
+        connection.updateViewport(view)
         usb.viewport = view
     }
 
