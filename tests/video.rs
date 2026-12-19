@@ -78,7 +78,7 @@ fn hevc_candidates_keep_h264_fallback() {
 }
 
 #[test]
-fn congestion_reduces_bitrate_to_sixty_percent() {
+fn congestion_reduces_bitrate_to_forty_percent() {
     use pencil_display::video::congested_bitrate;
     assert_eq!(congested_bitrate(20_000_000, 0), 20_000_000);
     assert_eq!(congested_bitrate(20_000_000, 5), 17_000_000);
