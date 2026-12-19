@@ -226,7 +226,8 @@ struct Encoder {
     }
 
     int set_bitrate(UINT bitrate) {
-        UINT buffer = std::max<UINT>(bitrate / 4, 250000);
+        // AVEncCommonBufferSize is in bytes: 250ms = (bitrate / 8) * 0.25 = bitrate / 32.
+        UINT buffer = std::max<UINT>(bitrate / 32, 65536);
         bool ok = set_optional(CODECAPI_AVEncCommonMeanBitRate, bitrate);
         (void)set_optional(CODECAPI_AVEncCommonMaxBitRate, bitrate);
         (void)set_optional(CODECAPI_AVEncCommonBufferSize, buffer);
@@ -299,10 +300,11 @@ struct Encoder {
         low_latency_ok = set_optional(CODECAPI_AVLowLatencyMode, 1, true);
         (void)set_optional(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         (void)set_optional(CODECAPI_AVEncMPVGOPSize, 5 * fps);
+        UINT vbv_bytes = std::max<UINT>(bitrate / 32, 65536);
         cbr_ok = set_optional(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
         (void)set_optional(CODECAPI_AVEncCommonMeanBitRate, bitrate);
         (void)set_optional(CODECAPI_AVEncCommonMaxBitRate, bitrate);
-        (void)set_optional(CODECAPI_AVEncCommonBufferSize, std::max<UINT>(bitrate / 4, 250000));
+        (void)set_optional(CODECAPI_AVEncCommonBufferSize, vbv_bytes);
 
         for (bool compressed : {true, false}) {
             ComPtr<IMFMediaType> type;
@@ -320,6 +322,9 @@ struct Encoder {
                 check("SetInputType", mft->SetInputType(0, type.Get(), 0));
             }
         }
+        // Some MFTs reset rate-control bounds when SetOutputType applies MF_MT_AVG_BITRATE.
+        (void)set_optional(CODECAPI_AVEncCommonMaxBitRate, bitrate);
+        (void)set_optional(CODECAPI_AVEncCommonBufferSize, vbv_bytes);
         check("GetOutputStreamInfo", mft->GetOutputStreamInfo(0, &output));
         check("NotifyBeginStreaming", mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
         check("NotifyStartOfStream", mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));

@@ -1,5 +1,11 @@
 # 변경 기록
 
+## v0.6.0-beta.9 · iPad 0.6.0 (39) · MF VBV 버퍼 단위 수정 및 테스트 정합성 보완
+
+- Windows Media Foundation `CODECAPI_AVEncCommonBufferSize` 단위를 bits가 아닌 **bytes** 기준으로 수정했습니다 (`bitrate / 4` 2.0초 → `bitrate / 32` 250ms, 최소 64KB).
+- 일부 MFT 드라이버가 `SetOutputType` 시 속도 제어 속성을 덮어쓰는 경우를 대비해 `MaxBitRate`와 `BufferSize`를 `SetOutputType` 이후에도 다시 적용합니다.
+- `tests/video.rs`의 테스트 함수명을 실제 40% 하한에 맞게 수정(`congestion_reduces_bitrate_to_forty_percent`)하고, `find_start_code` 경계값 단위 테스트를 추가했습니다.
+
 ## v0.6.0-beta.8 · iPad 0.6.0 (38) · Wi-Fi RTT 급등 완화 및 CBR/VBV 버스트 제어
 
 - Windows Media Foundation 인코더에 CBR 모드, 최대 비트레이트(`MaxBitRate`), 짧은 VBV 버퍼(`250ms`)를 설정해 5초 주기 IDR 키프레임·화면 급변 시 전송량 급증을 제한했습니다. 동적 비트레이트 조정 시에도 세 값을 함께 갱신합니다.

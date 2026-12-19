@@ -389,3 +389,27 @@ fn congestion_paces_frames_once_and_idr_recovery_skips_deltas() {
     }
     assert!(rx.is_empty());
 }
+
+#[cfg(test)]
+#[test]
+fn find_start_code_matches_naive_scan() {
+    let cases: &[&[u8]] = &[
+        &[],
+        &[0],
+        &[0, 0],
+        &[0, 0, 0],
+        &[0, 0, 1],
+        &[0, 0, 0, 1],
+        &[0, 0, 0, 0, 1],
+        &[1, 0, 0, 1],
+        &[0, 1, 0, 0, 1],
+        &[2, 2, 1, 0, 0, 1],
+        &[0, 0, 2, 0, 0, 1],
+        &[0, 1, 0, 0, 0, 0],
+        &[5, 6, 7, 8, 9],
+    ];
+    for case in cases {
+        let naive = case.windows(3).position(|b| b == [0, 0, 1]);
+        assert_eq!(find_start_code(case), naive, "mismatch for {case:?}");
+    }
+}
