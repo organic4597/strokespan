@@ -114,29 +114,45 @@ struct VideoSequence {
     }
 }
 
-
 // One serial Wi-Fi receiver can suspend on the fourth frame. The decoder hands
 // its freed slot directly to that receiver, preserving the reference chain.
 final class WiFiDecodeSlots: @unchecked Sendable {
     private let lock = NSLock()
     private var available = 3
-    private var waiter: CheckedContinuation<Void, Never>?
+    private var waiter: CheckedContinuation<Bool, Never>?
+    private var ticket: UInt64 = 0
 
     func acquire() async -> Bool {
-        await withCheckedContinuation { continuation in
+        let admitted: Bool = await withCheckedContinuation { continuation in
             lock.lock()
             if available > 0 {
                 available -= 1
                 lock.unlock()
-                continuation.resume()
+                continuation.resume(returning: true)
             } else {
                 precondition(waiter == nil)
                 waiter = continuation
+                ticket &+= 1
+                let current = ticket
                 lock.unlock()
+                // Inline PCM and control messages share this receiver during fallback.
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(32)) {
+                    self.expire(current)
+                }
             }
         }
+        guard admitted else { return false }
         if Task.isCancelled { release(); return false }
         return true
+    }
+
+    private func expire(_ current: UInt64) {
+        lock.lock()
+        guard ticket == current else { lock.unlock(); return }
+        let pending = waiter
+        waiter = nil
+        lock.unlock()
+        pending?.resume(returning: false)
     }
 
     func release() {
@@ -145,6 +161,6 @@ final class WiFiDecodeSlots: @unchecked Sendable {
         waiter = nil
         if pending == nil { available += 1 }
         lock.unlock()
-        pending?.resume()
+        pending?.resume(returning: true)
     }
 }

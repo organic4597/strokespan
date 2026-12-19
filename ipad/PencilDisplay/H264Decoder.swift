@@ -43,21 +43,24 @@ final class H264Decoder {
         Task { @MainActor [weak self] in self?.control("video:idr") }
     }
 
-    func submit(_ data: Data) {
-        guard slots.wait(timeout: .now()) == .success else {
-            if lossPending.wait(timeout: .now()) == .success {
-                queue.async { [weak self] in
-                    self?.requestIDR()
-                    self?.lossPending.signal()
-                }
-            }
-            return
+    private func lostFrame() {
+        guard lossPending.wait(timeout: .now()) == .success else { return }
+        queue.async { [weak self] in
+            self?.requestIDR()
+            self?.lossPending.signal()
         }
+    }
+
+    func submit(_ data: Data) {
+        guard slots.wait(timeout: .now()) == .success else { lostFrame(); return }
         schedule(data) { [slots] in slots.signal() }
     }
 
     func submitWiFi(_ data: Data) async {
-        guard await wifiSlots.acquire() else { return }
+        guard await wifiSlots.acquire() else {
+            if !Task.isCancelled { lostFrame() }
+            return
+        }
         schedule(data) { [wifiSlots] in wifiSlots.release() }
     }
 

@@ -68,6 +68,18 @@ struct VideoChecks {
             precondition(admitted && burst.accept(p(UInt32(i), i == 0)), "lost a reference during burst")
             worker.asyncAfter(deadline: .now() + .milliseconds(10)) { slots.release() }
         }
+        let stalled = WiFiDecodeSlots()
+        for _ in 0..<3 {
+            let accepted = await stalled.acquire()
+            precondition(accepted)
+        }
+        // The shared socket must be free to receive PCM before a hung decode completes.
+        worker.asyncAfter(deadline: .now() + .milliseconds(250)) { stalled.release() }
+        let blocked = await stalled.acquire()
+        precondition(!blocked, "stalled video held the shared audio receiver")
+        stalled.release()
+        let resumed = await stalled.acquire()
+        precondition(resumed)
         print("Video checks passed")
     }
 }
