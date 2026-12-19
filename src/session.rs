@@ -1073,7 +1073,7 @@ async fn stream_until(
                         video = progress.classify(&packet);
                         if udp_announced
                             && !udp_fallback.load(Ordering::Acquire)
-                            && let Some(peer) = { let p = *udp_peer_rx.borrow(); p } && let Some((sock, cipher)) = udp_sender_ctx.as_ref()
+                            && let Some(peer) = { *udp_peer_rx.borrow() } && let Some((sock, cipher)) = udp_sender_ctx.as_ref()
                             && packet.len() > 17
                             && packet.starts_with(b"VID1")
                         {

@@ -304,6 +304,7 @@ pub fn bind_candidate(bind_ip: Ipv4Addr) -> Option<(UdpSocket, u16)> {
 }
 
 /// Splits and seals a VID1-format frame (starting after the 17B VID1 header) into MTU-safe SVU1 datagrams.
+#[allow(clippy::too_many_arguments)]
 pub fn packetize_frame(
     cipher: &UdpCipher,
     epoch: u32,
