@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "pencil-display"
-version = "0.7.4-beta"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "axum",

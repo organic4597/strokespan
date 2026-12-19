@@ -1040,7 +1040,7 @@ private struct DisplayScreen: View {
     }
 
     private var centerEntry: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 22) {
             if center.signedIn {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -1106,8 +1106,8 @@ private struct DisplayScreen: View {
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
                 } else {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 240), spacing: 12)],
-                        spacing: 12
+                        columns: [GridItem(.adaptive(minimum: 240), spacing: 20)],
+                        spacing: 20
                     ) {
                         ForEach(center.hosts) { host in
                             hostCard(host)
@@ -1230,23 +1230,25 @@ private struct DisplayScreen: View {
             Button {
                 requestGrant { await center.connectHost(host.id) }
             } label: {
-                ZStack {
-                    if let thumb {
-                        Image(uiImage: thumb)
-                            .resizable()
-                            .scaledToFill()
-                            .saturation(isOnline ? 1 : 0.25)
-                            .opacity(isOnline ? 1 : 0.72)
-                    } else {
-                        StudioTheme.inset(dark)
-                        Image(systemName: "display")
-                            .font(.system(size: 26, weight: .light))
-                            .foregroundStyle(.secondary.opacity(0.6))
+                Color.clear
+                    .aspectRatio(16 / 10, contentMode: .fit)
+                    .overlay {
+                        if let thumb {
+                            Image(uiImage: thumb)
+                                .resizable()
+                                .scaledToFill()
+                                .saturation(isOnline ? 1 : 0.25)
+                                .opacity(isOnline ? 1 : 0.72)
+                        } else {
+                            ZStack {
+                                StudioTheme.inset(dark)
+                                Image(systemName: "display")
+                                    .font(.system(size: 26, weight: .light))
+                                    .foregroundStyle(.secondary.opacity(0.6))
+                            }
+                        }
                     }
-                }
-                .frame(maxWidth: .infinity)
-                .aspectRatio(16 / 10, contentMode: .fill)
-                .clipped()
+                    .clipped()
                 .overlay(alignment: .bottom) {
                     Rectangle().fill(StudioTheme.line(dark)).frame(height: 1)
                 }

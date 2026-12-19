@@ -1,5 +1,12 @@
 # 변경 기록
 
+## v0.7.5 · iPad 0.7.5 (49) · 정식 릴리스 (암호화 UDP 안정화 및 카드 간격 UI/UX 개선)
+
+- **실기기 UDP 검증 완료**: `v0.7.4-beta`에서 암호화 UDP(`SVU1`, `45903–45905/UDP`) 연결과 `loss% / ooo / drop = 0`을 확인해 정식 릴리스로 승격했습니다.
+- **iPad 카드 UI/UX 개선 (`ipad/PencilDisplay/PencilDisplayApp.swift`)**: `LazyVGrid` 카드 간격을 `12pt → 20pt`, 섹션 간격을 `16pt → 22pt`로 넓히고, 썸네일 `.aspectRatio(16/10, contentMode: .fill)`가 열 경계를 넘어 옆 카드와 붙어 보이던 현상을 `.fit` + `.overlay` + `.clipped()`로 수정했습니다.
+- **Windows 카드 UI/UX 개선 (`src/gui.rs`)**: 주요 카드 사이 여백을 `8/12px → 16px`, 상단 배너 하단 여백을 `8px → 14px`로 조정했습니다.
+- **Phase 5 Step B 문서화 (`docs/phase5-fec-and-audio-plan.md`)**: 동적 XOR FEC 및 오디오/마이크(`MIC1`) UDP 통합은 실환경 유실/지연 관측 시 착수하도록 보류 기준과 설계 개요를 문서화했습니다.
+
 ## v0.7.4-beta · iPad 0.7.4 (48) · UDP 프로브 타임아웃 보완, 회전 반응 단축, 개발자 오버레이 개선
 
 - **UDP 프로브 창 확장 (`src/video/udp_transport.rs`, `UDPVideoReceiver.swift`)**: PC의 `PROBE_TIMEOUT`을 `500ms → 3000ms`로 늘리고 iPad `UPRB` 프로브 재전송을 `0/0.1/0.25/0.6/1.2/2.0초`로 보완해 첫 연결 시 iOS `NWConnection` 초기화 지연으로 TCP 폴백되던 문제를 수정했습니다.

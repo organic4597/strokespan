@@ -1863,7 +1863,7 @@ impl eframe::App for StrokeSpanApp {
                                         );
                                     });
                                 });
-                            ui.add_space(8.0);
+                            ui.add_space(14.0);
                         }
                         if clear_error {
                             self.error_notice = None;
@@ -1879,7 +1879,7 @@ impl eframe::App for StrokeSpanApp {
                             NavTab::Wireless => {
                                 card_with(p).show(ui, |ui| self.network(ui));
                                 if self.usb.worker.is_none() {
-                                    ui.add_space(12.0);
+                                    ui.add_space(16.0);
                                     self.account(ui);
                                 }
                             }
@@ -2057,7 +2057,7 @@ impl StrokeSpanApp {
                     self.renew_approval_code();
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(16.0);
         }
 
         // Setup / Login or Device Selection
@@ -2176,7 +2176,7 @@ impl StrokeSpanApp {
                                     }
                                 }
                             });
-                ui.add_space(8.0);
+                ui.add_space(16.0);
             }
             SetupView::SelectDevice(session) => {
                 card_with(self.palette())
@@ -2217,7 +2217,7 @@ impl StrokeSpanApp {
                                     }
                                 });
                             });
-                ui.add_space(8.0);
+                ui.add_space(16.0);
             }
             SetupView::None => {}
         }
@@ -2469,7 +2469,7 @@ impl StrokeSpanApp {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(16.0);
 
         if matches!(self.setup, SetupView::None) {
             card_with(self.palette()).show(ui, |ui| {
