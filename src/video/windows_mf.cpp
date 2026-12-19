@@ -86,6 +86,7 @@ struct Encoder {
     bool has_frame = false;
     bool pending_idr = false;
     bool low_latency_ok = false;
+    bool cbr_ok = false;
     UINT64 index = 0;
     Clock::time_point start = Clock::now(), next = start;
     // A tracked sample may return to the transform's pool on its last Release.
@@ -225,7 +226,11 @@ struct Encoder {
     }
 
     int set_bitrate(UINT bitrate) {
-        return set_optional(CODECAPI_AVEncCommonMeanBitRate, bitrate) ? 0 : -1;
+        UINT buffer = std::max<UINT>(bitrate / 4, 250000);
+        bool ok = set_optional(CODECAPI_AVEncCommonMeanBitRate, bitrate);
+        (void)set_optional(CODECAPI_AVEncCommonMaxBitRate, bitrate);
+        (void)set_optional(CODECAPI_AVEncCommonBufferSize, buffer);
+        return ok ? 0 : -1;
     }
 
     void open(int x, int y, UINT width, UINT height, UINT rate, UINT bitrate, bool hevc) {
@@ -294,6 +299,10 @@ struct Encoder {
         low_latency_ok = set_optional(CODECAPI_AVLowLatencyMode, 1, true);
         (void)set_optional(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         (void)set_optional(CODECAPI_AVEncMPVGOPSize, 5 * fps);
+        cbr_ok = set_optional(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
+        (void)set_optional(CODECAPI_AVEncCommonMeanBitRate, bitrate);
+        (void)set_optional(CODECAPI_AVEncCommonMaxBitRate, bitrate);
+        (void)set_optional(CODECAPI_AVEncCommonBufferSize, std::max<UINT>(bitrate / 4, 250000));
 
         for (bool compressed : {true, false}) {
             ComPtr<IMFMediaType> type;
@@ -316,9 +325,9 @@ struct Encoder {
         check("NotifyStartOfStream", mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
         start = next = Clock::now();
 
-        fprintf(stderr, "[video/mf] opened %s %ux%u -> %ux%u@%ufps %ubps adapter=\"%ls\" (0x%04x) mft=\"%ls\" low_latency=%d\n",
+        fprintf(stderr, "[video/mf] opened %s %ux%u -> %ux%u@%ufps %ubps adapter=\"%ls\" (0x%04x) mft=\"%ls\" low_latency=%d cbr=%d\n",
             hevc ? "hevc" : "h264", src_w, src_h, w, h, fps, bitrate,
-            adapter_name, adapter_vendor, mft_name, low_latency_ok ? 1 : 0);
+            adapter_name, adapter_vendor, mft_name, low_latency_ok ? 1 : 0, cbr_ok ? 1 : 0);
         fflush(stderr);
     }
 
