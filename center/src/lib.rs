@@ -37,7 +37,7 @@ const SLOW_REQUEST_MS: u64 = 3000;
 pub struct Center {
     db: Mutex<Connection>,
     authority: Authority,
-    limits: Mutex<HashMap<String, (u64, u32)>>,
+    limits: Mutex<(u64, HashMap<String, u32>)>,
     dummy_hash: String,
     releases: releases::ReleaseCatalog,
 }
@@ -160,6 +160,7 @@ impl Center {
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, hash TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS logins(hash TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS logins_expires ON logins(expires);
             CREATE TABLE IF NOT EXISTS hosts(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, endpoint TEXT NOT NULL, fingerprint TEXT NOT NULL, code_hash TEXT UNIQUE, code_expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS host_state(
                 host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
@@ -456,15 +457,18 @@ impl Center {
 
     fn limit(&self, key: String, max: u32) -> std::result::Result<(), Failure> {
         let minute = unix_time() / 60;
-        let mut limits = self
+        let mut guard = self
             .limits
             .lock()
             .map_err(|_| internal("rate limit lock"))?;
-        limits.retain(|_, (window, _)| *window == minute);
-        if limits.len() >= 4096 && !limits.contains_key(&key) {
+        if guard.0 != minute {
+            guard.0 = minute;
+            guard.1.clear();
+        }
+        if guard.1.len() >= 4096 && !guard.1.contains_key(&key) {
             return Err(Failure(StatusCode::TOO_MANY_REQUESTS));
         }
-        let (_, count) = limits.entry(key).or_insert((minute, 0));
+        let count = guard.1.entry(key).or_insert(0);
         if *count >= max {
             return Err(Failure(StatusCode::TOO_MANY_REQUESTS));
         }

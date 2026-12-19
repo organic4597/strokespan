@@ -1116,12 +1116,19 @@ struct ParallelEncoderPool {
     workers: Vec<thread::JoinHandle<()>>,
 }
 
-fn publish_jpeg(frames: &watch::Sender<Option<Bytes>>, latest: &Mutex<u64>, seq: u64, jpeg: &[u8]) {
+fn publish_jpeg(
+    frames: &watch::Sender<Option<Bytes>>,
+    latest: &Mutex<u64>,
+    seq: u64,
+    jpeg: &mut Vec<u8>,
+) {
     // Check and publish together: an older worker can be descheduled between them.
     let mut last = latest.lock().unwrap_or_else(|e| e.into_inner());
     if seq > *last {
         *last = seq;
-        let _ = frames.send(Some(Bytes::copy_from_slice(jpeg)));
+        let cap = jpeg.capacity();
+        let owned = std::mem::replace(jpeg, Vec::with_capacity(cap));
+        let _ = frames.send(Some(Bytes::from(owned)));
     }
 }
 
@@ -1129,8 +1136,10 @@ fn publish_jpeg(frames: &watch::Sender<Option<Bytes>>, latest: &Mutex<u64>, seq:
 fn scale_workers_cannot_rewind_display() {
     let (tx, rx) = watch::channel(None);
     let latest = Mutex::new(0);
-    publish_jpeg(&tx, &latest, 2, b"new");
-    publish_jpeg(&tx, &latest, 1, b"old");
+    let mut newer = b"new".to_vec();
+    let mut older = b"old".to_vec();
+    publish_jpeg(&tx, &latest, 2, &mut newer);
+    publish_jpeg(&tx, &latest, 1, &mut older);
     assert_eq!(rx.borrow().as_deref(), Some(b"new".as_slice()));
 }
 
@@ -1196,7 +1205,7 @@ impl ParallelEncoderPool {
                             pool.push(raw.pixels);
                         }
                         if ok {
-                            publish_jpeg(&frames, &latest_sent, seq, &jpeg);
+                            publish_jpeg(&frames, &latest_sent, seq, &mut jpeg);
                         }
                     }
                 })
@@ -1220,22 +1229,32 @@ impl ParallelEncoderPool {
     }
 
     fn submit(&self, seq: u64, raw: RawFrame) {
-        let (lock, cvar) = &*self.queue;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed {
-            return;
+        let mut dropped_pixels = Vec::new();
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return;
+            }
+            // Keep queue bounded to worker count so latency never accumulates.
+            while state.jobs.len() >= ENCODE_WORKERS {
+                if let Some((_, dropped)) = state.jobs.pop_front() {
+                    dropped_pixels.push(dropped.pixels);
+                }
+            }
+            state.jobs.push_back((seq, raw));
+            cvar.notify_one();
         }
-        // Keep queue bounded to worker count so latency never accumulates.
-        while state.jobs.len() >= ENCODE_WORKERS {
-            if let Some((_, dropped)) = state.jobs.pop_front()
-                && let Ok(mut pool) = self.recycle.lock()
-                && pool.len() < 6
-            {
-                pool.push(dropped.pixels);
+        if !dropped_pixels.is_empty()
+            && let Ok(mut pool) = self.recycle.lock()
+        {
+            for buf in dropped_pixels {
+                if pool.len() >= 6 {
+                    break;
+                }
+                pool.push(buf);
             }
         }
-        state.jobs.push_back((seq, raw));
-        cvar.notify_one();
     }
 }
 
@@ -1315,7 +1334,7 @@ pub(crate) fn capture_frames(
         }
         if period <= interval && remaining <= Duration::from_millis(50) {
             // Active streaming: hybrid OS sleep + short spin-wait avoids Tokio timer-wheel jitter.
-            let spin_margin = Duration::from_micros(1500);
+            let spin_margin = Duration::from_micros(500);
             if let Some(sleep_dur) = remaining.checked_sub(spin_margin) {
                 thread::sleep(sleep_dur);
             }
