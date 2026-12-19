@@ -289,6 +289,7 @@ impl UsbPanel {
 struct StrokeSpanApp {
     active_tab: NavTab,
     dark_mode: bool,
+    lang_en: bool,
     settings_open: bool,
     confirm_usb_switch: bool,
     switch_action: Option<UsbConnectAction>,
@@ -417,6 +418,7 @@ impl StrokeSpanApp {
             usb,
             active_tab: NavTab::Usb,
             dark_mode: false,
+            lang_en: false,
             settings_open: false,
             confirm_usb_switch: false,
             switch_action: None,
@@ -1440,31 +1442,31 @@ struct Palette {
 impl Palette {
     const fn light() -> Self {
         Self {
-            canvas: Color32::from_rgb(246, 245, 242), // #F6F5F2 warm studio paper
-            sidebar: Color32::from_rgb(238, 235, 229), // #EEEBE5 tactile rail
-            surface: Color32::from_rgb(255, 255, 255), // #FFFFFF crisp card
-            inset: Color32::from_rgb(243, 241, 236),  // #F3F1EC recessed field
-            line: Color32::from_rgb(224, 220, 212),   // #E0DCD4 1px hairline
-            ink: Color32::from_rgb(24, 24, 27),       // #18181B crisp ink
-            muted: Color32::from_rgb(107, 106, 102),  // #6B6A66 calm secondary
-            accent: Color32::from_rgb(37, 99, 235),   // #2563EB single brand accent
-            selected_bg: Color32::from_rgb(232, 238, 252), // subtle selection wash
-            warn: Color32::from_rgb(217, 119, 6),     // #D97706 amber
+            canvas: Color32::from_rgb(247, 247, 248),      // #F7F7F8
+            sidebar: Color32::from_rgb(235, 235, 239),     // #EBEBEF
+            surface: Color32::from_rgb(255, 255, 255),     // #FFFFFF
+            inset: Color32::from_rgb(242, 242, 245),       // #F2F2F5
+            line: Color32::from_rgb(220, 220, 224),        // #DCDCE0
+            ink: Color32::from_rgb(17, 17, 20),            // #111114
+            muted: Color32::from_rgb(98, 98, 107),         // #62626B
+            accent: Color32::from_rgb(29, 78, 216),        // #1D4ED8
+            selected_bg: Color32::from_rgb(232, 238, 252), // #E8EEFC
+            warn: Color32::from_rgb(217, 119, 6),          // #D97706
         }
     }
 
     const fn dark() -> Self {
         Self {
-            canvas: Color32::from_rgb(22, 22, 24), // #161618 neutral graphite
-            sidebar: Color32::from_rgb(18, 18, 20), // #121214 deep rail
-            surface: Color32::from_rgb(30, 30, 34), // #1E1E22 card surface
-            inset: Color32::from_rgb(24, 24, 27),  // #18181B recessed field
-            line: Color32::from_rgb(46, 46, 52),   // #2E2E34 1px hairline
-            ink: Color32::from_rgb(244, 244, 245), // #F4F4F5 off-white
-            muted: Color32::from_rgb(158, 158, 168), // #9E9EA8 secondary
-            accent: Color32::from_rgb(59, 130, 246), // #3B82F6 single brand accent
-            selected_bg: Color32::from_rgb(37, 42, 54), // subtle selection wash
-            warn: Color32::from_rgb(245, 158, 11), // #F59E0B amber
+            canvas: Color32::from_rgb(17, 17, 19),         // #111113
+            sidebar: Color32::from_rgb(20, 20, 23),        // #141417
+            surface: Color32::from_rgb(24, 24, 27),        // #18181B
+            inset: Color32::from_rgb(31, 31, 35),          // #1F1F23
+            line: Color32::from_rgb(39, 39, 42),           // #27272A
+            ink: Color32::from_rgb(250, 250, 250),         // #FAFAFA
+            muted: Color32::from_rgb(161, 161, 170),       // #A1A1AA
+            accent: Color32::from_rgb(59, 130, 246),       // #3B82F6
+            selected_bg: Color32::from_rgb(30, 41, 59),    // #1E293B
+            warn: Color32::from_rgb(245, 158, 11),         // #F59E0B
         }
     }
 }
@@ -1685,17 +1687,26 @@ impl eframe::App for StrokeSpanApp {
                         if ui.button("종료").clicked() {
                             self.shutdown_and_quit(&ctx);
                         }
-                        if self.tray.is_some() && ui.button("트레이").clicked() {
+                        if self.tray.is_some()
+                            && ui
+                                .button(if self.lang_en { "Tray" } else { "트레이" })
+                                .clicked()
+                        {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                         }
-                        let theme_btn = if self.dark_mode {
-                            "라이트"
-                        } else {
-                            "다크"
+                        let theme_btn = match (self.lang_en, self.dark_mode) {
+                            (true, true) => "Light",
+                            (true, false) => "Dark",
+                            (false, true) => "라이트",
+                            (false, false) => "다크",
                         };
                         if ui.button(theme_btn).clicked() {
                             self.dark_mode = !self.dark_mode;
                             apply_theme(&ctx, self.dark_mode);
+                        }
+                        let lang_btn = if self.lang_en { "한국어" } else { "EN" };
+                        if ui.button(lang_btn).clicked() {
+                            self.lang_en = !self.lang_en;
                         }
                     });
                 });
@@ -1714,23 +1725,29 @@ impl eframe::App for StrokeSpanApp {
                         let tabs = [
                             (
                                 NavTab::Usb,
-                                if usb_live {
-                                    "● USB 유선"
-                                } else {
-                                    "USB 유선"
+                                match (self.lang_en, usb_live) {
+                                    (true, true) => "● USB",
+                                    (true, false) => "USB",
+                                    (false, true) => "● USB 유선",
+                                    (false, false) => "USB 유선",
                                 },
                                 true,
                             ),
                             (
                                 NavTab::Wireless,
-                                if wifi_live {
-                                    "● 무선 (Wi-Fi)"
-                                } else {
-                                    "무선 (Wi-Fi)"
+                                match (self.lang_en, wifi_live) {
+                                    (true, true) => "● Wi-Fi",
+                                    (true, false) => "Wi-Fi",
+                                    (false, true) => "● 무선 (Wi-Fi)",
+                                    (false, false) => "무선 (Wi-Fi)",
                                 },
                                 true,
                             ),
-                            (NavTab::Settings, "설정", self.usb.worker.is_none()),
+                            (
+                                NavTab::Settings,
+                                if self.lang_en { "Settings" } else { "설정" },
+                                self.usb.worker.is_none(),
+                            ),
                         ];
                         ui.columns(3, |cols| {
                             for (idx, (tab, label, enabled)) in tabs.into_iter().enumerate() {

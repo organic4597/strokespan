@@ -1,20 +1,50 @@
 import SwiftUI
 
+enum StudioTheme {
+    static func canvas(_ dark: Bool) -> Color {
+        dark ? Color(red: 17/255, green: 17/255, blue: 19/255) : Color(red: 247/255, green: 247/255, blue: 248/255)
+    }
+    static func rail(_ dark: Bool) -> Color {
+        dark ? Color(red: 20/255, green: 20/255, blue: 23/255) : Color(red: 235/255, green: 235/255, blue: 239/255)
+    }
+    static func surface(_ dark: Bool) -> Color {
+        dark ? Color(red: 24/255, green: 24/255, blue: 27/255) : .white
+    }
+    static func inset(_ dark: Bool) -> Color {
+        dark ? Color(red: 31/255, green: 31/255, blue: 35/255) : Color(red: 242/255, green: 242/255, blue: 245/255)
+    }
+    static func line(_ dark: Bool) -> Color {
+        dark ? Color(red: 39/255, green: 39/255, blue: 42/255) : Color(red: 220/255, green: 220/255, blue: 224/255)
+    }
+    static func ink(_ dark: Bool) -> Color {
+        dark ? Color(red: 250/255, green: 250/255, blue: 250/255) : Color(red: 17/255, green: 17/255, blue: 20/255)
+    }
+    static func muted(_ dark: Bool) -> Color {
+        dark ? Color(red: 161/255, green: 161/255, blue: 170/255) : Color(red: 98/255, green: 98/255, blue: 107/255)
+    }
+    static func accent(_ dark: Bool) -> Color {
+        dark ? Color(red: 59/255, green: 130/255, blue: 246/255) : Color(red: 29/255, green: 78/255, blue: 216/255)
+    }
+}
+
 private struct ActionStyle: ButtonStyle {
     @Environment(\.isEnabled) var enabled
+    @Environment(\.colorScheme) var scheme
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 15, weight: .semibold))
-            .frame(maxWidth: .infinity).frame(height: 46)
+        configuration.label.font(.system(size: 14, weight: .semibold))
+            .frame(maxWidth: .infinity).frame(height: 40)
             .foregroundStyle(.white)
-            .background(LinearGradient(colors: [Color(red: 0.0, green: 0.43, blue: 0.85), Color(red: 0.0, green: 0.51, blue: 0.61)], startPoint: .leading, endPoint: .trailing), in: RoundedRectangle(cornerRadius: 13))
-            .opacity(!enabled ? 0.43 : configuration.isPressed ? 0.76 : 1)
+            .background(StudioTheme.accent(scheme == .dark), in: RoundedRectangle(cornerRadius: 6))
+            .opacity(!enabled ? 0.45 : configuration.isPressed ? 0.82 : 1)
     }
 }
 
 struct ConnectionView: View {
     @ObservedObject var host: Host
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("appLanguage") private var appLanguage = Locale.preferredLanguages.first?.hasPrefix("ko") == true ? "ko" : "en"
     @FocusState private var editing: Bool
+    private func L(_ ko: String, _ en: String) -> String { appLanguage == "en" ? en : ko }
     @State private var tab = 0
     @State private var connectionTab = 0
     @State private var username = ""
@@ -22,19 +52,15 @@ struct ConnectionView: View {
     @State private var choosingScreen = false
 
     private var dark: Bool { colorScheme == .dark }
-    private var accent: Color {
-        dark ? Color(red: 0.25, green: 0.82, blue: 0.92) : Color(red: 0.0, green: 0.38, blue: 0.68)
-    }
-    private var surface: Color {
-        dark ? Color(red: 0.17, green: 0.23, blue: 0.27) : .white
-    }
+    private var accent: Color { StudioTheme.accent(dark) }
+    private var surface: Color { StudioTheme.surface(dark) }
 
     var body: some View {
         HStack(spacing: 0) {
             sidebar.frame(width: 438)
             VStack(alignment: .leading, spacing: 20) {
                 HStack {
-                    Text(host.showingLogin ? "로그인" : "iPad 연결").font(.system(size: 26, weight: .bold))
+                    Text(host.showingLogin ? L("로그인", "Sign in") : L("iPad 연결", "Connect iPad")).font(.system(size: 22, weight: .semibold))
                     Spacer()
                     if !host.showingLogin {
                         Circle().fill(host.format != nil ? Color.green : Color.secondary.opacity(0.6))
@@ -52,9 +78,10 @@ struct ConnectionView: View {
                     HStack(spacing: 4) {
                         tabButton(0, "USB", "cable.connector")
                         tabButton(3, "Wi-Fi", "wifi")
-                        tabButton(1, "권한", "checkmark.shield")
-                        tabButton(2, "진단", "waveform.path.ecg")
-                    }.padding(4).background(.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 13))
+                        tabButton(1, L("권한", "Permissions"), "checkmark.shield")
+                        tabButton(2, L("진단", "Diagnostics"), "waveform.path.ecg")
+                    }.padding(3).background(StudioTheme.inset(dark), in: RoundedRectangle(cornerRadius: 8))
+                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(StudioTheme.line(dark), lineWidth: 1))
                     if tab == 1 {
                         PermissionsView(host: host)
                         if host.allowed {
@@ -80,10 +107,10 @@ struct ConnectionView: View {
             }
             .padding(.horizontal, 36).padding(.top, 56).padding(.bottom, 30)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(dark ? Color(red: 0.085, green: 0.115, blue: 0.135) : .white)
+            .background(StudioTheme.canvas(dark))
         }
         .frame(width: 920, height: 596).ignoresSafeArea()
-        .foregroundStyle(dark ? Color.white : Color(white: 0.12))
+        .foregroundStyle(StudioTheme.ink(dark))
         .tint(accent)
         .sheet(isPresented: $host.showingSettings) { SettingsView(host: host) }
         .onChange(of: host.showingLogin) { visible in
@@ -191,11 +218,8 @@ struct ConnectionView: View {
         }
         .padding(.horizontal, 32).padding(.bottom, 34).padding(.top, 31)
         .frame(maxHeight: .infinity)
-        .background(LinearGradient(
-            colors: dark
-                ? [Color(red: 0.09, green: 0.25, blue: 0.30), Color(red: 0.095, green: 0.15, blue: 0.19)]
-                : [Color(red: 0.85, green: 0.96, blue: 0.97), Color(red: 0.92, green: 0.95, blue: 0.99)],
-            startPoint: .topTrailing, endPoint: .bottomLeading))
+        .background(StudioTheme.rail(dark))
+        .overlay(alignment: .trailing) { Rectangle().fill(StudioTheme.line(dark)).frame(width: 1) }
     }
 
     private var login: some View {

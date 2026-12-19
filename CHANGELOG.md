@@ -1,5 +1,12 @@
 # 변경 기록
 
+## v0.6.2 · iPad 0.6.2 (41) · 전 플랫폼 디자인 시스템 통일 및 한국어/영어 전환 추가
+
+- `antislop-ui` · `design-system` 원칙에 따라 공통 토큰 문서(`DESIGN.md`)를 추가하고 Windows · macOS · iPad의 배경/카드/보더/포인트 컬러를 중립 그라파이트 플랫 테마로 통일했습니다.
+- **macOS (`macos/ConnectionView.swift`, `macos/SettingsView.swift`)**: 청록/시안 `LinearGradient` 버튼 및 슬레이트 배경을 제거하고 flat `StudioTheme`와 `1px` hairline 보더로 교체했습니다.
+- **iPad (`ipad/PencilDisplay/PencilDisplayApp.swift`)**: 카드의 과한 `.regularMaterial` 유리 효과와 큰 라운딩(`16/18pt`)을 제거하고 `10pt` flat surface + `1px` hairline 보더로 통일했습니다.
+- **한국어 / 영어 전환**: Windows 상단 바, macOS 설정, iPad 설정에 `한국어 / English` 전환 옵션을 추가했습니다.
+
 ## v0.6.1 · iPad 0.6.1 (40) · 정식 릴리스 (UI/UX 개선 및 성능 최적화 통합)
 
 - `v0.6.0-beta.7~9`의 인코더 버퍼 재사용, JPEG 제로카피, CBR/250ms VBV 버스트 제어, RTT 디바운싱 최적화를 정식 릴리스로 통합했습니다.
