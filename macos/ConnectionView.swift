@@ -57,7 +57,7 @@ struct ConnectionView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar.frame(width: 438)
+            sidebar.frame(width: 300)
             VStack(alignment: .leading, spacing: 20) {
                 HStack {
                     Text(host.showingLogin ? L("로그인", "Sign in") : L("iPad 연결", "Connect iPad")).font(.system(size: 22, weight: .semibold))
@@ -105,7 +105,7 @@ struct ConnectionView: View {
                         .disabled(host.stopping).frame(maxWidth: .infinity)
                 }
             }
-            .padding(.horizontal, 36).padding(.top, 56).padding(.bottom, 30)
+            .padding(.horizontal, 28).padding(.top, 46).padding(.bottom, 26)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(StudioTheme.canvas(dark))
         }
@@ -216,7 +216,7 @@ struct ConnectionView: View {
                 ForEach(Preferences.rates, id: \.self) { rate in Text("\(rate) FPS").tag(rate) }
             }.pickerStyle(.segmented).labelsHidden().controlSize(.large).disabled(host.active)
         }
-        .padding(.horizontal, 32).padding(.bottom, 34).padding(.top, 31)
+        .padding(.horizontal, 22).padding(.bottom, 26).padding(.top, 26)
         .frame(maxHeight: .infinity)
         .background(StudioTheme.rail(dark))
         .overlay(alignment: .trailing) { Rectangle().fill(StudioTheme.line(dark)).frame(width: 1) }

@@ -12,6 +12,9 @@ struct PencilDisplayApp: App {
 }
 
 enum StudioTheme {
+    static func rail(_ dark: Bool) -> Color {
+        dark ? Color(red: 20/255, green: 20/255, blue: 23/255) : Color(red: 235/255, green: 235/255, blue: 239/255)
+    }
     static func canvas(_ dark: Bool) -> Color {
         dark ? Color(red: 17/255, green: 17/255, blue: 19/255) : Color(red: 247/255, green: 247/255, blue: 248/255)
     }
@@ -58,6 +61,7 @@ private struct DisplayScreen: View {
     @State private var showManualLAN = false
     @State private var hostPendingDelete: RegisteredHost?
     @State private var confirmDisconnect = false
+    @State private var setupTab = 0 // 0: Wi-Fi, 1: USB, 2: Manual LAN
     @State private var didAutoConnect = false
 
     /// Keeps the last picture on screen while the connection recovers, so a
@@ -504,88 +508,200 @@ private struct DisplayScreen: View {
 
     // MARK: - Home / Account Setup
 
-    private var setup: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("StrokeSpan")
-                            .font(.largeTitle.bold())
-                        Text("Draw in Windows apps with your Apple Pencil.")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    HStack(spacing: 8) {
-                        if !center.signedIn {
-                            Button("Sign in") {
-                                useUSBWithoutAccount = false
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .frame(minHeight: 40)
-                        }
-                        Button {
-                            showSettings = true
-                        } label: {
-                            Label("Settings", systemImage: "gearshape")
-                                .font(.subheadline.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .frame(minHeight: 40)
-                    }
+    private func navRow(_ idx: Int, _ title: String, _ symbol: String, live: Bool = false) -> some View {
+        let selected = setupTab == idx
+        return Button {
+            setupTab = idx
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 20)
+                Text(title)
+                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                Spacer()
+                if live {
+                    Circle().fill(Color.green).frame(width: 7, height: 7)
                 }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .foregroundStyle(selected ? StudioTheme.accent(dark) : Color.primary)
+            .background(selected ? StudioTheme.surface(dark) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(selected ? StudioTheme.line(dark) : Color.clear, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
 
+    private var setupWorkspace: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
                 statusRow
 
                 if let update = center.availableUpdate {
                     HStack(spacing: 12) {
-                        Label("New version available: \(update.version)", systemImage: "arrow.down.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.blue)
+                        Label(
+                            L("새 버전: \(update.version)", "Update available: \(update.version)"),
+                            systemImage: "arrow.down.circle"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(StudioTheme.accent(dark))
                         Spacer()
                         if let url = update.installURL {
-                            Button("Update") { openURL(url) }
+                            Button(L("업데이트", "Update")) { openURL(url) }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
                         }
                     }
                     .padding(12)
-                    .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                    .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(StudioTheme.accent(dark).opacity(0.4), lineWidth: 1))
                 }
 
-                // Unified Connection Cards: USB Wired + Wireless (Wi-Fi)
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(L("연결 · USB 및 Wi-Fi", "Connections · USB & Wi-Fi"))
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                switch setupTab {
+                case 1:
                     usbCard
-                    centerEntry
-                }
-
-                Divider()
-
-                // Secondary fallback: manual LAN pairing link
-                DisclosureGroup("Manual LAN pairing link", isExpanded: $showManualLAN) {
-                    VStack(alignment: .leading, spacing: 14) {
+                case 2:
+                    VStack(alignment: .leading, spacing: 16) {
                         if connection.hasSavedLink {
-                            Button("Reconnect last manual link") { connectSaved() }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.large)
+                            HStack(spacing: 10) {
+                                Button(L("이전 링크로 재연결", "Reconnect saved link")) { connectSaved() }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.large)
+                                    .frame(minHeight: 44)
+                                    .disabled(isConnecting)
+                                Button(L("저장 정보 삭제", "Forget"), role: .destructive) {
+                                    connection.forget()
+                                }
+                                .buttonStyle(.bordered)
                                 .frame(minHeight: 44)
-                                .disabled(isConnecting)
-                            Button("Forget saved pairing", role: .destructive) {
-                                connection.forget()
                             }
-                            .frame(minHeight: 44)
+                            Divider()
                         }
                         linkEntry
                     }
-                    .padding(.top, 12)
+                    .padding(18)
+                    .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
+                default:
+                    centerEntry
                 }
             }
-            .frame(maxWidth: 600, alignment: .leading)
+            .frame(maxWidth: 620, alignment: .leading)
             .padding(24)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(StudioTheme.canvas(dark))
+    }
+
+    private var setup: some View {
+        GeometryReader { geo in
+            if geo.size.width >= 760 {
+                HStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("StrokeSpan")
+                                .font(.system(size: 17, weight: .bold))
+                            Spacer()
+                            let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+                            Text(ver.isEmpty ? "" : "v\(ver)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 16)
+
+                        navRow(0, L("무선 (Wi-Fi)", "Wi-Fi"), "wifi", live: connection.status == .streaming)
+                        navRow(1, L("USB 유선", "USB"), "cable.connector", live: usb.active || usb.listening)
+                        navRow(2, L("수동 LAN", "Manual LAN"), "link")
+
+                        Spacer()
+
+                        Divider().padding(.vertical, 6)
+
+                        if !center.signedIn {
+                            Button {
+                                useUSBWithoutAccount = false
+                            } label: {
+                                Label(L("계정 로그인", "Sign in"), systemImage: "person.crop.circle")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.bordered)
+                            .frame(minHeight: 40)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button {
+                                appLanguage = appLanguage == "en" ? "ko" : "en"
+                            } label: {
+                                Text(appLanguage == "en" ? "한국어" : "EN")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 36)
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button {
+                                showSettings = true
+                            } label: {
+                                Image(systemName: "gearshape")
+                                    .frame(width: 40, height: 36)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel(L("설정", "Settings"))
+                        }
+                    }
+                    .padding(16)
+                    .frame(width: 232)
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
+                    .background(StudioTheme.rail(dark))
+                    .overlay(alignment: .trailing) {
+                        Rectangle().fill(StudioTheme.line(dark)).frame(width: 1)
+                    }
+
+                    setupWorkspace
+                }
+            } else {
+                VStack(spacing: 0) {
+                    VStack(spacing: 12) {
+                        HStack {
+                            Text("StrokeSpan")
+                                .font(.system(size: 18, weight: .bold))
+                            Spacer()
+                            Button {
+                                appLanguage = appLanguage == "en" ? "ko" : "en"
+                            } label: {
+                                Text(appLanguage == "en" ? "한국어" : "EN")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .frame(minHeight: 36)
+                            Button {
+                                showSettings = true
+                            } label: {
+                                Image(systemName: "gearshape")
+                                    .frame(width: 36, height: 36)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel(L("설정", "Settings"))
+                        }
+                        Picker("", selection: $setupTab) {
+                            Text(L("무선", "Wi-Fi")).tag(0)
+                            Text("USB").tag(1)
+                            Text("LAN").tag(2)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(StudioTheme.surface(dark))
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(StudioTheme.line(dark)).frame(height: 1)
+                    }
+
+                    setupWorkspace
+                }
+            }
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable { await center.refresh() }
@@ -696,20 +812,21 @@ private struct DisplayScreen: View {
     private var usbCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
-                Label("USB Wired", systemImage: "cable.connector")
+                Label(L("USB 유선 연결", "USB Wired"), systemImage: "cable.connector")
                     .font(.headline)
                 Spacer()
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(usb.active ? Color.green : (usb.listening ? Color.blue : Color.secondary.opacity(0.5)))
-                        .frame(width: 8, height: 8)
-                    Text(usb.active ? "Connected" : (usb.listening ? "Listening" : "Off"))
+                        .fill(usb.active ? Color.green : (usb.listening ? StudioTheme.accent(dark) : Color.secondary.opacity(0.5)))
+                        .frame(width: 7, height: 7)
+                    Text(usb.active ? L("연결됨", "Connected") : (usb.listening ? L("대기 중", "Listening") : L("꺼짐", "Off")))
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(usb.active ? .green : (usb.listening ? .blue : .secondary))
+                        .foregroundStyle(usb.active ? .green : (usb.listening ? StudioTheme.accent(dark) : .secondary))
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 4)
-                .background(.thinMaterial, in: Capsule())
+                .background(StudioTheme.inset(dark), in: Capsule())
+                .overlay(Capsule().stroke(StudioTheme.line(dark), lineWidth: 1))
             }
 
             Text(usb.status)
@@ -742,10 +859,10 @@ private struct DisplayScreen: View {
                 }
 
                 HStack(spacing: 10) {
-                    Button("New 6-digit code") { usb.reissueCode() }
+                    Button(L("새 6자리 코드", "New 6-digit code")) { usb.reissueCode() }
                         .buttonStyle(.bordered)
                         .frame(minHeight: 44)
-                    Button("Stop USB") { usb.stop() }
+                    Button(L("USB 중지", "Stop USB")) { usb.stop() }
                         .buttonStyle(.bordered)
                         .frame(minHeight: 44)
                 }
@@ -757,7 +874,7 @@ private struct DisplayScreen: View {
                     didAutoConnect = true
                     usb.start()
                 } label: {
-                    Label("Listen over USB", systemImage: "cable.connector")
+                    Label(L("USB 연결 대기 시작", "Start USB listening"), systemImage: "cable.connector")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)

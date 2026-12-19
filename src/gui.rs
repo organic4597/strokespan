@@ -1477,6 +1477,10 @@ const BLUE: Color32 = Color32::from_rgb(37, 99, 235);
 const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 const WARN: Color32 = Color32::from_rgb(217, 119, 6);
 
+fn tr<'a>(en: bool, ko: &'a str, en_text: &'a str) -> &'a str {
+    if en { en_text } else { ko }
+}
+
 fn short_device(serial: &str) -> String {
     let tail = serial
         .chars()
@@ -1805,7 +1809,10 @@ impl eframe::App for StrokeSpanApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui.small_button("닫기").clicked() {
+                                                if ui
+                                                    .small_button(tr(self.lang_en, "닫기", "Close"))
+                                                    .clicked()
+                                                {
                                                     clear_error = true;
                                                 }
                                             },
@@ -1826,7 +1833,10 @@ impl eframe::App for StrokeSpanApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui.small_button("닫기").clicked() {
+                                                if ui
+                                                    .small_button(tr(self.lang_en, "닫기", "Close"))
+                                                    .clicked()
+                                                {
                                                     clear_notice = true;
                                                 }
                                             },
@@ -1874,7 +1884,12 @@ impl StrokeSpanApp {
     fn network(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         let (label, color) = phase_label_and_color(&self.snapshot.phase);
-        section_title(ui, "무선 연결", label, color);
+        section_title(
+            ui,
+            tr(self.lang_en, "무선 연결", "Wi-Fi Connection"),
+            label,
+            color,
+        );
         let address = display_address(
             self.running
                 .as_ref()
@@ -1896,14 +1911,17 @@ impl StrokeSpanApp {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.weak(match address.source {
-                            AddressSource::Live => "내부 IPv4 · 사용 중",
-                            AddressSource::Configured => "내부 IPv4 · 설정값",
-                            AddressSource::Detected => "내부 IPv4 · 자동 감지",
-                            AddressSource::Checking => "내부 IPv4 · 확인 중",
-                            AddressSource::Unavailable => "내부 IPv4 · 미설정",
+                            AddressSource::Live => tr(self.lang_en, "내부 IPv4 · 사용 중", "Local IPv4 · Active"),
+                            AddressSource::Configured => tr(self.lang_en, "내부 IPv4 · 설정값", "Local IPv4 · Configured"),
+                            AddressSource::Detected => tr(self.lang_en, "내부 IPv4 · 자동 감지", "Local IPv4 · Detected"),
+                            AddressSource::Checking => tr(self.lang_en, "내부 IPv4 · 확인 중", "Local IPv4 · Checking"),
+                            AddressSource::Unavailable => tr(self.lang_en, "내부 IPv4 · 미설정", "Local IPv4 · Unset"),
                         });
                         ui.label(
-                            RichText::new(ip.map_or_else(|| "미설정".into(), |a| a.to_string()))
+                            RichText::new(ip.map_or_else(
+                                || tr(self.lang_en, "미설정", "Unset").into(),
+                                |a| a.to_string(),
+                            ))
                                 .monospace()
                                 .size(17.0),
                         );
@@ -1911,13 +1929,16 @@ impl StrokeSpanApp {
                     ui.add_space(12.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.weak("TCP 포트");
+                        ui.weak(tr(self.lang_en, "TCP 포트", "TCP Port"));
                         ui.label(RichText::new(port.to_string()).monospace().size(17.0));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(ip.is_some(), egui::Button::new("주소 복사"))
-                            .on_hover_text("IPv4:포트 복사")
+                            .add_enabled(
+                                ip.is_some(),
+                                egui::Button::new(tr(self.lang_en, "주소 복사", "Copy Address")),
+                            )
+                            .on_hover_text(tr(self.lang_en, "IPv4:포트 복사", "Copy IPv4:Port"))
                             .clicked()
                             && let Some(ip) = ip
                         {
@@ -1925,8 +1946,12 @@ impl StrokeSpanApp {
                             self.status_notice = Some(format!("{ip}:{port} 복사 완료"));
                         }
                         if ui
-                            .button("방화벽 허용 복사")
-                            .on_hover_text("관리자 PowerShell용 인바운드 허용 명령 복사")
+                            .button(tr(self.lang_en, "방화벽 허용 복사", "Copy Firewall Cmd"))
+                            .on_hover_text(tr(
+                                self.lang_en,
+                                "관리자 PowerShell용 인바운드 허용 명령 복사",
+                                "Copy elevated PowerShell rule command",
+                            ))
                             .clicked()
                         {
                             let cmd = format!(

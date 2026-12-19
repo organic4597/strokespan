@@ -1,5 +1,17 @@
 # 변경 기록
 
+## v0.7.0 · iPad 0.7.0 (42) · iPad 2패널 스튜디오 셸 리디자인 및 전 플랫폼 레이아웃 재구성
+
+- **iPad (`ipad/PencilDisplay/PencilDisplayApp.swift`)**:
+  - 기존 단일 스크롤 마케팅 카드 스택(`largeTitle` + 설명 문구 + `USB/Wi-Fi/수동 LAN` 누적 스크롤)을 완전히 제거했습니다.
+  - 가로 화면(`≥760pt`)에서는 좌측 고정 레일(`232pt`, `Wi-Fi` / `USB` / `Manual LAN` + 하단 `KO/EN`·설정) + 우측 단일 작업 공간 구조로 재구성했습니다.
+  - 세로 화면에서는 상단 컴팩트 헤더 + 3탭 세그먼트 전환 구조로 분리했습니다.
+  - `.thinMaterial` 배지를 제거하고 플랫 `StudioTheme` + `1px` hairline 보더 및 한국어/영어 라벨을 적용했습니다.
+- **macOS (`macos/ConnectionView.swift`)**:
+  - 과도하게 넓던 좌측 사이드바를 `438px → 300px`로 축소해 우측 작업 공간을 `138px` 확장하고 여백 리듬을 정리했습니다.
+- **Windows (`src/gui.rs`)**:
+  - `tr()` 헬퍼를 도입해 무선 연결 카드, IP/포트, 복사/방화벽 버튼, 배너 닫기 버튼까지 `한국어 / English` 전환 범위를 확대했습니다.
+
 ## v0.6.2 · iPad 0.6.2 (41) · 전 플랫폼 디자인 시스템 통일 및 한국어/영어 전환 추가
 
 - `antislop-ui` · `design-system` 원칙에 따라 공통 토큰 문서(`DESIGN.md`)를 추가하고 Windows · macOS · iPad의 배경/카드/보더/포인트 컬러를 중립 그라파이트 플랫 테마로 통일했습니다.
