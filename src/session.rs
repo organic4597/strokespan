@@ -627,6 +627,7 @@ pub(crate) struct VideoBudget {
     adaptive: bool,
     interval: Duration,
     pressure: i32,
+    hold_frames: u16,
     reduction: Arc<AtomicU8>,
 }
 
@@ -635,6 +636,7 @@ impl VideoBudget {
         Self {
             interval,
             pressure: 0,
+            hold_frames: 0,
             adaptive: true,
             reduction: Arc::new(AtomicU8::new(0)),
         }
@@ -645,12 +647,14 @@ impl VideoBudget {
     pub fn set_adaptive(&mut self, enabled: bool) {
         self.adaptive = enabled;
         self.pressure = 0;
+        self.hold_frames = 0;
         if !enabled {
             self.reduction.store(0, Ordering::Relaxed);
         }
     }
     fn viewport_changed(&mut self) {
         self.pressure = 0;
+        self.hold_frames = 0;
         self.reduction.store(0, Ordering::Relaxed);
     }
     fn record_rtt(&mut self, ms: u32) {
@@ -661,6 +665,7 @@ impl VideoBudget {
         self.reduction
             .store((self.reduction() + step).min(20), Ordering::Relaxed);
         self.pressure = 0;
+        self.hold_frames = 180;
     }
     fn record_wifi(&mut self, elapsed: Duration) {
         if !self.adaptive {
@@ -670,12 +675,17 @@ impl VideoBudget {
             self.reduction
                 .store((self.reduction() + 5).min(20), Ordering::Relaxed);
             self.pressure = 0;
+            self.hold_frames = 180;
         } else {
             self.record(elapsed);
         }
     }
     pub(crate) fn record(&mut self, elapsed: Duration) {
         if !self.adaptive {
+            return;
+        }
+        if self.hold_frames > 0 {
+            self.hold_frames -= 1;
             return;
         }
         self.pressure = if elapsed > self.interval {
@@ -896,7 +906,6 @@ async fn stream_until(
                     }
                     Ok(()) = view_changed.changed()=>{
                         budget.viewport_changed();
-                        while compressed.try_recv().is_ok() {}
                         continue;
                     }
                     Ok(()) = split_audio.changed() => {
@@ -951,14 +960,19 @@ async fn stream_until(
                             }).await else { break "invalid_snapshot"; };
                             ClientInput::Snapshot(snapshot)
                         } else {
-                            if let Some(view) = viewport_command(text.as_str()) {
-                                if config.feedback {
-                                    control.restart();
-                                    view_updates.send_replace(Some(view));
+                            if config.feedback {
+                                if let Some(view) = viewport_command(text.as_str()) {
+                                    let current = *view_updates.borrow();
+                                    if current.is_none_or(|v| v.width != view.width || v.height != view.height) {
+                                        // Publish the size before waking the capture loop.
+                                        view_updates.send_replace(Some(view));
+                                        control.restart();
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                if rtt_command(text.as_str(), &rtt_updates) { continue; }
                             }
-                            if quality_command(text.as_str(),&updates) || rtt_command(text.as_str(),&rtt_updates) || control.handle(text.as_str()){continue;}
+                            if quality_command(text.as_str(),&updates) || control.handle(text.as_str()){continue;}
                             let Ok(message) = serde_json::from_str::<ClientInput>(text.as_str()) else {
                                 break "invalid_json";
                             };
@@ -1805,6 +1819,10 @@ fn wifi_budget_reacts_to_large_write_without_affecting_usb() {
     for _ in 0..20 {
         wifi.record_wifi(Duration::from_millis(3));
     }
+    assert_eq!(wifi.reduction(), 20, "hold recovery after a large write");
+    for _ in 0..180 {
+        wifi.record_wifi(Duration::from_millis(3));
+    }
     assert_eq!(wifi.reduction(), 15);
     let mut usb = VideoBudget::new(Duration::from_millis(16));
     for _ in 0..2 {
@@ -1895,6 +1913,14 @@ fn rtt_feedback_is_bounded_and_respects_manual_quality() {
     assert_eq!(budget.reduction(), 5);
     budget.record_rtt(130);
     assert_eq!(budget.reduction(), 20);
+    for _ in 0..100 {
+        budget.record(Duration::from_millis(2));
+    }
+    assert_eq!(
+        budget.reduction(),
+        20,
+        "RTT reduction holds across fast frames"
+    );
     budget.set_adaptive(false);
     budget.record_rtt(220);
     assert_eq!(budget.reduction(), 0);

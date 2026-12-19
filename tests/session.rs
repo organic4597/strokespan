@@ -964,7 +964,7 @@ async fn rtt_feedback_is_negotiated_only_for_capable_clients() {
     while first != b"VSELh264" {
         first = next_binary_frame(&mut new).await;
     }
-    new.send(WsMessage::Text("video:view:1536:2048".into()))
+    new.send(WsMessage::Text("video:view:1200:1600".into()))
         .await
         .unwrap();
     let mut restarted = Vec::new();
