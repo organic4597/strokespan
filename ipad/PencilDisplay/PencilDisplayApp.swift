@@ -35,6 +35,7 @@ private struct DisplayScreen: View {
     @State private var linkText = ""
     @State private var showManualLAN = false
     @State private var hostPendingDelete: RegisteredHost?
+    @State private var confirmDisconnect = false
     @State private var didAutoConnect = false
 
     /// Keeps the last picture on screen while the connection recovers, so a
@@ -138,6 +139,18 @@ private struct DisplayScreen: View {
         if usb.active { usb.send(sample) } else { connection.send(sample) }
     }
 
+    private var streamHealthColor: Color {
+        let fps = usb.active ? usb.liveFPS : connection.liveFPS
+        if !usb.active, let rtt = connection.rttMS {
+            if rtt >= 100 || fps < 25 { return .red }
+            if rtt >= 50 || fps < 45 { return .orange }
+            return .green
+        }
+        if fps >= 45 { return .green }
+        if fps >= 25 { return .orange }
+        return .red
+    }
+
     private var streamMetrics: String {
         var labels = [String]()
         if writingMode { labels.append("Write") }
@@ -153,13 +166,18 @@ private struct DisplayScreen: View {
             if !barCollapsed {
                 HStack(spacing: 12) {
                     HStack(spacing: 8) {
-                        Text(usb.active ? "USB · \(usb.liveFPS) fps" : "Wi-Fi · \(connection.liveFPS) fps")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.secondary.opacity(0.16), in: Capsule())
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(streamHealthColor)
+                                .frame(width: 7, height: 7)
+                            Text(usb.active ? "USB · \(usb.liveFPS) fps" : "Wi-Fi · \(connection.liveFPS) fps")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.secondary.opacity(0.16), in: Capsule())
                         Text(streamMetrics)
-                            .font(.caption)
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -228,16 +246,26 @@ private struct DisplayScreen: View {
                     }
                     .accessibilityLabel("Hide toolbar")
                     Button {
-                        writingMode = false
-                        heldFrame = nil
-                        connection.disconnect()
-                        usb.stop()
+                        confirmDisconnect = true
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.title3)
                             .frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("Disconnect")
+                    .confirmationDialog(
+                        "Disconnect from this PC?",
+                        isPresented: $confirmDisconnect,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Disconnect", role: .destructive) {
+                            writingMode = false
+                            heldFrame = nil
+                            connection.disconnect()
+                            usb.stop()
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    }
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 52)
@@ -265,12 +293,17 @@ private struct DisplayScreen: View {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) { barCollapsed = false }
                     } label: {
-                        Label(writingMode ? "Write" : mode.title,
-                              systemImage: writingMode ? "pencil.circle.fill" : mode.symbol)
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(streamHealthColor)
+                                .frame(width: 6, height: 6)
+                            Label(writingMode ? "Write" : mode.title,
+                                  systemImage: writingMode ? "pencil.circle.fill" : mode.symbol)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
                     }
                     .padding(12)
                     .accessibilityLabel("Show toolbar")
