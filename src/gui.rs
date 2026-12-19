@@ -1773,7 +1773,9 @@ impl eframe::App for StrokeSpanApp {
                     .id_salt(self.active_tab as u8)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if let Some(err) = &self.error_notice {
+                        let mut clear_error = false;
+                        let mut clear_notice = false;
+                        if let Some(err) = self.error_notice.clone() {
                             egui::Frame::NONE
                                 .fill(p.inset)
                                 .stroke(Stroke::new(1.0, p.warn))
@@ -1781,12 +1783,46 @@ impl eframe::App for StrokeSpanApp {
                                 .inner_margin(10)
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    ui.colored_label(p.warn, err);
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(p.warn, err);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("닫기").clicked() {
+                                                    clear_error = true;
+                                                }
+                                            },
+                                        );
+                                    });
                                 });
                             ui.add_space(10.0);
-                        } else if let Some(notice) = &self.status_notice {
-                            ui.label(RichText::new(notice).size(12.5).color(p.muted));
-                            ui.add_space(6.0);
+                        } else if let Some(notice) = self.status_notice.clone() {
+                            egui::Frame::NONE
+                                .fill(p.inset)
+                                .stroke(Stroke::new(1.0, p.line))
+                                .corner_radius(8)
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(notice).size(12.5).color(p.muted));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("닫기").clicked() {
+                                                    clear_notice = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(8.0);
+                        }
+                        if clear_error {
+                            self.error_notice = None;
+                        }
+                        if clear_notice {
+                            self.status_notice = None;
                         }
 
                         match self.active_tab {
@@ -1870,6 +1906,19 @@ impl StrokeSpanApp {
                         {
                             ui.ctx().copy_text(format!("{ip}:{port}"));
                             self.status_notice = Some(format!("{ip}:{port} 복사 완료"));
+                        }
+                        if ui
+                            .button("방화벽 허용 복사")
+                            .on_hover_text("관리자 PowerShell용 인바운드 허용 명령 복사")
+                            .clicked()
+                        {
+                            let cmd = format!(
+                                "New-NetFirewallRule -DisplayName \"StrokeSpan TCP {port}\" -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -Profile Any"
+                            );
+                            ui.ctx().copy_text(cmd);
+                            self.status_notice = Some(format!(
+                                "관리자 PowerShell 방화벽 명령(TCP {port})을 복사했습니다."
+                            ));
                         }
                     });
                 });
