@@ -663,11 +663,15 @@ pub(crate) fn quality_command(text: &str, updates: &watch::Sender<bool>) -> bool
     true
 }
 
+const RTT_COOLDOWN: Duration = Duration::from_millis(250);
+
 pub(crate) struct VideoBudget {
     adaptive: bool,
     interval: Duration,
     pressure: i32,
     hold_frames: u16,
+    rtt_strikes: u8,
+    last_rtt_adjust: Option<Instant>,
     reduction: Arc<AtomicU8>,
 }
 
@@ -677,6 +681,8 @@ impl VideoBudget {
             interval,
             pressure: 0,
             hold_frames: 0,
+            rtt_strikes: 0,
+            last_rtt_adjust: None,
             adaptive: true,
             reduction: Arc::new(AtomicU8::new(0)),
         }
@@ -688,6 +694,8 @@ impl VideoBudget {
         self.adaptive = enabled;
         self.pressure = 0;
         self.hold_frames = 0;
+        self.rtt_strikes = 0;
+        self.last_rtt_adjust = None;
         if !enabled {
             self.reduction.store(0, Ordering::Relaxed);
         }
@@ -695,17 +703,42 @@ impl VideoBudget {
     fn viewport_changed(&mut self) {
         self.pressure = 0;
         self.hold_frames = 0;
+        self.rtt_strikes = 0;
+        self.last_rtt_adjust = None;
         self.reduction.store(0, Ordering::Relaxed);
     }
     fn record_rtt(&mut self, ms: u32) {
-        if !self.adaptive || ms < 70 {
+        self.record_rtt_at(ms, Instant::now());
+    }
+    fn record_rtt_at(&mut self, ms: u32, now: Instant) {
+        if !self.adaptive {
             return;
         }
-        let step = if ms >= 130 { 15 } else { 5 };
+        if ms < 70 {
+            self.rtt_strikes = 0;
+            return;
+        }
+        if self
+            .last_rtt_adjust
+            .is_some_and(|at| now.saturating_duration_since(at) < RTT_COOLDOWN)
+        {
+            return;
+        }
+        let step = if ms >= 130 {
+            10
+        } else {
+            self.rtt_strikes = self.rtt_strikes.saturating_add(1);
+            if self.rtt_strikes < 2 {
+                return;
+            }
+            5
+        };
+        self.rtt_strikes = 0;
+        self.last_rtt_adjust = Some(now);
         self.reduction
             .store((self.reduction() + step).min(20), Ordering::Relaxed);
         self.pressure = 0;
-        self.hold_frames = 180;
+        self.hold_frames = 120;
     }
     fn record_wifi(&mut self, elapsed: Duration) {
         if !self.adaptive {
@@ -1980,22 +2013,32 @@ fn rtt_feedback_is_bounded_and_respects_manual_quality() {
     assert_eq!(*rx.borrow(), Some(42));
 
     let mut budget = VideoBudget::new(Duration::from_millis(16));
-    budget.record_rtt(69);
+    let t0 = Instant::now();
+    budget.record_rtt_at(69, t0);
     assert_eq!(budget.reduction(), 0);
-    budget.record_rtt(70);
+    // Single moderate spike is ignored; a consecutive one adjusts.
+    budget.record_rtt_at(70, t0 + Duration::from_millis(16));
+    assert_eq!(budget.reduction(), 0);
+    budget.record_rtt_at(75, t0 + Duration::from_millis(32));
     assert_eq!(budget.reduction(), 5);
-    budget.record_rtt(130);
-    assert_eq!(budget.reduction(), 20);
+    // Same-window ACKs inside cooldown do not compound.
+    budget.record_rtt_at(140, t0 + Duration::from_millis(80));
+    assert_eq!(budget.reduction(), 5);
+    // After cooldown, a severe spike steps +10 and holds across fast frames.
+    budget.record_rtt_at(130, t0 + Duration::from_millis(300));
+    assert_eq!(budget.reduction(), 15);
     for _ in 0..100 {
         budget.record(Duration::from_millis(2));
     }
     assert_eq!(
         budget.reduction(),
-        20,
+        15,
         "RTT reduction holds across fast frames"
     );
+    budget.record_rtt_at(180, t0 + Duration::from_millis(600));
+    assert_eq!(budget.reduction(), 20);
     budget.set_adaptive(false);
-    budget.record_rtt(220);
+    budget.record_rtt_at(220, t0 + Duration::from_millis(900));
     assert_eq!(budget.reduction(), 0);
 }
 

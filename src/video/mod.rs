@@ -88,7 +88,7 @@ pub fn packet(codec: Codec, seq: u32, pts_us: u64, annex: &[u8]) -> Result<Bytes
 }
 
 pub fn congested_bitrate(base: u32, reduction: u8) -> u32 {
-    let factor = 100 - u32::from(reduction.min(20)) * 2;
+    let factor = 100 - u32::from(reduction.min(20)) * 3;
     (u64::from(base) * u64::from(factor) / 100) as u32
 }
 
@@ -215,7 +215,7 @@ impl Control {
                 && level > 0
                 && !waiting
             {
-                let delay = if bitrate_failed { 40 } else { 20 + level };
+                let delay = if bitrate_failed { 40 } else { 20 + level / 2 };
                 if let Some(remaining) =
                     (interval * u32::from(delay) / 20).checked_sub(previous.elapsed())
                 {
