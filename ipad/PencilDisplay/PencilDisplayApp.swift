@@ -396,7 +396,11 @@ private struct DisplayScreen: View {
             }
             .overlay(alignment: .bottomLeading) {
                 if devMode && !usb.active {
-                    Text(connection.udpDiagnostics.summaryLine)
+                    let diag = connection.udpDiagnostics
+                    let line = diag.active
+                        ? diag.summaryLine
+                        : "\(diag.stateLabel) \(connection.liveFPS)fps rtt:\(connection.rttMS ?? 0)ms dec:\(connection.decodeLatencyMS ?? 0)ms"
+                    Text(line)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)

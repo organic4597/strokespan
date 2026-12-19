@@ -60,6 +60,7 @@ struct ReplayWindow64 {
 
 struct UDPDiagnosticsSnapshot {
     var active = false
+    var stateLabel = "NO-OFFER"
     var port: UInt16 = 0
     var epoch: UInt32 = 0
     var rxPackets: UInt64 = 0
@@ -74,7 +75,7 @@ struct UDPDiagnosticsSnapshot {
     var rxFPS: Int = 0
 
     var summaryLine: String {
-        let mode = active ? "UDP:\(port)" : "TCP-FB"
+        let mode = active ? "UDP:\(port)" : stateLabel
         return "\(mode) e\(epoch) \(rxFPS)fps loss:\(String(format: "%.1f", Double(lossPermille) / 10.0))% jit:\(jitterMS)ms ooo:\(oooPackets) dup:\(dupPackets) drop:\(dropFrames) aead:\(aeadFail)"
     }
 }
@@ -148,9 +149,12 @@ final class UDPVideoReceiver {
                 guard let self else { return }
                 switch state {
                 case .ready:
+                    self.diag.stateLabel = "PROBING:\(self.offer.port)"
+                    self.onStats(self.diag)
                     self.sendProbes()
                     self.receiveLoop(conn)
                 case .failed:
+                    self.diag.stateLabel = "UDP-FAIL"
                     self.onControl("video:tcp")
                     self.stopInternal()
                 default:
@@ -166,6 +170,7 @@ final class UDPVideoReceiver {
             guard let self else { return }
             self.activated = active
             self.diag.active = active
+            self.diag.stateLabel = active ? "UDP:\(self.offer.port)" : "TCP-FB"
             if active {
                 self.statsWindowStart = ProcessInfo.processInfo.systemUptime
             }
@@ -208,7 +213,7 @@ final class UDPVideoReceiver {
     }
 
     private func sendProbes() {
-        for delay in [0.0, 0.1, 0.25] {
+        for delay in [0.0, 0.1, 0.25, 0.6, 1.2, 2.0] {
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, !self.stopped, !self.activated, let conn = self.connection else { return }
                 let seq = self.probeSeq
