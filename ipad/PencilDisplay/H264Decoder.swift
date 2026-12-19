@@ -21,6 +21,7 @@ final class H264Decoder {
     private let queue = DispatchQueue(label: "StrokeSpan.video", qos: .userInteractive)
     private let latest = LatestDecodedFrame<(CVPixelBuffer, Int)>()
     private let slots = DispatchSemaphore(value: 3)
+    private let wifiSlots = WiFiDecodeSlots()
     private let deliver: @MainActor (UIImage, Int) -> Void
     private let control: @MainActor (String) -> Void
 
@@ -52,9 +53,18 @@ final class H264Decoder {
             }
             return
         }
+        schedule(data) { [slots] in slots.signal() }
+    }
+
+    func submitWiFi(_ data: Data) async {
+        guard await wifiSlots.acquire() else { return }
+        schedule(data) { [wifiSlots] in wifiSlots.release() }
+    }
+
+    private func schedule(_ data: Data, release: @escaping @Sendable () -> Void) {
         queue.async { [weak self] in
+            defer { release() }
             guard let self else { return }
-            defer { self.slots.signal() }
             let start = CACurrentMediaTime()
             guard !self.failed else { return }
             guard let packet = VideoPacket(data, codec: self.codec) else { self.fallback(); return }
@@ -153,6 +163,14 @@ final class StreamDecoder {
          deliver: @escaping @MainActor @Sendable (UIImage?, Int) -> Void) {
         self.control = control
         self.deliver = deliver
+    }
+
+    func submitWiFi(_ data: Data) async {
+        if let hardware, data.starts(with: "VID1".utf8) {
+            await hardware.submitWiFi(data)
+        } else {
+            submit(data)
+        }
     }
 
     func submit(_ data: Data) {

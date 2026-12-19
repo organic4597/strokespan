@@ -91,7 +91,7 @@ final class AudioMirrorPlayer {
             self.wifiSession = id
             self.requestedPCM = false
             self.opusDecoder = nil
-            self.audioQueue.reset()
+            self.audioQueue.reset(wifi: true)
             self.playerNode.stop()
         }
     }
@@ -221,7 +221,7 @@ final class AudioMirrorPlayer {
         queue.async {
             self.wifiSession = nil
             self.opusDecoder = nil
-            self.audioQueue.reset()
+            self.audioQueue.reset(wifi: false)
             self.playerNode.stop()
             if self.engine.isRunning {
                 self.engine.stop()

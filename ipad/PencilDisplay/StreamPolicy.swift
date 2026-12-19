@@ -301,14 +301,16 @@ struct AudioPacketHeader {
 struct AudioQueuePolicy {
     private(set) var generation: UInt64 = 0
     private(set) var count = 0
+    private var wifi = false
+    private var minimum: Int { wifi ? 7 : 3 }
     private var startThreshold = 3
     private var stablePackets = 0
 
     var shouldStart: Bool { count >= startThreshold }
 
     mutating func enqueue() -> Bool {
-        // Room for a four-packet Wi-Fi burst on top of recovery preroll.
-        guard count < 8 else { return false }
+        // Keep room for early arrivals during Wi-Fi recovery (20 ms per packet).
+        guard count < (wifi ? 10 : 8) else { return false }
         count += 1
         return true
     }
@@ -317,18 +319,19 @@ struct AudioQueuePolicy {
         guard generation == self.generation, count > 0 else { return }
         count -= 1
         if count == 0 {
-            startThreshold = stablePackets >= 100 ? 3 : 4
+            startThreshold = stablePackets >= 100 ? minimum : minimum + 1
             stablePackets = 0
         } else {
             stablePackets = min(100, stablePackets + 1)
-            if stablePackets == 100 { startThreshold = 3 }
+            if stablePackets == 100 { startThreshold = minimum }
         }
     }
 
-    mutating func reset() {
+    mutating func reset(wifi: Bool? = nil) {
+        if let wifi { self.wifi = wifi }
         generation &+= 1
         count = 0
         stablePackets = 0
-        startThreshold = 3
+        startThreshold = minimum
     }
 }

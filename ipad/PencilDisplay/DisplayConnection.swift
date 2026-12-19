@@ -289,7 +289,7 @@ final class DisplayConnection: ObservableObject {
                     } else if AudioMirrorPlayer.isAudioPacket(data) {
                         AudioMirrorPlayer.shared.enqueue(packet: data, session: playback)
                     } else {
-                        decoder.submit(data)
+                        await decoder.submitWiFi(data)
                     }
                 }
             } catch {

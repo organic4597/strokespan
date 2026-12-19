@@ -159,7 +159,8 @@ impl Control {
         let mut requested = start;
         let mut last_reduction = u8::MAX;
         let mut bitrate_failed = false;
-        let mut sent_at = None::<Instant>;
+        let mut previous_start = None::<Instant>;
+        let mut polling_since = None;
         let mut last_forced = None::<Instant>;
         while !tx.is_closed() && !self.fallback.load(Ordering::Acquire) {
             // This is the only producer. Waiting before capture preserves the reference chain.
@@ -185,14 +186,14 @@ impl Control {
                 }
                 last_reduction = level;
             }
-            // Charge congestion once per sent frame, including time blocked on the queue.
-            if let Some(sent) = sent_at.take()
+            // Include capture, asynchronous encode and queue waits in the frame interval.
+            if let Some(previous) = previous_start.take()
                 && level > 0
                 && !waiting
             {
                 let delay = if bitrate_failed { 40 } else { 20 + level };
                 if let Some(remaining) =
-                    (interval * u32::from(delay) / 20).checked_sub(sent.elapsed())
+                    (interval * u32::from(delay) / 20).checked_sub(previous.elapsed())
                 {
                     std::thread::sleep(remaining);
                     continue;
@@ -204,9 +205,11 @@ impl Control {
             if force {
                 last_forced = Some(Instant::now());
             }
+            polling_since.get_or_insert_with(Instant::now);
             let Some(frame) = encoder.next_packet(force, codec, seq, start)? else {
                 continue;
             };
+            let frame_start = polling_since.take();
             let mask = if codec == Codec::H264 { 7 } else { 15 };
             if waiting && frame[4] & mask != mask {
                 continue;
@@ -222,7 +225,7 @@ impl Control {
             match tx.try_send(frame) {
                 Ok(()) => {
                     waiting = false;
-                    sent_at = Some(Instant::now());
+                    previous_start = frame_start;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => break,
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -318,9 +321,12 @@ fn congestion_paces_frames_once_and_idr_recovery_skips_deltas() {
         fn next(&mut self, _: bool) -> Result<Option<Vec<u8>>> {
             self.1 += 1;
             match self.1 {
-                1 | 12 => Ok(Some(vec![
-                    0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0x80,
-                ])),
+                1 | 12 => {
+                    std::thread::sleep(Duration::from_millis(90));
+                    Ok(Some(vec![
+                        0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0x80,
+                    ]))
+                }
                 2..=9 => Ok(None),
                 10 => {
                     self.0.handle("video:idr");

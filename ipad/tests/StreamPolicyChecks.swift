@@ -169,16 +169,30 @@ struct StreamPolicyChecks {
         precondition(AudioPacketHeader(pcm.dropLast()) == nil)
         precondition(AudioPacketHeader((Data([0]) + pcm).dropFirst())?.channels == 1)
 
+        // Start exactly when the player does. A shared Wi-Fi stall delays six packets.
+        var startup = AudioQueuePolicy()
+        startup.reset(wifi: true)
+        while !startup.shouldStart { precondition(startup.enqueue()) }
+        for _ in 0..<6 { startup.completed(generation: startup.generation) }
+        precondition(startup.count > 0, "120 ms stall drained the playback queue")
+        for _ in 0..<7 { precondition(startup.enqueue()) }
+
         var audio = AudioQueuePolicy()
+        audio.reset(wifi: false)
+        for _ in 0..<3 { precondition(audio.enqueue()) }
+        precondition(audio.shouldStart)
+        audio.reset(wifi: true)
         let first = audio.generation
         precondition(!audio.shouldStart)
-        for _ in 0..<2 { precondition(audio.enqueue() && !audio.shouldStart) }
+        for _ in 0..<6 { precondition(audio.enqueue() && !audio.shouldStart) }
         precondition(audio.enqueue() && audio.shouldStart)
-        for _ in 0..<5 { precondition(audio.enqueue()) }
-        precondition(!audio.enqueue() && audio.count == 8)
-        for _ in 0..<8 { audio.completed(generation: first) }
+        precondition(audio.enqueue())
+        // Two packets can arrive early while the render callback is pending.
+        precondition(audio.enqueue() && audio.enqueue())
+        precondition(!audio.enqueue() && audio.count == 10)
+        for _ in 0..<10 { audio.completed(generation: first) }
         precondition(audio.count == 0 && !audio.shouldStart)
-        for _ in 0..<3 { precondition(audio.enqueue() && !audio.shouldStart) }
+        for _ in 0..<7 { precondition(audio.enqueue() && !audio.shouldStart) }
         precondition(audio.enqueue() && audio.shouldStart)
         for _ in 0..<100 {
             audio.completed(generation: first)
@@ -195,16 +209,16 @@ struct StreamPolicyChecks {
         audio.completed(generation: current)
         precondition(audio.count == 0)
 
-        // Thirty minutes at 50 Hz: stalls up to 60 ms, then catch-up bursts.
+        // Thirty minutes at 50 Hz: stalls up to 120 ms, then catch-up bursts.
         audio.reset()
-        for _ in 0..<4 { precondition(audio.enqueue()) }
-        let arrivals = [1, 0, 0, 0, 4, 1, 0, 2, 1, 1]
+        while !audio.shouldStart { precondition(audio.enqueue()) }
+        let arrivals = [1, 0, 0, 0, 0, 0, 0, 7, 0, 2]
         for tick in 0..<90_000 {
             for _ in 0..<arrivals[tick % arrivals.count] { precondition(audio.enqueue()) }
             audio.completed(generation: audio.generation)
-            precondition((1...4).contains(audio.count))
+            precondition((1...7).contains(audio.count))
         }
-        precondition(audio.count == 4)
+        precondition(audio.count == 7)
 
         var delivered: [Int] = []
         let decoder = LatestFrameDecoder<Int>(decode: { Int($0[0]) }) { value, ms in

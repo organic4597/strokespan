@@ -6,7 +6,7 @@ struct VideoChecks {
         Data([0x56, 0x49, 0x44, 0x31, flags] + (0..<4).map { UInt8(truncatingIfNeeded: seq >> ($0 * 8)) } + [UInt8](repeating: 0, count: 8) + payload)
     }
 
-    static func main() {
+    static func main() async {
         let vector: [UInt8] = [0x56,0x49,0x44,0x31,1,0x78,0x56,0x34,0x12,8,7,6,5,4,3,2,1,0,0,0,1,0x65,0x80]
         let v = VideoPacket(Data(vector), codec: .h264)!
         precondition(v.seq == 0x12345678 && v.ptsUS == 0x0102030405060708 && v.flags == 1 && v.nals == [Data([0x65, 0x80])])
@@ -59,6 +59,15 @@ struct VideoChecks {
         precondition(sequence.accept(p(5, true)))
         precondition(sequence.accept(p(6)))
         precondition(sequence.accept(p(8, true)))
+        // A 120 ms Wi-Fi stall can deliver eight dependent frames together at 60 fps.
+        let slots = WiFiDecodeSlots()
+        let worker = DispatchQueue(label: "test.decode")
+        var burst = VideoSequence()
+        for i in 0..<8 {
+            let admitted = await slots.acquire()
+            precondition(admitted && burst.accept(p(UInt32(i), i == 0)), "lost a reference during burst")
+            worker.asyncAfter(deadline: .now() + .milliseconds(10)) { slots.release() }
+        }
         print("Video checks passed")
     }
 }
