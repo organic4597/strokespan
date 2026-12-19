@@ -82,6 +82,7 @@ private struct UpdateSettings: View {
 struct SettingsView: View {
     @ObservedObject var host: Host
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("appLanguage") private var appLanguage = Locale.preferredLanguages.first?.hasPrefix("ko") == true ? "ko" : "en"
     @State private var confirmLogout = false
 
     var body: some View {
@@ -137,6 +138,12 @@ struct SettingsView: View {
                     Toggle("창을 닫아도 메뉴 막대에서 공유 유지", isOn: $host.prefs.stayOpen)
                     Text("⌘Q로 종료하면 연결과 화면 전송이 모두 중지됩니다.")
                         .font(.callout).foregroundStyle(.secondary)
+                }
+                Section("언어 / Language") {
+                    Picker("언어 / Language", selection: $appLanguage) {
+                        Text("한국어").tag("ko")
+                        Text("English").tag("en")
+                    }.pickerStyle(.segmented)
                 }
                 UpdateSettings(updates: host.updates)
                 HStack {

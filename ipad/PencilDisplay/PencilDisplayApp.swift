@@ -11,8 +11,30 @@ struct PencilDisplayApp: App {
     }
 }
 
+enum StudioTheme {
+    static func canvas(_ dark: Bool) -> Color {
+        dark ? Color(red: 17/255, green: 17/255, blue: 19/255) : Color(red: 247/255, green: 247/255, blue: 248/255)
+    }
+    static func surface(_ dark: Bool) -> Color {
+        dark ? Color(red: 24/255, green: 24/255, blue: 27/255) : .white
+    }
+    static func inset(_ dark: Bool) -> Color {
+        dark ? Color(red: 31/255, green: 31/255, blue: 35/255) : Color(red: 242/255, green: 242/255, blue: 245/255)
+    }
+    static func line(_ dark: Bool) -> Color {
+        dark ? Color(red: 39/255, green: 39/255, blue: 42/255) : Color(red: 220/255, green: 220/255, blue: 224/255)
+    }
+    static func accent(_ dark: Bool) -> Color {
+        dark ? Color(red: 59/255, green: 130/255, blue: 246/255) : Color(red: 29/255, green: 78/255, blue: 216/255)
+    }
+}
+
 private struct DisplayScreen: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("appLanguage") private var appLanguage = Locale.preferredLanguages.first?.hasPrefix("ko") == true ? "ko" : "en"
     @Environment(\.displayScale) private var displayScale
+    private var dark: Bool { colorScheme == .dark }
+    private func L(_ ko: String, _ en: String) -> String { appLanguage == "en" ? en : ko }
     @AppStorage("adaptiveVideoQuality") private var adaptiveQuality = true
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
@@ -203,11 +225,12 @@ private struct DisplayScreen: View {
                     Button {
                         writingMode.toggle()
                     } label: {
-                        Label("Write", systemImage: writingMode ? "pencil.circle.fill" : "pencil.circle")
+                        Label(L("필기", "Write"), systemImage: writingMode ? "pencil.circle.fill" : "pencil.circle")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 10)
-                            .frame(height: 38)
-                            .background(writingMode ? Color.accentColor : Color.clear, in: Capsule())
+                            .frame(height: 34)
+                            .background(writingMode ? StudioTheme.accent(dark) : StudioTheme.inset(dark), in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(writingMode ? Color.clear : StudioTheme.line(dark), lineWidth: 1))
                             .foregroundStyle(writingMode ? Color.white : Color.primary)
                     }
                     .buttonStyle(.plain)
@@ -254,22 +277,23 @@ private struct DisplayScreen: View {
                     }
                     .accessibilityLabel("Disconnect")
                     .confirmationDialog(
-                        "Disconnect from this PC?",
+                        L("이 PC와의 연결을 해제할까요?", "Disconnect from this PC?"),
                         isPresented: $confirmDisconnect,
                         titleVisibility: .visible
                     ) {
-                        Button("Disconnect", role: .destructive) {
+                        Button(L("연결 해제", "Disconnect"), role: .destructive) {
                             writingMode = false
                             heldFrame = nil
                             connection.disconnect()
                             usb.stop()
                         }
-                        Button("Cancel", role: .cancel) {}
+                        Button(L("취소", "Cancel"), role: .cancel) {}
                     }
                 }
-                .padding(.horizontal, 16)
-                .frame(height: 52)
-                .background(.bar)
+                .padding(.horizontal, 14)
+                .frame(height: 48)
+                .background(StudioTheme.surface(dark))
+                .overlay(alignment: .bottom) { Rectangle().fill(StudioTheme.line(dark)).frame(height: 1) }
             }
 
             PencilSurface(
@@ -455,7 +479,8 @@ private struct DisplayScreen: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(20)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
 
                 VStack(spacing: 10) {
                     Divider()
@@ -529,9 +554,10 @@ private struct DisplayScreen: View {
                 }
 
                 // Unified Connection Cards: USB Wired + Wireless (Wi-Fi)
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Connections · USB & Wi-Fi")
-                        .font(.headline)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(L("연결 · USB 및 Wi-Fi", "Connections · USB & Wi-Fi"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
                     usbCard
                     centerEntry
                 }
@@ -608,7 +634,8 @@ private struct DisplayScreen: View {
                 }
             }
             .padding(12)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
         case .connecting:
             HStack(spacing: 10) {
                 ProgressView()
@@ -757,7 +784,8 @@ private struct DisplayScreen: View {
             }
         }
         .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
     }
 
     private var centerEntry: some View {
@@ -823,7 +851,8 @@ private struct DisplayScreen: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
                 } else {
                     LazyVGrid(
                         columns: [GridItem(.adaptive(minimum: 240), spacing: 12)],
@@ -856,7 +885,8 @@ private struct DisplayScreen: View {
                     }
                 }
                 .padding(16)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
@@ -922,7 +952,8 @@ private struct DisplayScreen: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(16)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
             }
 
             if center.busy {
@@ -980,7 +1011,8 @@ private struct DisplayScreen: View {
             .accessibilityLabel("Remove \(host.name)")
         }
         .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
     }
 
     private func hostBadge(_ host: RegisteredHost) -> some View {
@@ -1073,6 +1105,8 @@ private struct MicrophoneStopButton: View {
 }
 
 private struct SettingsSheet: View {
+    @AppStorage("appLanguage") private var appLanguage = Locale.preferredLanguages.first?.hasPrefix("ko") == true ? "ko" : "en"
+    private func L(_ ko: String, _ en: String) -> String { appLanguage == "en" ? en : ko }
     @ObservedObject var settings: AppSettings
     @Binding var adaptiveQuality: Bool
     @Binding var mode: InputMode
@@ -1149,7 +1183,15 @@ private struct SettingsSheet: View {
                     Toggle("Natural 2-Finger Scroll", isOn: $settings.naturalScroll)
                 }
 
-                Section("About") {
+                Section(L("언어 / Language", "Language / 언어")) {
+                    Picker(L("표시 언어", "Display Language"), selection: $appLanguage) {
+                        Text("한국어").tag("ko")
+                        Text("English").tag("en")
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section(L("정보", "About")) {
                     HStack {
                         Text("Version")
                         Spacer()
@@ -1161,10 +1203,10 @@ private struct SettingsSheet: View {
                     }
                 }
             }
-            .navigationTitle("Settings")
+            .navigationTitle(L("설정", "Settings"))
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(L("완료", "Done")) { dismiss() }
                 }
             }
         }
