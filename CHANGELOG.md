@@ -1,5 +1,15 @@
 # 변경 기록
 
+## v0.8.0 · iPad 0.8.0 (43) · iPad 썸네일 PC 카드, 접이식 아이콘 레일, 센터 디자인 통일
+
+- **iPad (`ipad/PencilDisplay/PencilDisplayApp.swift`)**:
+  - 최근 화면을 기기 로컬 캐시(`Caches/host-thumbs/<id>.jpg`, 긴 변 640px · JPEG 0.65)에 비동기로 저장해 `16:10` 썸네일 카드로 표시합니다(스트리밍 중 30초마다 + 연결 해제 시 저장).
+  - 왼쪽 트레이(레일)를 **A안(`52pt` 아이콘 레일 ↔ `232pt` 확장 레일)**으로 접고 펼칠 수 있도록 `sidebar.left` 토글과 상태 저장(`@AppStorage("railCollapsed")`)을 추가했습니다.
+  - PC 카드의 삭제 버튼을 `•••` 메뉴로 정리해 오터치 삭제를 방지했습니다.
+- **인증 센터 웹 (`center/src/web_auth.rs`)**:
+  - `DESIGN.md`의 중립 그라파이트 Light/Dark 토큰(`prefers-color-scheme: dark`)으로 통일했습니다.
+  - 운영 서버 nginx에서 Authentik SSO를 `/admin` 및 `/v1/admin/*` 전용으로 제한하고, 일반 사용자 `/login`·`/signup`·`/account`·`/api/*`는 SSO에서 분리했습니다.
+
 ## v0.7.0 · iPad 0.7.0 (42) · iPad 2패널 스튜디오 셸 리디자인 및 전 플랫폼 레이아웃 재구성
 
 - **iPad (`ipad/PencilDisplay/PencilDisplayApp.swift`)**:

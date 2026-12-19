@@ -12,16 +12,30 @@ pub fn router() -> Router {
 
 const BASE_CSS: &str = r#"
 :root {
-  --bg: #f6f5f2;
+  --bg: #f7f7f8;
   --surface: #ffffff;
-  --inset: #efece6;
-  --line: #e0dcd4;
-  --ink: #18181b;
-  --muted: #6b6a66;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
+  --inset: #f2f2f5;
+  --line: #dcdce0;
+  --ink: #111114;
+  --muted: #62626b;
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
   --green: #16a34a;
   --danger: #dc2626;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111113;
+    --surface: #18181b;
+    --inset: #1f1f23;
+    --line: #27272a;
+    --ink: #fafafa;
+    --muted: #a1a1aa;
+    --accent: #3b82f6;
+    --accent-hover: #60a5fa;
+    --green: #22c55e;
+    --danger: #ef4444;
+  }
 }
 * { box-sizing: border-box; }
 body {
@@ -132,7 +146,7 @@ fn shell(title: &str, active: &str, body: &str) -> Html<String> {
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/" style="display:inline-flex;align-items:center;gap:10px"><img src="/assets/icon.png" alt="StrokeSpan" width="28" height="28" style="border-radius:7px;box-shadow:0 2px 6px rgba(15,23,42,.12)"><span>StrokeSpan</span></a>
+  <a class="brand" href="/" style="display:inline-flex;align-items:center;gap:10px"><img src="/assets/icon.png" alt="StrokeSpan" width="26" height="26" style="border-radius:6px"><span>StrokeSpan</span></a>
   <nav class="nav">
     <a href="/" class="{home}">다운로드</a>
     <a href="/account" class="{acc}">내 계정</a>

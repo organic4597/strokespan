@@ -11,6 +11,70 @@ struct PencilDisplayApp: App {
     }
 }
 
+@MainActor
+final class HostThumbnailStore: ObservableObject {
+    static let shared = HostThumbnailStore()
+    @Published private(set) var revision = 0
+    private var cache: [String: UIImage] = [:]
+    private let queue = DispatchQueue(label: "strokespan.thumbs", qos: .utility)
+
+    private var directory: URL? {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        let dir = base?.appendingPathComponent("host-thumbs", isDirectory: true)
+        if let dir {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func fileURL(for hostID: String) -> URL? {
+        let safe = hostID.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        guard !safe.isEmpty else { return nil }
+        return directory?.appendingPathComponent(safe + ".jpg")
+    }
+
+    func image(for hostID: String) -> UIImage? {
+        if let cached = cache[hostID] { return cached }
+        guard let url = fileURL(for: hostID),
+              let data = try? Data(contentsOf: url),
+              let img = UIImage(data: data) else { return nil }
+        cache[hostID] = img
+        return img
+    }
+
+    func save(_ image: UIImage, for hostID: String) {
+        guard let url = fileURL(for: hostID) else { return }
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return }
+        let maxEdge: CGFloat = 640
+        let scale = min(1, maxEdge / max(size.width, size.height))
+        let target = CGSize(width: max(1, (size.width * scale).rounded()),
+                            height: max(1, (size.height * scale).rounded()))
+        queue.async { [weak self] in
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let resized = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: target))
+            }
+            guard let data = resized.jpegData(compressionQuality: 0.65) else { return }
+            try? data.write(to: url, options: .atomic)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.cache[hostID] = resized
+                self.revision &+= 1
+            }
+        }
+    }
+
+    func remove(for hostID: String) {
+        cache.removeValue(forKey: hostID)
+        if let url = fileURL(for: hostID) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        revision &+= 1
+    }
+}
+
 enum StudioTheme {
     static func rail(_ dark: Bool) -> Color {
         dark ? Color(red: 20/255, green: 20/255, blue: 23/255) : Color(red: 235/255, green: 235/255, blue: 239/255)
@@ -62,6 +126,9 @@ private struct DisplayScreen: View {
     @State private var hostPendingDelete: RegisteredHost?
     @State private var confirmDisconnect = false
     @State private var setupTab = 0 // 0: Wi-Fi, 1: USB, 2: Manual LAN
+    @AppStorage("railCollapsed") private var railCollapsed = false
+    @StateObject private var thumbnails = HostThumbnailStore.shared
+    @State private var lastThumbSave: Date = .distantPast
     @State private var didAutoConnect = false
 
     /// Keeps the last picture on screen while the connection recovers, so a
@@ -286,6 +353,9 @@ private struct DisplayScreen: View {
                         titleVisibility: .visible
                     ) {
                         Button(L("연결 해제", "Disconnect"), role: .destructive) {
+                            if let id = connection.registeredHost, let current = displayedFrame {
+                                thumbnails.save(current, for: id)
+                            }
                             writingMode = false
                             heldFrame = nil
                             connection.disconnect()
@@ -316,6 +386,13 @@ private struct DisplayScreen: View {
                     mode = mode.nextMode
                 }
             )
+            .onChange(of: connection.frame) { newFrame in
+                guard let newFrame, let id = connection.registeredHost else { return }
+                if Date().timeIntervalSince(lastThumbSave) >= 30 {
+                    lastThumbSave = Date()
+                    thumbnails.save(newFrame, for: id)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if barCollapsed {
                     Button {
@@ -513,24 +590,34 @@ private struct DisplayScreen: View {
         return Button {
             setupTab = idx
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(width: 20)
-                Text(title)
-                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
-                Spacer()
-                if live {
-                    Circle().fill(Color.green).frame(width: 7, height: 7)
+            HStack(spacing: railCollapsed ? 0 : 10) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(width: 22, height: 22)
+                    if railCollapsed && live {
+                        Circle().fill(Color.green).frame(width: 6, height: 6).offset(x: 3, y: -2)
+                    }
+                }
+                if !railCollapsed {
+                    Text(title)
+                        .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                        .lineLimit(1)
+                    Spacer()
+                    if live {
+                        Circle().fill(Color.green).frame(width: 7, height: 7)
+                    }
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 40)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, railCollapsed ? 0 : 10)
+            .frame(height: 38)
             .foregroundStyle(selected ? StudioTheme.accent(dark) : Color.primary)
             .background(selected ? StudioTheme.surface(dark) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(selected ? StudioTheme.line(dark) : Color.clear, lineWidth: 1))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     private var setupWorkspace: some View {
@@ -598,18 +685,29 @@ private struct DisplayScreen: View {
         GeometryReader { geo in
             if geo.size.width >= 760 {
                 HStack(spacing: 0) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text("StrokeSpan")
-                                .font(.system(size: 17, weight: .bold))
-                            Spacer()
-                            let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-                            Text(ver.isEmpty ? "" : "v\(ver)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                    VStack(alignment: railCollapsed ? .center : .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            if !railCollapsed {
+                                Text("StrokeSpan")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            Button {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    railCollapsed.toggle()
+                                }
+                            } label: {
+                                Image(systemName: "sidebar.left")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .frame(width: 32, height: 32)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel(railCollapsed ? L("메뉴 펼치기", "Expand sidebar") : L("메뉴 접기", "Collapse sidebar"))
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 16)
+                        .padding(.horizontal, railCollapsed ? 0 : 6)
+                        .padding(.bottom, 12)
 
                         navRow(0, L("무선 (Wi-Fi)", "Wi-Fi"), "wifi", live: connection.status == .streaming)
                         navRow(1, L("USB 유선", "USB"), "cable.connector", live: usb.active || usb.listening)
@@ -619,7 +717,7 @@ private struct DisplayScreen: View {
 
                         Divider().padding(.vertical, 6)
 
-                        if !center.signedIn {
+                        if !center.signedIn && !railCollapsed {
                             Button {
                                 useUSBWithoutAccount = false
                             } label: {
@@ -627,32 +725,51 @@ private struct DisplayScreen: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .buttonStyle(.bordered)
-                            .frame(minHeight: 40)
+                            .frame(minHeight: 38)
                         }
 
-                        HStack(spacing: 8) {
+                        if railCollapsed {
                             Button {
                                 appLanguage = appLanguage == "en" ? "ko" : "en"
                             } label: {
-                                Text(appLanguage == "en" ? "한국어" : "EN")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 36)
+                                Text(appLanguage == "en" ? "KO" : "EN")
+                                    .font(.caption2.weight(.semibold))
+                                    .frame(width: 36, height: 32)
                             }
                             .buttonStyle(.bordered)
-
                             Button {
                                 showSettings = true
                             } label: {
                                 Image(systemName: "gearshape")
-                                    .frame(width: 40, height: 36)
+                                    .frame(width: 36, height: 32)
                             }
                             .buttonStyle(.bordered)
                             .accessibilityLabel(L("설정", "Settings"))
+                        } else {
+                            HStack(spacing: 8) {
+                                Button {
+                                    appLanguage = appLanguage == "en" ? "ko" : "en"
+                                } label: {
+                                    Text(appLanguage == "en" ? "한국어" : "EN")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 34)
+                                }
+                                .buttonStyle(.bordered)
+
+                                Button {
+                                    showSettings = true
+                                } label: {
+                                    Image(systemName: "gearshape")
+                                        .frame(width: 38, height: 34)
+                                }
+                                .buttonStyle(.bordered)
+                                .accessibilityLabel(L("설정", "Settings"))
+                            }
                         }
                     }
-                    .padding(16)
-                    .frame(width: 232)
+                    .padding(railCollapsed ? 8 : 14)
+                    .frame(width: railCollapsed ? 52 : 232)
                     .frame(maxHeight: .infinity, alignment: .topLeading)
                     .background(StudioTheme.rail(dark))
                     .overlay(alignment: .trailing) {
@@ -1089,47 +1206,84 @@ private struct DisplayScreen: View {
     }
 
     private func hostCard(_ host: RegisteredHost) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        let _ = thumbnails.revision
+        let isOnline = host.online == true
+        let thumb = thumbnails.image(for: host.id)
+        return VStack(alignment: .leading, spacing: 0) {
             Button {
                 requestGrant { await center.connectHost(host.id) }
             } label: {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Label(host.name, systemImage: "wifi")
-                            .font(.headline)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        hostBadge(host)
+                ZStack {
+                    if let thumb {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .scaledToFill()
+                            .saturation(isOnline ? 1 : 0.25)
+                            .opacity(isOnline ? 1 : 0.72)
+                    } else {
+                        StudioTheme.inset(dark)
+                        Image(systemName: "display")
+                            .font(.system(size: 26, weight: .light))
+                            .foregroundStyle(.secondary.opacity(0.6))
                     }
-                    Text(lastSeenText(host))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16 / 10, contentMode: .fill)
+                .clipped()
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(StudioTheme.line(dark)).frame(height: 1)
+                }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(center.busy || isConnecting)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(host.name), \(hostStatusText(host))")
-            .accessibilityHint("Connects to this PC")
 
-            Button(role: .destructive) {
-                hostPendingDelete = host
-            } label: {
-                Image(systemName: "trash")
-                    .font(.body)
-                    .frame(width: 44, height: 44)
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    requestGrant { await center.connectHost(host.id) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(isOnline ? Color.green : Color.secondary.opacity(0.45))
+                                .frame(width: 7, height: 7)
+                            Text(host.name)
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        Text(lastSeenText(host))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(center.busy || isConnecting)
+
+                Menu {
+                    Button(role: .destructive) {
+                        hostPendingDelete = host
+                    } label: {
+                        Label(L("PC 삭제", "Remove PC"), systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                }
+                .disabled(center.busy)
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .disabled(center.busy)
-            .accessibilityLabel("Remove \(host.name)")
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
         }
-        .padding(14)
-        .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
+        .background(StudioTheme.surface(dark))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(host.name), \(hostStatusText(host))")
     }
 
     private func hostBadge(_ host: RegisteredHost) -> some View {
