@@ -91,6 +91,9 @@ struct Encoder {
     // A tracked sample may return to the transform's pool on its last Release.
     ComPtr<IMFSample> output_sample;
     ComPtr<IMFMediaBuffer> locked_output;
+    ComPtr<IMFSample> reusable_output_sample;
+    ComPtr<IMFMediaBuffer> reusable_output_buf;
+    DWORD reusable_output_cap = 0;
 
     void release_output() {
         if (locked_output) {
@@ -411,10 +414,17 @@ struct Encoder {
         MFT_OUTPUT_DATA_BUFFER result{};
         ComPtr<IMFSample> sample;
         if (!(output.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
-            ComPtr<IMFMediaBuffer> buf;
-            check("MFCreateMemoryBuffer", MFCreateMemoryBuffer(std::max<DWORD>(output.cbSize, w * h * 2), &buf));
-            check("MFCreateOutputSample", MFCreateSample(&sample));
-            check("OutputSampleAddBuffer", sample->AddBuffer(buf.Get()));
+            DWORD needed = std::max<DWORD>(output.cbSize, w * h * 2);
+            if (!reusable_output_buf || reusable_output_cap < needed) {
+                reusable_output_buf.Reset();
+                reusable_output_sample.Reset();
+                check("MFCreateMemoryBuffer", MFCreateMemoryBuffer(needed, &reusable_output_buf));
+                check("MFCreateOutputSample", MFCreateSample(&reusable_output_sample));
+                check("OutputSampleAddBuffer", reusable_output_sample->AddBuffer(reusable_output_buf.Get()));
+                reusable_output_cap = needed;
+            }
+            check("OutputBufferResetLen", reusable_output_buf->SetCurrentLength(0));
+            sample = reusable_output_sample;
             result.pSample = sample.Get();
         }
         DWORD status = 0;

@@ -20,6 +20,19 @@ pub fn select(peer: &[Codec], local: &[Codec]) -> Option<Codec> {
     candidates(peer, local).first().copied()
 }
 
+#[inline]
+fn find_start_code(data: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + 2 < data.len() {
+        match data[i + 2] {
+            1 if data[i] == 0 && data[i + 1] == 0 => return Some(i),
+            0 => i += 1,
+            _ => i += 3,
+        }
+    }
+    None
+}
+
 pub fn packet(codec: Codec, seq: u32, pts_us: u64, annex: &[u8]) -> Result<Bytes> {
     ensure!(
         annex.len() <= 8 * 1024 * 1024 - 17,
@@ -37,10 +50,7 @@ pub fn packet(codec: Codec, seq: u32, pts_us: u64, annex: &[u8]) -> Result<Bytes
         else {
             anyhow::bail!("expected Annex B");
         };
-        let end = data
-            .windows(3)
-            .position(|b| b == [0, 0, 1])
-            .unwrap_or(data.len());
+        let end = find_start_code(data).unwrap_or(data.len());
         let end = if end < data.len() && end > 0 && data[end - 1] == 0 {
             end - 1
         } else {
