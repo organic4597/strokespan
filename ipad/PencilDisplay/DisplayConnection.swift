@@ -96,6 +96,7 @@ final class DisplayConnection: ObservableObject {
     var viewport: VideoViewport?
     private var supportsQuality = false
     private var supportsFeedback = false
+    private var supportsAck = false
     private var negotiatedViewport: VideoViewport?
     private var viewportTask: Task<Void, Never>?
     private var audioSocket: URLSessionWebSocketTask?
@@ -244,6 +245,7 @@ final class DisplayConnection: ObservableObject {
         request.setValue(viewport?.offer, forHTTPHeaderField: "X-StrokeSpan-View")
         request.setValue("split1-opus", forHTTPHeaderField: "X-StrokeSpan-Audio")
         request.setValue("rtt1", forHTTPHeaderField: "X-StrokeSpan-Feedback")
+        request.setValue("ack1", forHTTPHeaderField: "X-StrokeSpan-Feedback-Ack")
         request.setValue("PEN1", forHTTPHeaderField: "X-StrokeSpan-Pen")
         request.setValue("MIC1", forHTTPHeaderField: "X-StrokeSpan-Mic")
         request.setValue((H264Decoder.codecs + ["jpeg"]).joined(separator: ","), forHTTPHeaderField: "X-StrokeSpan-Codecs")
@@ -288,7 +290,9 @@ final class DisplayConnection: ObservableObject {
                     if data.count == 36 && data.starts(with: "SND1".utf8) {
                         await self?.openAudio(ticket: data.dropFirst(4), endpoint: pairing.endpoint, playback: playback)
                     } else if data == Data("FOK1".utf8) {
-                        await self?.enableFeedback(on: socket)
+                        await self?.enableFeedback(on: socket, ack: false)
+                    } else if data == Data("FOK2".utf8) {
+                        await self?.enableFeedback(on: socket, ack: true)
                     } else if data.count == 4 && (data == Data("POK1".utf8) || data == Data("MOK1".utf8) || data == Data("QOK1".utf8)) {
                         await self?.acknowledge(data, on: socket, micID: micID)
                     } else if data.count == 4 && data == Data("PCM1".utf8) {
@@ -296,6 +300,9 @@ final class DisplayConnection: ObservableObject {
                     } else if AudioMirrorPlayer.isAudioPacket(data) {
                         AudioMirrorPlayer.shared.enqueue(packet: data, session: playback)
                     } else {
+                        if data.starts(with: "VID1".utf8) {
+                            await self?.acknowledgeVideo(data, on: socket)
+                        }
                         await decoder.submitWiFi(data)
                     }
                 }
@@ -329,7 +336,7 @@ final class DisplayConnection: ObservableObject {
                     let rtt = Int(((ProcessInfo.processInfo.systemUptime - pingStart) * 1000).rounded())
                     self.rttMS = rtt
                     missedPings = 0
-                    if self.supportsFeedback, self.socket === socket {
+                    if self.supportsFeedback, !self.supportsAck, self.socket === socket {
                         socket.send(.string("video:rtt:\(min(rtt, 10_000))")) { _ in }
                     }
                 }
@@ -337,9 +344,18 @@ final class DisplayConnection: ObservableObject {
         }
     }
 
-    private func enableFeedback(on socket: URLSessionWebSocketTask) {
+    private func acknowledgeVideo(_ data: Data, on socket: URLSessionWebSocketTask) {
+        guard supportsAck, self.socket === socket, data.count >= 9 else { return }
+        let start = data.startIndex
+        let seq = UInt32(data[start + 5]) | (UInt32(data[start + 6]) << 8)
+            | (UInt32(data[start + 7]) << 16) | (UInt32(data[start + 8]) << 24)
+        socket.send(.string("video:ack:\(seq)")) { _ in }
+    }
+
+    private func enableFeedback(on socket: URLSessionWebSocketTask, ack: Bool) {
         guard self.socket === socket else { return }
         supportsFeedback = true
+        supportsAck = ack
         if let viewport, let negotiatedViewport, viewport.width != negotiatedViewport.width {
             scheduleViewportUpdate()
         }
@@ -454,6 +470,7 @@ final class DisplayConnection: ObservableObject {
         playbackID = nil
         supportsQuality = false
         supportsFeedback = false
+        supportsAck = false
         negotiatedViewport = nil
         viewportTask?.cancel()
         viewportTask = nil

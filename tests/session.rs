@@ -914,7 +914,7 @@ async fn exercise_lane(opus: bool) {
 #[tokio::test]
 async fn rtt_feedback_is_negotiated_only_for_capable_clients() {
     let server = TestServer::start().await;
-    let request = |feedback: bool| {
+    let request = |feedback: bool, ack: bool| {
         let mut req = format!("wss://{}{SESSION_PATH}", server.addr)
             .into_client_request()
             .unwrap();
@@ -932,9 +932,15 @@ async fn rtt_feedback_is_negotiated_only_for_capable_clients() {
             req.headers_mut()
                 .insert("x-strokespan-feedback", HeaderValue::from_static("rtt1"));
         }
+        if ack {
+            req.headers_mut().insert(
+                "x-strokespan-feedback-ack",
+                HeaderValue::from_static("ack1"),
+            );
+        }
         req
     };
-    let (mut old, _) = client_async(request(false), server.connect_tls().await)
+    let (mut old, _) = client_async(request(false, false), server.connect_tls().await)
         .await
         .unwrap();
     assert_eq!(next_binary_frame(&mut old).await, b"QOK1");
@@ -951,7 +957,7 @@ async fn rtt_feedback_is_negotiated_only_for_capable_clients() {
     .await
     .unwrap();
 
-    let (mut new, _) = client_async(request(true), server.connect_tls().await)
+    let (mut new, _) = client_async(request(true, false), server.connect_tls().await)
         .await
         .unwrap();
     assert_eq!(next_binary_frame(&mut new).await, b"QOK1");
@@ -972,5 +978,39 @@ async fn rtt_feedback_is_negotiated_only_for_capable_clients() {
         restarted = next_binary_frame(&mut new).await;
     }
     new.close(None).await.unwrap();
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            match new.next().await {
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let (mut ack, _) = client_async(request(true, true), server.connect_tls().await)
+        .await
+        .unwrap();
+    assert_eq!(next_binary_frame(&mut ack).await, b"QOK1");
+    assert_eq!(next_binary_frame(&mut ack).await, b"FOK2");
+    let mut frame = Vec::new();
+    while frame != b"VSELh264" {
+        frame = next_binary_frame(&mut ack).await;
+    }
+    while !frame.starts_with(b"VID1") {
+        frame = next_binary_frame(&mut ack).await;
+    }
+    ack.send(WsMessage::Text("video:ack:0".into()))
+        .await
+        .unwrap();
+    ack.send(WsMessage::Text("video:view:1100:1500".into()))
+        .await
+        .unwrap();
+    let mut restarted = Vec::new();
+    while restarted != b"VSELh264" {
+        restarted = next_binary_frame(&mut ack).await;
+    }
+    ack.close(None).await.unwrap();
     server.shutdown().await;
 }

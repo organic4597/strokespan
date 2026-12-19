@@ -8,9 +8,9 @@ iPad에서 PC 화면을 저지연으로 보고 Apple Pencil로 그리며 양방�
 [다운로드 센터](https://strokespan.pyochang.online/) · [GitHub Releases](https://github.com/organic4597/strokespan/releases) · [설치와 문제 해결](docs/wiki/Quick-Start-and-Installation.md) · [변경 기록](CHANGELOG.md)
 </div>
 
-> **v0.6.0-beta.4 베타** · Write 필기 모드와 별개로 Mouse/Pen/Smart 입력 모드에서 Apple Pencil로 PC를 조작할 수 있습니다. Write에서는 기존 PencilKit 도구 팔레트로 라이브 PC 화면에 쓰고 선택한 모니터의 투명 오버레이로 실시간 미러링합니다. Apple Silicon과 macOS 13 이상의 네이티브 GUI도 포함합니다. [설치, 권한 및 연결 안내](docs/MACOS-GUI.md)를 확인하세요.
+> **v0.6.0-beta.5 베타** · Write 필기 모드와 별개로 Mouse/Pen/Smart 입력 모드에서 Apple Pencil로 PC를 조작할 수 있습니다. Write에서는 기존 PencilKit 도구 팔레트로 라이브 PC 화면에 쓰고 선택한 모니터의 투명 오버레이로 실시간 미러링합니다. Apple Silicon과 macOS 13 이상의 네이티브 GUI도 포함합니다. [설치, 권한 및 연결 안내](docs/MACOS-GUI.md)를 확인하세요.
 
-## 주요 기능 (`v0.6.0-beta.4` · `iPad 0.6.0 (34)`)
+## 주요 기능 (`v0.6.0-beta.5` · `iPad 0.6.0 (35)`)
 
 - **하드웨어 H.264 / HEVC 스트리밍 (`VID1`)**: Windows D3D11 + Media Foundation(NVENC/QSV/AMF), macOS ScreenCaptureKit + VideoToolbox, iPadOS VideoToolbox 하드웨어 가속을 지원하며, 미지원 환경이나 오류 시 **DXGI + 4스레드 병렬 JPEG**로 자동 복귀합니다.
 - **무드라이버 단일 실행**: 별도 커널 드라이버나 테스트 서명 없이 Windows 단일 실행 파일(`pencil-display.exe`)만으로 동작합니다.
@@ -42,15 +42,15 @@ USB와 Wi-Fi의 승인 코드는 입력 방향이 반대입니다. USB에는 로
 
 *(VB-CABLE 미설치 PC에서는 iPad 마이크 기능만 자동으로 비활성화되며 화면·펜·PC 오디오는 정상 동작합니다.)*
 
-## 설치 파일 (`v0.6.0-beta.4`)
+## 설치 파일 (`v0.6.0-beta.5`)
 
-[다운로드 센터](https://strokespan.pyochang.online/) 또는 [GitHub Releases](https://github.com/organic4597/strokespan/releases/tag/v0.6.0-beta.4)에서 동일 커밋으로 빌드·검증된 파일을 받을 수 있습니다.
+[다운로드 센터](https://strokespan.pyochang.online/) 또는 [GitHub Releases](https://github.com/organic4597/strokespan/releases/tag/v0.6.0-beta.5)에서 동일 커밋으로 빌드·검증된 파일을 받을 수 있습니다.
 
 | 환경 | 파일 | 지원 범위 |
 |---|---|---|
 | Windows x64 | `strokespan-windows-x64.zip` | 압축 해제 후 `pencil-display.exe` 실행. 하드웨어 H.264/HEVC + DXGI 병렬 JPEG, 트레이, 모니터 선택, 필기 모드 투명 오버레이, PC 오디오 미러링, VB-CABLE 마이크 연동 |
 | macOS Apple Silicon | `strokespan-macos-arm64.dmg` | 네이티브 연결 창·메뉴 막대, ScreenCaptureKit + VideoToolbox 및 CLI 호스트. 화면 기록·손쉬운 사용 권한 필요 |
-| iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | `0.6.0 (34)`, TrollStore 호환 환경용 임시 서명 (일반 App Store 설치 파일 아님) |
+| iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | `0.6.0 (35)`, TrollStore 호환 환경용 임시 서명 (일반 App Store 설치 파일 아님) |
 | Linux x64 | `strokespan-center-linux-x64.tar.gz` | 계정·장치·다운로드 센터를 직접 운영할 때만 필요 |
 
 ## 그리기와 주석

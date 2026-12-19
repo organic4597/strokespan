@@ -210,12 +210,43 @@ impl SessionServerOptions {
     }
 }
 
+#[derive(Default)]
+struct AckTracker {
+    sent: Mutex<VecDeque<(u32, Instant)>>,
+}
+
+impl AckTracker {
+    fn sent(&self, seq: u32, at: Instant) {
+        let mut sent = self.sent.lock().unwrap();
+        if sent.len() >= 256 {
+            sent.pop_front();
+        }
+        sent.push_back((seq, at));
+    }
+
+    fn ack(&self, seq: u32, at: Instant) -> Option<u32> {
+        let mut sent = self.sent.lock().unwrap();
+        let index = sent.iter().position(|(candidate, _)| *candidate == seq)?;
+        let (_, sent_at) = sent.remove(index)?;
+        Some(
+            at.saturating_duration_since(sent_at)
+                .as_millis()
+                .min(10_000) as u32,
+        )
+    }
+
+    fn clear(&self) {
+        self.sent.lock().unwrap().clear();
+    }
+}
+
 #[derive(Clone)]
 struct SessionConfig {
     lane: audio_lane::AudioLane,
     split: Option<bool>,
     viewport: Option<Viewport>,
     feedback: bool,
+    feedback_ack: bool,
     token: Arc<str>,
     control: SessionControl,
     display: DisplayRect,
@@ -308,6 +339,7 @@ impl BoundSessionServer {
             split: None,
             viewport: None,
             feedback: false,
+            feedback_ack: false,
             token: Arc::from(token.as_str()),
             control: control.clone(),
             display: options.display,
@@ -519,6 +551,10 @@ async fn upgrade(
     config.feedback = headers
         .get("x-strokespan-feedback")
         .is_some_and(|value| value == "rtt1");
+    config.feedback_ack = config.feedback
+        && headers
+            .get("x-strokespan-feedback-ack")
+            .is_some_and(|value| value == "ack1");
     config.split = match headers
         .get("x-strokespan-audio")
         .and_then(|v| v.to_str().ok())
@@ -598,6 +634,10 @@ pub(crate) fn rtt_command(text: &str, updates: &watch::Sender<Option<u32>>) -> b
     }
     updates.send_replace(Some(ms));
     true
+}
+
+fn ack_command(text: &str) -> Option<u32> {
+    text.strip_prefix("video:ack:")?.parse().ok()
 }
 
 pub(crate) fn viewport_command(text: &str) -> Option<Viewport> {
@@ -854,6 +894,7 @@ async fn stream_until(
     let (updates, mut quality) = watch::channel(config.viewport.is_none_or(|v| v.adaptive));
     let (rtt_updates, mut rtt) = watch::channel(None::<u32>);
     let mut view_changed = view_updates.subscribe();
+    let ack_tracker = Arc::new(AckTracker::default());
     budget.set_adaptive(*quality.borrow());
     let (mut writer, mut reader) = socket.split();
 
@@ -889,7 +930,7 @@ async fn stream_until(
         }
         reason = async {
             if config.viewport.is_some() && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"QOK1")))).await,Ok(Ok(()))) {return "quality_ack_failed";}
-            if config.feedback && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"FOK1")))).await,Ok(Ok(()))) {return "feedback_ack_failed";}
+            if config.feedback && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(if config.feedback_ack { b"FOK2" } else { b"FOK1" })))).await,Ok(Ok(()))) {return "feedback_ack_failed";}
             if let Some(ticket)=invitation && !matches!(timeout(write_timeout,writer.send(Message::Binary(ticket))).await,Ok(Ok(()))) {return "audio_offer_failed";}
             if mic_ready && !matches!(timeout(write_timeout,writer.send(Message::Binary(Bytes::from_static(b"MOK1")))).await,Ok(Ok(()))) {return "mic_ack_failed";}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
@@ -906,6 +947,7 @@ async fn stream_until(
                     }
                     Ok(()) = view_changed.changed()=>{
                         budget.viewport_changed();
+                        ack_tracker.clear();
                         continue;
                     }
                     Ok(()) = split_audio.changed() => {
@@ -916,6 +958,10 @@ async fn stream_until(
                     Some(audio_pkt) = crate::audio::next_audio(&mut audio_rx, &mut skipped_audio), if !*split_audio.borrow() => Message::Binary(audio_pkt),
                     Some(packet)=compressed.recv()=>{
                         peak_video_queue = peak_video_queue.max(compressed.len()+1);
+                        if config.feedback_ack && packet.len() >= 9 && packet.starts_with(b"VID1") {
+                            let seq = u32::from_le_bytes(packet[5..9].try_into().unwrap());
+                            ack_tracker.sent(seq, Instant::now());
+                        }
                         video = progress.classify(&packet);
                         Message::Binary(packet)
                     },
@@ -960,6 +1006,14 @@ async fn stream_until(
                             }).await else { break "invalid_snapshot"; };
                             ClientInput::Snapshot(snapshot)
                         } else {
+                            if config.feedback_ack
+                                && let Some(seq) = ack_command(text.as_str())
+                            {
+                                if let Some(ms) = ack_tracker.ack(seq, Instant::now()) {
+                                    rtt_updates.send_replace(Some(ms));
+                                }
+                                continue;
+                            }
                             if config.feedback {
                                 if let Some(view) = viewport_command(text.as_str()) {
                                     let current = *view_updates.borrow();
@@ -1937,4 +1991,22 @@ fn live_viewport_updates_are_bounded() {
     assert!(viewport_command("video:view:127:2048").is_none());
     assert!(viewport_command("video:view:1536:2048:1").is_none());
     assert!(viewport_command("video:view:65000:2048").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn ack_tracker_reports_delivery_once_and_discards_old_samples() {
+    let tracker = AckTracker::default();
+    let start = Instant::now();
+    tracker.sent(7, start);
+    tracker.sent(8, start + Duration::from_millis(4));
+    assert_eq!(tracker.ack(7, start + Duration::from_millis(32)), Some(32));
+    assert_eq!(tracker.ack(7, start + Duration::from_millis(40)), None);
+    assert_eq!(tracker.ack(8, start + Duration::from_millis(44)), Some(40));
+    for seq in 0..300 {
+        tracker.sent(seq, start);
+    }
+    assert!(tracker.sent.lock().unwrap().len() <= 256);
+    tracker.clear();
+    assert!(tracker.sent.lock().unwrap().is_empty());
 }
