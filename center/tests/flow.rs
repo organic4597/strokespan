@@ -912,6 +912,15 @@ async fn login_attempts_are_bounded() {
         &Authority::generate_pkcs8().unwrap(),
     )
     .unwrap();
+    // Avoid crossing a wall-clock minute boundary mid-test (especially before the final assertion).
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 60;
+    if secs >= 52 {
+        tokio::time::sleep(std::time::Duration::from_secs(61 - secs)).await;
+    }
     // The limiter counts inside wall-clock minutes, so tolerate one window roll:
     // 5 bad attempts must be throttled, and a boundary crossing buys at most 5 more.
     let mut throttled_after = None;
