@@ -118,9 +118,15 @@ struct VideoSequence {
 // its freed slot directly to that receiver, preserving the reference chain.
 final class WiFiDecodeSlots: @unchecked Sendable {
     private let lock = NSLock()
-    private var available = 3
+    private var available: Int
+    private let window: TimeInterval
     private var waiter: CheckedContinuation<Bool, Never>?
     private var ticket: UInt64 = 0
+
+    init(capacity: Int = 3, window: TimeInterval = 0.032) {
+        available = capacity
+        self.window = window
+    }
 
     func acquire() async -> Bool {
         let admitted: Bool = await withCheckedContinuation { continuation in
@@ -136,7 +142,7 @@ final class WiFiDecodeSlots: @unchecked Sendable {
                 let current = ticket
                 lock.unlock()
                 // Inline PCM and control messages share this receiver during fallback.
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(32)) {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + window) {
                     self.expire(current)
                 }
             }

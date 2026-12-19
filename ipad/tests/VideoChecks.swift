@@ -59,27 +59,40 @@ struct VideoChecks {
         precondition(sequence.accept(p(5, true)))
         precondition(sequence.accept(p(6)))
         precondition(sequence.accept(p(8, true)))
-        // A 120 ms Wi-Fi stall can deliver eight dependent frames together at 60 fps.
-        let slots = WiFiDecodeSlots()
+        // One receiver awaits admission while another frame remains in flight.
+        let slots = WiFiDecodeSlots(window: 5)
         let worker = DispatchQueue(label: "test.decode")
-        var burst = VideoSequence()
-        for i in 0..<8 {
-            let admitted = await slots.acquire()
-            precondition(admitted && burst.accept(p(UInt32(i), i == 0)), "lost a reference during burst")
-            worker.asyncAfter(deadline: .now() + .milliseconds(10)) { slots.release() }
+        let gate = DispatchSemaphore(value: 0)
+        let received = DispatchSemaphore(value: 0)
+        let burst = (0..<8).map { p(UInt32($0), $0 == 0) }
+        let receiver = Task.detached {
+            var sequence = VideoSequence()
+            for packet in burst {
+                let admitted = await slots.acquire()
+                precondition(admitted && sequence.accept(packet), "lost a reference during burst")
+                received.signal()
+                gate.wait()
+                slots.release()
+            }
         }
-        let stalled = WiFiDecodeSlots()
+        for _ in 0..<8 {
+            received.wait()
+            worker.asyncAfter(deadline: .now() + .milliseconds(5)) { gate.signal() }
+        }
+        await receiver.value
+        let stalled = WiFiDecodeSlots(window: 0.1)
         for _ in 0..<3 {
             let accepted = await stalled.acquire()
             precondition(accepted)
         }
         // The shared socket must be free to receive PCM before a hung decode completes.
-        worker.asyncAfter(deadline: .now() + .milliseconds(250)) { stalled.release() }
+        worker.asyncAfter(deadline: .now() + .milliseconds(220)) { stalled.release() }
         let blocked = await stalled.acquire()
         precondition(!blocked, "stalled video held the shared audio receiver")
         stalled.release()
         let resumed = await stalled.acquire()
         precondition(resumed)
+        stalled.release()
         print("Video checks passed")
     }
 }
