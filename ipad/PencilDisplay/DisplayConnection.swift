@@ -124,6 +124,8 @@ final class DisplayConnection: ObservableObject {
     private var negotiatedViewport: VideoViewport?
     private var viewportTask: Task<Void, Never>?
     private var audioSocket: URLSessionWebSocketTask?
+    private var udpReceiver: UDPVideoReceiver?
+    @Published private(set) var udpDiagnostics = UDPDiagnosticsSnapshot()
     private var audioTask: Task<Void, Never>?
     private var playbackID: UUID?
     private var receiveTask: Task<Void, Never>?
@@ -270,6 +272,7 @@ final class DisplayConnection: ObservableObject {
         request.setValue("split1-opus", forHTTPHeaderField: "X-StrokeSpan-Audio")
         request.setValue("rtt1", forHTTPHeaderField: "X-StrokeSpan-Feedback")
         request.setValue("ack1", forHTTPHeaderField: "X-StrokeSpan-Feedback-Ack")
+        request.setValue("udp1", forHTTPHeaderField: "X-StrokeSpan-Video-Transport")
         request.setValue("PEN1", forHTTPHeaderField: "X-StrokeSpan-Pen")
         request.setValue("MIC1", forHTTPHeaderField: "X-StrokeSpan-Mic")
         request.setValue((H264Decoder.codecs + ["jpeg"]).joined(separator: ","), forHTTPHeaderField: "X-StrokeSpan-Codecs")
@@ -317,6 +320,12 @@ final class DisplayConnection: ObservableObject {
                         await self?.enableFeedback(on: socket, ack: false)
                     } else if data == Data("FOK2".utf8) {
                         await self?.enableFeedback(on: socket, ack: true)
+                    } else if data.count == 47 && data.starts(with: "UOK1".utf8) {
+                        if let offer = UDPOffer.decode(data) {
+                            await self?.startUDP(offer: offer, host: pairing.host, socket: socket, decoder: decoder)
+                        }
+                    } else if data == Data("UACT".utf8) {
+                        await self?.activateUDP(on: socket)
                     } else if data.count == 4 && (data == Data("POK1".utf8) || data == Data("MOK1".utf8) || data == Data("QOK1".utf8)) {
                         await self?.acknowledge(data, on: socket, micID: micID)
                     } else if data.count == 4 && data == Data("PCM1".utf8) {
@@ -489,7 +498,37 @@ final class DisplayConnection: ObservableObject {
         }
     }
 
+    private func startUDP(offer: UDPOffer, host: String, socket: URLSessionWebSocketTask, decoder: StreamDecoder) {
+        guard self.socket === socket else { return }
+        udpReceiver?.stop()
+        let receiver = UDPVideoReceiver(
+            offer: offer,
+            host: host,
+            onFrame: { vid1 in
+                Task { await decoder.submitWiFi(vid1) }
+            },
+            onControl: { [weak socket] cmd in
+                socket?.send(.string(cmd)) { _ in }
+            },
+            onStats: { [weak self] snap in
+                Task { @MainActor in
+                    self?.udpDiagnostics = snap
+                }
+            }
+        )
+        udpReceiver = receiver
+        receiver.start()
+    }
+
+    private func activateUDP(on socket: URLSessionWebSocketTask) {
+        guard self.socket === socket else { return }
+        udpReceiver?.setActive(true)
+    }
+
     private func stop() {
+        udpReceiver?.stop()
+        udpReceiver = nil
+        udpDiagnostics = UDPDiagnosticsSnapshot()
         if let playbackID { usePCM(for: playbackID) }
         playbackID = nil
         supportsQuality = false
