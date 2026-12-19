@@ -145,6 +145,7 @@ enum USBHandshakeOutcome {
 
 /// Pure Foundation+CryptoKit server-side USB V2 handshake & 6-digit code manager.
 final class USBPairingServer {
+    var viewOffer: String?
     var supportedCodecs: [String] = []
     private var negotiated: [String] = []
     private(set) var activeCode: String?
@@ -210,6 +211,7 @@ final class USBPairingServer {
 
         let offered = obj["codecs"] as? [String] ?? []
         negotiated = supportedCodecs.filter { offered.contains($0) }
+        if offered.contains("view1"), let viewOffer { negotiated.append(viewOffer) }
         switch type {
         case "pair_hello":
             return handlePairHello(obj, now: now)

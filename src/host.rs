@@ -8,16 +8,16 @@ use pencil_display::desktop::{self, Capture, PenDevice};
 use pencil_display::heartbeat::{self, Beat};
 use pencil_display::protocol::{DisplayRect, PixelPen};
 use pencil_display::session::{
-    BoundSessionServer, FrameSource, PenSink, SessionBackend, SessionServerOptions,
+    BoundSessionServer, FrameSource, OverlaySink, PenSink, SessionBackend, SessionServerOptions,
 };
 
 #[derive(Parser)]
-#[command(about = "Stream a Windows display to your iPad and receive Apple Pencil input.")]
+#[command(about = "Stream a desktop display to your iPad and receive Apple Pencil input.")]
 struct Options {
     /// Network address. For iPad use the PC's IPv4 address on the same LAN.
     #[arg(long, default_value = "127.0.0.1:45902")]
     listen: SocketAddrV4,
-    /// Print available Windows monitors and exit.
+    /// Print available monitors and exit.
     #[arg(long)]
     list_monitors: bool,
     /// Screen number shown by --list-monitors.
@@ -62,6 +62,7 @@ struct Options {
     mic_device: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct DesktopBackend {
     pub(crate) max_edge: u16,
     pub(crate) quality: u8,
@@ -74,6 +75,11 @@ pub(crate) struct DesktopBackend {
 }
 
 impl SessionBackend for DesktopBackend {
+    fn with_edge_limit(&self, edge: u16) -> Option<Arc<dyn SessionBackend>> {
+        let mut capped = self.clone();
+        capped.max_edge = self.max_edge.min(edge);
+        Some(Arc::new(capped))
+    }
     fn open_video(
         &self,
         display: DisplayRect,
@@ -96,6 +102,18 @@ impl SessionBackend for DesktopBackend {
 
     fn open_pen(&self) -> Result<Box<dyn PenSink>> {
         Ok(Box::new(DesktopPen(PenDevice::new()?)))
+    }
+
+    fn open_overlay(&self, display: DisplayRect) -> Result<Box<dyn OverlaySink>> {
+        #[cfg(windows)]
+        {
+            Ok(Box::new(desktop::Overlay::new(display)?))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = display;
+            Ok(Box::new(pencil_display::session::NoopOverlay))
+        }
     }
 
     fn audio_enabled(&self) -> bool {

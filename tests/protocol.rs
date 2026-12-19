@@ -1,4 +1,6 @@
-use pencil_display::protocol::{ClickButton, DisplayRect, PenPhase, PenSample, Stroke};
+use pencil_display::protocol::{
+    ClickButton, DisplayRect, InkStyle, InkTool, OverlayCommand, PenPhase, PenSample, Stroke,
+};
 
 fn sample(phase: PenPhase) -> PenSample {
     PenSample {
@@ -10,6 +12,8 @@ fn sample(phase: PenPhase) -> PenSample {
         tilt_y: 20.0,
         click: None,
         scroll_y: None,
+        overlay: None,
+        style: None,
     }
 }
 
@@ -45,6 +49,39 @@ fn releases_contact_when_a_session_ends_without_an_up_event() {
         (down.x, down.y, PenPhase::Up, 0)
     );
     assert!(stroke.release().is_none());
+}
+
+#[test]
+fn overlay_commands_are_optional_and_known() {
+    let legacy: PenSample =
+        serde_json::from_str(r#"{"phase":"down","x":0,"y":1,"pressure":1,"tilt_x":0,"tilt_y":0}"#)
+            .unwrap();
+    assert_eq!(legacy.overlay, None);
+    for (name, expected) in [
+        ("stroke", OverlayCommand::Stroke),
+        ("clear", OverlayCommand::Clear),
+        ("hide", OverlayCommand::Hide),
+    ] {
+        let sample: PenSample = serde_json::from_str(&format!(
+            r#"{{"phase":"move","x":0,"y":1,"pressure":1,"tilt_x":0,"tilt_y":0,"overlay":"{name}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(sample.overlay, Some(expected));
+    }
+    let styled: PenSample = serde_json::from_str(
+        r#"{"phase":"down","x":0.2,"y":0.3,"pressure":0.5,"tilt_x":0,"tilt_y":0,"overlay":"stroke","style":{"color":16711680,"width":0.02,"opacity":0.45,"tool":"marker"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        styled.style,
+        Some(InkStyle {
+            color: 0xFF0000,
+            width: 0.02,
+            opacity: 0.45,
+            tool: InkTool::Marker,
+            stroke_id: None,
+        })
+    );
 }
 
 #[test]
@@ -166,4 +203,32 @@ fn vhf_contact_hover_and_eraser_are_distinct() {
     let lifted = stroke.release_all()[0].hid_report_fitted(display);
     assert_eq!(&lifted[0..2], &[1, 0]);
     assert_eq!(&lifted[6..8], &[0, 0]);
+}
+
+#[test]
+fn parses_atomic_overlay_snapshot_after_sample_variants() {
+    use pencil_display::protocol::ClientInput;
+    let text = r#"{"overlay":"replace","strokes":[{"style":{"color":255,"width":0.01,"opacity":1,"tool":"pen","stroke_id":7},"points":[6554,13107,19661,58982,52428,26214]}]}"#;
+    let ClientInput::Snapshot(snapshot) = serde_json::from_str(text).unwrap() else {
+        panic!("expected overlay snapshot");
+    };
+    assert!(snapshot.is_valid());
+    assert_eq!(snapshot.strokes.len(), 1);
+    assert_eq!(snapshot.strokes[0].points.len(), 6);
+    assert_eq!(snapshot.strokes[0].style.unwrap().stroke_id, Some(7));
+    let legacy: ClientInput = serde_json::from_str(
+        r#"{"phase":"down","x":0.2,"y":0.3,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#,
+    )
+    .unwrap();
+    assert!(matches!(legacy, ClientInput::Sample(_)));
+}
+
+#[test]
+fn rejects_truncated_overlay_snapshot_points() {
+    use pencil_display::protocol::ClientInput;
+    let text = r#"{"overlay":"replace","strokes":[{"points":[6554,13107]}]}"#;
+    let ClientInput::Snapshot(snapshot) = serde_json::from_str(text).unwrap() else {
+        panic!("expected snapshot");
+    };
+    assert!(!snapshot.is_valid());
 }

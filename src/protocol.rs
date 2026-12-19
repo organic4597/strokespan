@@ -51,6 +51,38 @@ pub enum ClickButton {
     Eraser,
 }
 
+/// Live writing-mode commands rendered on the PC screen itself instead of
+/// being injected into the foreground application.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayCommand {
+    Stroke,
+    Clear,
+    Hide,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InkTool {
+    Pen,
+    Pencil,
+    Marker,
+}
+
+/// Appearance of a live writing stroke, normalized for the selected monitor.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct InkStyle {
+    /// 0xRRGGBB color picked on the iPad.
+    pub color: u32,
+    /// Stroke width as a fraction of the monitor width.
+    pub width: f64,
+    /// 0..=1 opacity; Windows uses the color without alpha blending.
+    pub opacity: f64,
+    pub tool: InkTool,
+    /// Write contact number, absent on legacy clients.
+    pub stroke_id: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PenSample {
@@ -65,6 +97,62 @@ pub struct PenSample {
     /// Vertical wheel scroll notches (positive = up, negative = down) for `ClickButton::Scroll`.
     #[serde(default)]
     pub scroll_y: Option<f64>,
+    /// Live writing overlay command. Older iPad clients omit this field.
+    #[serde(default)]
+    pub overlay: Option<OverlayCommand>,
+    /// Live writing ink style. Legacy blue strokes and older clients omit it.
+    #[serde(default)]
+    pub style: Option<InkStyle>,
+}
+
+/// One atomic redraw of the live ink overlay after erasing or another edit.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OverlaySnapshot {
+    /// Must be `"replace"`; kept separately from per-point commands.
+    pub overlay: ReplaceOverlay,
+    pub strokes: Vec<OverlayStroke>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceOverlay {
+    Replace,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayStroke {
+    pub style: Option<InkStyle>,
+    /// Flat normalized `x, y, pressure` triples quantized to 0...65535.
+    pub points: Vec<u16>,
+}
+
+impl OverlayStroke {
+    pub fn normalized_points(&self) -> impl Iterator<Item = [f64; 3]> + '_ {
+        self.points.as_chunks::<3>().0.iter().map(|point| {
+            [
+                f64::from(point[0]) / 65535.0,
+                f64::from(point[1]) / 65535.0,
+                f64::from(point[2]) / 65535.0,
+            ]
+        })
+    }
+}
+
+impl OverlaySnapshot {
+    pub fn is_valid(&self) -> bool {
+        self.strokes
+            .iter()
+            .all(|stroke| stroke.points.len() % 3 == 0)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ClientInput {
+    Sample(PenSample),
+    Snapshot(OverlaySnapshot),
 }
 
 #[derive(Clone, Copy, Debug)]

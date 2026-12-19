@@ -15,9 +15,8 @@ extension LatestFrameDecoder where Output == UIImage? {
 
 /// Which input the screen accepts.
 ///
-/// The two modes exist because one surface cannot serve both jobs: a pen that
-/// draws cannot also press buttons, and a finger that presses buttons cannot
-/// stay out of the way of a resting palm.
+/// Smart follows the host app. Pen and Mouse explicitly choose how to
+/// interpret Apple Pencil contacts regardless of the foreground app.
 enum InputMode: String, CaseIterable, Identifiable {
     case smart
     case pen
@@ -45,17 +44,50 @@ enum InputMode: String, CaseIterable, Identifiable {
         switch self {
         case .smart: "Smart: Mouse in browsers/apps, Pen in drawing apps. 2-finger drag scrolls."
         case .pen: "Pen draws with pressure. 2-finger drag scrolls; palm ignored."
-        case .tap: "Mouse: drag selects text, 1-tap clicks, 2-finger drag scrolls."
+        case .tap: "Mouse: tap or drag with Pencil or finger. Two fingers scroll."
         }
     }
 
     var nextMode: InputMode {
         switch self {
-        case .smart: .pen
+        case .smart: .tap
         case .pen: .tap
-        case .tap: .smart
+        case .tap: .pen
         }
     }
+}
+
+final class AckState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var enabled = false
+    private var inFlight = 0
+
+    func setEnabled(_ value: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        enabled = value
+        inFlight = 0
+    }
+
+    func begin() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard enabled, inFlight < 8 else { return false }
+        inFlight += 1
+        return true
+    }
+
+    func finish() {
+        lock.lock(); defer { lock.unlock() }
+        inFlight = max(0, inFlight - 1)
+    }
+}
+
+struct VideoViewport {
+    var width: Int
+    var height: Int
+    var adaptive: Bool
+
+    var offer: String { "view1:\(width):\(height):\(adaptive ? 1 : 0)" }
+    var command: String { adaptive ? "video:auto:1" : "video:auto:0" }
 }
 
 @MainActor
@@ -81,16 +113,26 @@ final class DisplayConnection: ObservableObject {
 
     @Published private(set) var virtualPen = false
     let microphone = Microphone()
-    private var registeredHost: String?
+    private(set) var registeredHost: String?
     private let defaults = UserDefaults.standard
     private var session: URLSession?
     private var socket: URLSessionWebSocketTask?
+    var viewport: VideoViewport?
+    private var supportsQuality = false
+    private var supportsFeedback = false
+    private let ackState = AckState()
+    private var negotiatedViewport: VideoViewport?
+    private var viewportTask: Task<Void, Never>?
+    private var audioSocket: URLSessionWebSocketTask?
+    private var udpReceiver: UDPVideoReceiver?
+    @Published private(set) var udpDiagnostics = UDPDiagnosticsSnapshot()
+    private var audioTask: Task<Void, Never>?
+    private var playbackID: UUID?
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var sendTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var pending = PenQueue()
-    private var decoder: StreamDecoder?
     private var fpsFrameCount = 0
     private var fpsWindowStart: TimeInterval = 0
     private var retryPolicy = RetryPolicy()
@@ -172,16 +214,32 @@ final class DisplayConnection: ObservableObject {
             fail("The connection is too slow for pen input.")
             return
         }
+        startSending(on: socket)
+    }
+
+    func send(_ snapshot: OverlaySnapshot) {
+        guard status == .streaming, let socket else { return }
+        pending.enqueue(snapshot: snapshot)
+        startSending(on: socket)
+    }
+
+    private func startSending(on socket: URLSessionWebSocketTask) {
         guard sendTask == nil else { return }
         sendTask = Task { [weak self] in
             let encoder = JSONEncoder()
             do {
                 while !Task.isCancelled, let self, self.socket === socket {
-                    guard let sample = self.pending.pop() else {
+                    guard let item = self.pending.popOutgoing() else {
                         self.sendTask = nil
                         return
                     }
-                    let data = try encoder.encode(sample)
+                    let data: Data
+                    switch item {
+                    case .sample(let sample): data = try encoder.encode(sample)
+                    case .snapshot(let snapshot):
+                        data = try await snapshot.encoded()
+                        guard !Task.isCancelled, self.socket === socket else { return }
+                    }
                     try await socket.send(.string(String(decoding: data, as: UTF8.self)))
                 }
             } catch {
@@ -209,6 +267,12 @@ final class DisplayConnection: ObservableObject {
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         let micID = registeredHost.map { "account:" + $0 } ?? "tls:" + pairing.fingerprint
         var request = URLRequest(url: pairing.endpoint)
+        negotiatedViewport = viewport
+        request.setValue(viewport?.offer, forHTTPHeaderField: "X-StrokeSpan-View")
+        request.setValue("split1-opus", forHTTPHeaderField: "X-StrokeSpan-Audio")
+        request.setValue("rtt1", forHTTPHeaderField: "X-StrokeSpan-Feedback")
+        request.setValue("ack1", forHTTPHeaderField: "X-StrokeSpan-Feedback-Ack")
+        request.setValue("udp1", forHTTPHeaderField: "X-StrokeSpan-Video-Transport")
         request.setValue("PEN1", forHTTPHeaderField: "X-StrokeSpan-Pen")
         request.setValue("MIC1", forHTTPHeaderField: "X-StrokeSpan-Mic")
         request.setValue((H264Decoder.codecs + ["jpeg"]).joined(separator: ","), forHTTPHeaderField: "X-StrokeSpan-Codecs")
@@ -218,7 +282,7 @@ final class DisplayConnection: ObservableObject {
         self.session = session
         self.socket = socket
         status = .connecting
-        decoder = StreamDecoder(control: { [weak self] command in
+        let decoder = StreamDecoder(control: { [weak self] command in
             guard self?.socket === socket else { return }
             socket.send(.string(command)) { _ in }
         }) { [weak self] image, ms in
@@ -241,47 +305,49 @@ final class DisplayConnection: ObservableObject {
         }
         socket.resume()
 
-        receiveTask = Task { [weak self] in
+        let playback = UUID()
+        playbackID = playback
+        AudioMirrorPlayer.shared.beginWiFi(playback)
+        receiveTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 while !Task.isCancelled {
                     let message = try await socket.receive()
-                    guard let self, self.socket === socket else { return }
-                    guard case let .data(data) = message else {
-                        self.fail("The PC sent an image this iPad cannot read.")
-                        return
-                    }
-                    if data == Data("POK1".utf8) { self.virtualPen = true; continue }
-                    if data == Data("MOK1".utf8) {
-                        guard !self.microphone.available else { continue }
-                        self.microphone.connect(micID) { [weak self] packet, done in
-                            guard self?.socket === socket else { done(); return }
-                            socket.send(.data(packet)) { _ in done() }
+                    guard !Task.isCancelled else { return }
+                    guard case let .data(data) = message else { throw URLError(.cannotDecodeContentData) }
+                    if data.count == 36 && data.starts(with: "SND1".utf8) {
+                        await self?.openAudio(ticket: data.dropFirst(4), endpoint: pairing.endpoint, playback: playback)
+                    } else if data == Data("FOK1".utf8) {
+                        await self?.enableFeedback(on: socket, ack: false)
+                    } else if data == Data("FOK2".utf8) {
+                        await self?.enableFeedback(on: socket, ack: true)
+                    } else if data.count == 47 && data.starts(with: "UOK1".utf8) {
+                        if let offer = UDPOffer.decode(data) {
+                            await self?.startUDP(offer: offer, host: pairing.host, socket: socket, decoder: decoder)
                         }
-                        continue
+                    } else if data == Data("UACT".utf8) {
+                        await self?.activateUDP(on: socket)
+                    } else if data.count == 4 && (data == Data("POK1".utf8) || data == Data("MOK1".utf8) || data == Data("QOK1".utf8)) {
+                        await self?.acknowledge(data, on: socket, micID: micID)
+                    } else if data.count == 4 && data == Data("PCM1".utf8) {
+                        AudioMirrorPlayer.shared.resumePCM(session: playback)
+                    } else if AudioMirrorPlayer.isAudioPacket(data) {
+                        AudioMirrorPlayer.shared.enqueue(packet: data, session: playback)
+                    } else {
+                        if data.starts(with: "VID1".utf8) {
+                            await self?.acknowledgeVideo(data, on: socket)
+                        }
+                        await decoder.submitWiFi(data)
                     }
-                    if AudioMirrorPlayer.isAudioPacket(data) {
-                        AudioMirrorPlayer.shared.enqueue(packet: data)
-                        continue
-                    }
-                    self.decoder?.submit(data)
                 }
             } catch {
-                guard let self, self.socket === socket else { return }
-                if (error as NSError).code == NSURLErrorServerCertificateUntrusted {
-                    self.fail(
-                        "The PC's certificate changed. Copy a new pairing link from the PC.",
-                        retry: false
-                    )
-                } else {
-                    self.fail("The connection to the PC dropped.")
-                }
+                await self?.receiveFailed(error, on: socket)
             }
         }
         heartbeatTask = Task { [weak self] in
             var missedPings = 0
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(nanoseconds: 8_000_000_000)
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
                 } catch {
                     return
                 }
@@ -300,10 +366,119 @@ final class DisplayConnection: ObservableObject {
                         return
                     }
                 } else {
-                    self.rttMS = Int(((ProcessInfo.processInfo.systemUptime - pingStart) * 1000).rounded())
+                    let rtt = Int(((ProcessInfo.processInfo.systemUptime - pingStart) * 1000).rounded())
+                    self.rttMS = rtt
                     missedPings = 0
+                    if self.supportsFeedback, self.socket === socket {
+                        socket.send(.string("video:rtt:\(min(rtt, 10_000))")) { _ in }
+                    }
                 }
             }
+        }
+    }
+
+    nonisolated private func acknowledgeVideo(_ data: Data, on socket: URLSessionWebSocketTask) {
+        guard data.count >= 9, ackState.begin() else { return }
+        let start = data.startIndex
+        let seq = UInt32(data[start + 5]) | (UInt32(data[start + 6]) << 8)
+            | (UInt32(data[start + 7]) << 16) | (UInt32(data[start + 8]) << 24)
+        socket.send(.string("video:ack:\(seq)")) { [ackState] _ in ackState.finish() }
+    }
+
+    private func enableFeedback(on socket: URLSessionWebSocketTask, ack: Bool) {
+        guard self.socket === socket else { return }
+        supportsFeedback = true
+        ackState.setEnabled(ack)
+        if let viewport, let negotiatedViewport, viewport.width != negotiatedViewport.width {
+            scheduleViewportUpdate()
+        }
+    }
+
+    /// View size is updated locally immediately; orientation changes are sent once
+    /// after the rotation settles so the host does not restart its encoder repeatedly.
+    func updateViewport(_ view: VideoViewport) {
+        let widthChanged = viewport?.width != view.width
+        viewport = view
+        guard widthChanged else { return }
+        scheduleViewportUpdate()
+    }
+
+    private func scheduleViewportUpdate() {
+        guard supportsFeedback, socket != nil else { return }
+        viewportTask?.cancel()
+        viewportTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
+            guard !Task.isCancelled, let self, let socket = self.socket,
+                  let viewport = self.viewport else { return }
+            self.negotiatedViewport = viewport
+            socket.send(.string("video:view:\(viewport.width):\(viewport.height)")) { _ in }
+        }
+    }
+
+    func setAdaptiveQuality(_ enabled: Bool) {
+        viewport?.adaptive = enabled
+        guard supportsQuality, let viewport, let socket else { return }
+        socket.send(.string(viewport.command)) { _ in }
+    }
+
+    func usePCM(for id: UUID) {
+        guard playbackID == id else { return }
+        audioTask?.cancel()
+        audioSocket?.cancel(with: .goingAway, reason: nil)
+        audioTask = nil
+        audioSocket = nil
+    }
+
+    private func openAudio(ticket: Data, endpoint: URL, playback: UUID) {
+        guard playbackID == playback, audioSocket == nil, let session,
+              ticket.count == 32, ticket.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return }
+        var request = URLRequest(url: endpoint.deletingLastPathComponent().appendingPathComponent("audio"))
+        request.setValue("Bearer " + String(decoding: ticket, as: UTF8.self), forHTTPHeaderField: "Authorization")
+        let stream = session.webSocketTask(with: request)
+        stream.maximumMessageSize = 64 * 1024
+        audioSocket = stream
+        stream.resume()
+        audioTask = Task.detached(priority: .userInitiated) {
+            defer { stream.cancel(with: .goingAway, reason: nil) }
+            do {
+                while !Task.isCancelled {
+                    let message = try await stream.receive()
+                    guard !Task.isCancelled, case let .data(data) = message else { return }
+                    if data == Data("AOK1".utf8) { continue }
+                    guard AudioMirrorPlayer.isAudioPacket(data) else { return }
+                    AudioMirrorPlayer.shared.enqueue(packet: data, session: playback, dedicated: true)
+                }
+            } catch {
+                // The host resumes PCM over the main socket when this connection closes.
+                return
+            }
+        }
+    }
+
+    private func acknowledge(_ data: Data, on socket: URLSessionWebSocketTask, micID: String) {
+        guard self.socket === socket else { return }
+        if data == Data("QOK1".utf8) {
+            supportsQuality = true
+            if let viewport { setAdaptiveQuality(viewport.adaptive) }
+            return
+        }
+        if data == Data("POK1".utf8) { virtualPen = true; return }
+        guard !microphone.available else { return }
+        microphone.connect(micID) { [weak self] packet, done in
+            guard self?.socket === socket else { done(); return }
+            socket.send(.data(packet)) { _ in done() }
+        }
+    }
+
+    private func receiveFailed(_ error: Error, on socket: URLSessionWebSocketTask) {
+        guard self.socket === socket else { return }
+        switch (error as NSError).code {
+        case NSURLErrorServerCertificateUntrusted:
+            fail("The PC's certificate changed. Copy a new pairing link from the PC.", retry: false)
+        case NSURLErrorCannotDecodeContentData:
+            fail("The PC sent an image this iPad cannot read.")
+        default:
+            fail("The connection to the PC dropped.")
         }
     }
 
@@ -323,7 +498,45 @@ final class DisplayConnection: ObservableObject {
         }
     }
 
+    private func startUDP(offer: UDPOffer, host: String, socket: URLSessionWebSocketTask, decoder: StreamDecoder) {
+        guard self.socket === socket else { return }
+        udpReceiver?.stop()
+        let receiver = UDPVideoReceiver(
+            offer: offer,
+            host: host,
+            onFrame: { vid1 in
+                Task { await decoder.submitWiFi(vid1) }
+            },
+            onControl: { [weak socket] cmd in
+                socket?.send(.string(cmd)) { _ in }
+            },
+            onStats: { [weak self] snap in
+                Task { @MainActor in
+                    self?.udpDiagnostics = snap
+                }
+            }
+        )
+        udpReceiver = receiver
+        receiver.start()
+    }
+
+    private func activateUDP(on socket: URLSessionWebSocketTask) {
+        guard self.socket === socket else { return }
+        udpReceiver?.setActive(true)
+    }
+
     private func stop() {
+        udpReceiver?.stop()
+        udpReceiver = nil
+        udpDiagnostics = UDPDiagnosticsSnapshot()
+        if let playbackID { usePCM(for: playbackID) }
+        playbackID = nil
+        supportsQuality = false
+        supportsFeedback = false
+        ackState.setEnabled(false)
+        negotiatedViewport = nil
+        viewportTask?.cancel()
+        viewportTask = nil
         virtualPen = false
         microphone.disconnect()
         receiveTask?.cancel()
@@ -336,7 +549,6 @@ final class DisplayConnection: ObservableObject {
         sendTask = nil
         socket = nil
         session = nil
-        decoder = nil
         decodeLatencyMS = nil
         rttMS = nil
         pending = PenQueue()

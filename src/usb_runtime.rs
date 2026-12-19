@@ -3,14 +3,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-use crate::protocol::{DisplayRect, PenSample};
-use crate::session::{SessionBackend, Workers, queue_sample_counted};
+use crate::protocol::{ClientInput, DisplayRect};
+use crate::session::{
+    INPUT_LIMIT, SessionBackend, Workers, queue_sample_counted, queue_snapshot_counted,
+};
 use crate::usb::{self, UsbStream};
 use crate::usb_auth;
 use crate::usb_pairing_store::PairingCredential;
@@ -192,7 +194,7 @@ async fn v2_socket(stream: Box<dyn UsbStream>) -> Result<Socket> {
         tokio_tungstenite::client_async_with_config(
             "ws://localhost/usb",
             stream,
-            Some(WebSocketConfig::default().max_message_size(Some(4096))),
+            Some(WebSocketConfig::default().max_message_size(Some(INPUT_LIMIT))),
         ),
     )
     .await
@@ -204,7 +206,7 @@ async fn authenticate(stream: Box<dyn UsbStream>, token: String) -> Result<Socke
     let (mut socket, _) = tokio_tungstenite::client_async_with_config(
         "ws://localhost/usb",
         stream,
-        Some(WebSocketConfig::default().max_message_size(Some(512))),
+        Some(WebSocketConfig::default().max_message_size(Some(INPUT_LIMIT))),
     )
     .await?;
     let body = serde_json::json!({"usb_token": token.to_ascii_lowercase()});
@@ -226,7 +228,8 @@ async fn run(
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let mut drops = 0;
-    let (audio_tx, mut audio_rx) = mpsc::channel(16);
+    let (audio_tx, mut audio_rx) = broadcast::channel(16);
+    let mut skipped_audio = 0;
     let _audio_guard = if backend.audio_enabled() {
         crate::audio::spawn_loopback_capture(audio_tx)
     } else {
@@ -242,7 +245,17 @@ async fn run(
         capture,
         pen,
         mut budget,
-    } = Workers::start(backend, display, interval, media.codecs);
+        view_updates: _,
+    } = Workers::start(
+        backend.clone(),
+        display,
+        interval,
+        media.codecs,
+        media.viewport,
+    );
+    let (updates, mut quality) =
+        tokio::sync::watch::channel(media.viewport.is_none_or(|v| v.adaptive));
+    budget.set_adaptive(*quality.borrow());
     let (mut writer, mut reader) = socket.split();
     let mut microphone =
         crate::audio::Microphone::open(media.microphone, mic_enabled, mic_device).await;
@@ -251,27 +264,34 @@ async fn run(
         _ = cancel => Ok(()),
         _ = input.closed() => Ok(()),
         result = async {
+            if media.viewport.is_some(){timeout(Duration::from_secs(4),writer.send(Message::Binary(axum::body::Bytes::from_static(b"QOK1")))).await??;}
             if mic_ready {timeout(Duration::from_secs(4),writer.send(Message::Binary(axum::body::Bytes::from_static(b"MOK1")))).await??;}
             let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
             heartbeat.tick().await;
+            let mut progress = crate::session::VideoProgress::default();
             loop {
-                let mut video = false;
+                let mut video = None;
                 let message = tokio::select! {
                     biased;
-                    Some(audio_pkt) = audio_rx.recv() => Message::Binary(audio_pkt),
-                    Some(packet)=compressed.recv()=>Message::Binary(packet),
+                    Ok(()) = quality.changed()=>{budget.set_adaptive(*quality.borrow_and_update());continue;}
+                    Some(audio_pkt) = crate::audio::next_audio(&mut audio_rx, &mut skipped_audio) => Message::Binary(audio_pkt),
+                    Some(packet)=compressed.recv()=>{
+                        video = progress.classify(&packet);
+                        Message::Binary(packet)
+                    },
                     changed = rx.changed() => {
                         if changed.is_err() { break Ok(()); }
                         let frame = rx.borrow_and_update().clone();
                         let Some(bytes) = frame else { continue };
-                        video = true;
+                        video = Some("JPEG");
                         Message::Binary(bytes)
                     }
                     _ = heartbeat.tick() => Message::Ping(Default::default()),
                 };
                 let before = std::time::Instant::now();
                 timeout(Duration::from_secs(4), writer.send(message)).await??;
-                if video { budget.record(before.elapsed()); }
+                if video.is_some() { budget.record(before.elapsed()); }
+                progress.written(video, backend.as_ref());
             }
         } => result,
         result = async {
@@ -279,10 +299,14 @@ async fn run(
                 match timeout(Duration::from_secs(20), reader.next()).await? {
                     Some(Ok(Message::Binary(data)))=>ensure!(microphone.accept(&data),"unexpected binary packet"),
                     Some(Ok(Message::Text(text))) => {
-                        ensure!(text.len()<=512,"oversized USB control");
-                        if control.handle(text.as_str()){continue;}
-                        let sample: PenSample = serde_json::from_str(&text)?;
-                        ensure!(queue_sample_counted(&input, sample, display, &mut drops).await, "invalid USB input or stalled queue");
+                        ensure!(text.len()<=INPUT_LIMIT,"oversized USB control");
+                        if crate::session::quality_command(text.as_str(),&updates) || control.handle(text.as_str()){continue;}
+                        let message: ClientInput = serde_json::from_str(&text)?;
+                        let accepted = match message {
+                            ClientInput::Sample(sample) => queue_sample_counted(&input, sample, display, &mut drops).await,
+                            ClientInput::Snapshot(snapshot) => queue_snapshot_counted(&input, snapshot, display).await,
+                        };
+                        ensure!(accepted, "invalid USB input or stalled queue");
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None => break Ok(()),

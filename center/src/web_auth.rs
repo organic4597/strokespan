@@ -12,16 +12,30 @@ pub fn router() -> Router {
 
 const BASE_CSS: &str = r#"
 :root {
-  --bg: #f6f5f2;
+  --bg: #f7f7f8;
   --surface: #ffffff;
-  --inset: #efece6;
-  --line: #e0dcd4;
-  --ink: #18181b;
-  --muted: #6b6a66;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
+  --inset: #f2f2f5;
+  --line: #dcdce0;
+  --ink: #111114;
+  --muted: #62626b;
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
   --green: #16a34a;
   --danger: #dc2626;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111113;
+    --surface: #18181b;
+    --inset: #1f1f23;
+    --line: #27272a;
+    --ink: #fafafa;
+    --muted: #a1a1aa;
+    --accent: #3b82f6;
+    --accent-hover: #60a5fa;
+    --green: #22c55e;
+    --danger: #ef4444;
+  }
 }
 * { box-sizing: border-box; }
 body {
@@ -132,7 +146,7 @@ fn shell(title: &str, active: &str, body: &str) -> Html<String> {
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/" style="display:inline-flex;align-items:center;gap:10px"><img src="/assets/icon.png" alt="StrokeSpan" width="28" height="28" style="border-radius:7px;box-shadow:0 2px 6px rgba(15,23,42,.12)"><span>StrokeSpan</span></a>
+  <a class="brand" href="/" style="display:inline-flex;align-items:center;gap:10px"><img src="/assets/icon.png" alt="StrokeSpan" width="26" height="26" style="border-radius:6px"><span>StrokeSpan</span></a>
   <nav class="nav">
     <a href="/" class="{home}">다운로드</a>
     <a href="/account" class="{acc}">내 계정</a>
@@ -494,6 +508,15 @@ async fn admin_page() -> Html<String> {
     </table>
   </div>
 
+  <div class="card" id="log-card">
+    <h2 id="log-title">계정별 오류 · 통신 장애 로그</h2>
+    <p class="sub" style="margin-bottom:12px">최근 3일 이내 기록만 유지합니다. 비밀번호와 토큰은 기록하지 않습니다.</p>
+    <table>
+      <thead><tr><th>시각</th><th>계정</th><th>분류</th><th>요청</th><th>상태</th><th>내용</th></tr></thead>
+      <tbody id="adm-logs"><tr><td colspan="6" style="color:var(--muted)">계정의 ‘로그’ 버튼을 선택하세요.</td></tr></tbody>
+    </table>
+  </div>
+
   <div class="card">
     <h2>전체 등록 기기 현황</h2>
     <table>
@@ -534,6 +557,7 @@ async function loadAdmin() {
       <td>${u.device_count}</td>
       <td style="display:flex;gap:6px">
         <button class="btn btn-sm toggle-role">${u.is_admin ? '권한 해제' : '관리자 지정'}</button>
+        <button class="btn btn-sm user-logs">로그</button>
         <button class="btn btn-danger btn-sm del-user">삭제</button>
       </td>`;
     tr.querySelector('.toggle-role').addEventListener('click', async () => {
@@ -543,6 +567,7 @@ async function loadAdmin() {
       if (!r.ok) { msg.textContent = '본인 관리자 권한은 해제할 수 없습니다.'; msg.className = 'msg err'; }
       else loadAdmin();
     });
+    tr.querySelector('.user-logs').addEventListener('click', () => loadLogs(u));
     tr.querySelector('.del-user').addEventListener('click', async () => {
       if (!confirm(u.email + ' 계정을 삭제할까요? 연결된 PC와 세션도 모두 제거됩니다.')) return;
       const r = await fetch('/v1/admin/users/' + encodeURIComponent(u.id), { method: 'DELETE', headers: authHeaders });
@@ -570,6 +595,42 @@ async function loadAdmin() {
       loadAdmin();
     });
     dt.appendChild(tr);
+  }
+}
+
+const logLabels = { auth_error: '인증 오류', request_error: '요청 오류', rate_limited: '요청 제한', server_error: '서버 오류', slow_request: '지연 응답' };
+async function loadLogs(user) {
+  const msg = document.getElementById('adm-msg');
+  document.getElementById('log-title').textContent = user.email + ' · 최근 오류 로그';
+  const body = document.getElementById('adm-logs');
+  body.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">불러오는 중…</td></tr>';
+  let res;
+  try {
+    res = await fetch('/v1/admin/logs?account=' + encodeURIComponent(user.id), { headers: authHeaders });
+  } catch (_) {
+    res = null;
+  }
+  if (!res || !res.ok) {
+    msg.textContent = '계정 로그를 불러오지 못했습니다.';
+    msg.className = 'msg err';
+    body.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">기록을 표시할 수 없습니다.</td></tr>';
+    return;
+  }
+  let logs;
+  try { logs = await res.json(); } catch (_) { logs = []; }
+  if (!logs.length) {
+    body.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">최근 3일간 기록된 오류가 없습니다.</td></tr>';
+    return;
+  }
+  body.innerHTML = '';
+  for (const log of logs) {
+    const tr = document.createElement('tr');
+    const time = new Date(log.at * 1000).toLocaleString('ko-KR');
+    tr.innerHTML = `<td>${escapeHtml(time)}</td><td>${escapeHtml(log.account)}</td>
+      <td>${escapeHtml(logLabels[log.kind] || log.kind)}</td>
+      <td style="font-family:monospace;font-size:12px">${escapeHtml(log.route)}</td>
+      <td>${escapeHtml(log.status)}</td><td>${escapeHtml(log.detail)}</td>`;
+    body.appendChild(tr);
   }
 }
 

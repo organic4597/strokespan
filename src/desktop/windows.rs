@@ -118,9 +118,8 @@ impl Capture {
     }
     pub fn new(rect: DisplayRect, max_edge: u16, quality: u8) -> Result<Self> {
         let (width, height) = rect.size();
-        let ratio = (f64::from(max_edge) / f64::from(width.max(height))).min(1.0);
-        let width = (f64::from(width) * ratio).round().max(1.0) as u16;
-        let height = (f64::from(height) * ratio).round().max(1.0) as u16;
+        let (width, height, _) = crate::video::settings(width as u32, height as u32, max_edge);
+        let (width, height) = (width.max(2) as u16, height.max(2) as u16);
         let desktop = ScreenDc(non_null(unsafe { GetDC(null_mut()) }).context("open desktop DC")?);
         let surface = CaptureSurface::new(desktop.0, width, height)?;
         let byte_len = usize::from(width) * usize::from(height) * 4;

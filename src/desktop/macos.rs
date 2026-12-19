@@ -54,6 +54,11 @@ type CGEventRef = *mut c_void;
 type CGContextRef = *mut c_void;
 type CGColorSpaceRef = *mut c_void;
 
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGGetActiveDisplayList(
@@ -103,14 +108,30 @@ unsafe extern "C" {
     fn CFRelease(value: *mut c_void);
 }
 
+pub(crate) fn screen_allowed() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() != 0 }
+}
+
+pub(crate) fn input_allowed() -> bool {
+    unsafe { AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() != 0 }
+}
+
+pub(crate) fn display_rect(id: u32) -> Result<DisplayRect> {
+    active_displays()?
+        .into_iter()
+        .find(|d| d.0 == id)
+        .map(|d| d.1)
+        .context("selected display is no longer active")
+}
+
 pub fn initialize() -> Result<()> {
-    if unsafe { CGPreflightPostEventAccess() } == 0 {
+    if !input_allowed() {
         eprintln!(
             "warning: this app cannot post input yet. Allow it under \
              System Settings > Privacy & Security > Accessibility."
         );
     }
-    if unsafe { CGPreflightScreenCaptureAccess() } == 0 {
+    if !screen_allowed() {
         eprintln!(
             "warning: this app cannot read the screen yet. Allow it under \
              System Settings > Privacy & Security > Screen Recording."
@@ -175,7 +196,11 @@ impl Capture {
             .find(|(_, candidate, _)| *candidate == rect)
             .map(|(id, _, _)| id)
             .context("display not found; it may have been disconnected")?;
-        Ok(Self {
+        Ok(Self::for_display(display, max_edge, quality))
+    }
+
+    pub(crate) fn for_display(display: u32, max_edge: u16, quality: u8) -> Self {
+        Self {
             display,
             max_edge,
             quality,
@@ -183,7 +208,7 @@ impl Capture {
             frame: Vec::new(),
             previous: Vec::new(),
             has_previous: false,
-        })
+        }
     }
 
     /// Present so the host can build a capture without platform branches.

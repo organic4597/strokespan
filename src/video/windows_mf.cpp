@@ -12,7 +12,6 @@
 #include <wrl/client.h>
 #include <cstdio>
 #include <cwchar>
-#include <vector>
 #include <memory>
 #include <chrono>
 using Microsoft::WRL::ComPtr;
@@ -85,12 +84,29 @@ struct Encoder {
     WCHAR adapter_name[128] = L"(unknown)";
     WCHAR mft_name[256] = L"(unknown)";
     bool has_frame = false;
+    bool pending_idr = false;
     bool low_latency_ok = false;
+    bool cbr_ok = false;
+    bool flush_each_frame = false;
     UINT64 index = 0;
     Clock::time_point start = Clock::now(), next = start;
-    std::vector<BYTE> bytes;
+    // A tracked sample may return to the transform's pool on its last Release.
+    ComPtr<IMFSample> output_sample;
+    ComPtr<IMFMediaBuffer> locked_output;
+    ComPtr<IMFSample> reusable_output_sample;
+    ComPtr<IMFMediaBuffer> reusable_output_buf;
+    DWORD reusable_output_cap = 0;
+
+    void release_output() {
+        if (locked_output) {
+            locked_output->Unlock();
+            locked_output.Reset();
+            output_sample.Reset();
+        }
+    }
 
     ~Encoder() {
+        release_output();
         if (mft) {
             mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
@@ -210,6 +226,15 @@ struct Encoder {
         return false;
     }
 
+    int set_bitrate(UINT bitrate) {
+        // AVEncCommonBufferSize is in bytes: 250ms = (bitrate / 8) * 0.25 = bitrate / 32.
+        UINT buffer = std::max<UINT>(bitrate / 32, 65536);
+        bool ok = set_optional(CODECAPI_AVEncCommonMeanBitRate, bitrate);
+        (void)set_optional(CODECAPI_AVEncCommonMaxBitRate, bitrate);
+        (void)set_optional(CODECAPI_AVEncCommonBufferSize, buffer);
+        return ok ? 0 : -1;
+    }
+
     void open(int x, int y, UINT width, UINT height, UINT rate, UINT bitrate, bool hevc) {
         w = width;
         h = height;
@@ -275,7 +300,12 @@ struct Encoder {
         check("QI_ICodecAPI", mft.As(&api));
         low_latency_ok = set_optional(CODECAPI_AVLowLatencyMode, 1, true);
         (void)set_optional(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-        (void)set_optional(CODECAPI_AVEncMPVGOPSize, 2 * fps);
+        (void)set_optional(CODECAPI_AVEncMPVGOPSize, 5 * fps);
+        UINT vbv_bytes = std::max<UINT>(bitrate / 32, 65536);
+        cbr_ok = set_optional(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
+        (void)set_optional(CODECAPI_AVEncCommonMeanBitRate, bitrate);
+        (void)set_optional(CODECAPI_AVEncCommonMaxBitRate, bitrate);
+        (void)set_optional(CODECAPI_AVEncCommonBufferSize, vbv_bytes);
 
         for (bool compressed : {true, false}) {
             ComPtr<IMFMediaType> type;
@@ -293,14 +323,19 @@ struct Encoder {
                 check("SetInputType", mft->SetInputType(0, type.Get(), 0));
             }
         }
+        // Some MFTs reset rate-control bounds when SetOutputType applies MF_MT_AVG_BITRATE.
+        (void)set_optional(CODECAPI_AVEncCommonMaxBitRate, bitrate);
+        (void)set_optional(CODECAPI_AVEncCommonBufferSize, vbv_bytes);
         check("GetOutputStreamInfo", mft->GetOutputStreamInfo(0, &output));
         check("NotifyBeginStreaming", mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
         check("NotifyStartOfStream", mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+        wchar_t flush_env[4] = L"";
+        flush_each_frame = GetEnvironmentVariableW(L"STROKESPAN_MF_FLUSH", flush_env, 4) == 1 && flush_env[0] == L'1';
         start = next = Clock::now();
 
-        fprintf(stderr, "[video/mf] opened %s %ux%u -> %ux%u@%ufps %ubps adapter=\"%ls\" (0x%04x) mft=\"%ls\" low_latency=%d\n",
+        fprintf(stderr, "[video/mf] opened %s %ux%u -> %ux%u@%ufps %ubps adapter=\"%ls\" (0x%04x) mft=\"%ls\" low_latency=%d cbr=%d flush=%d\n",
             hevc ? "hevc" : "h264", src_w, src_h, w, h, fps, bitrate,
-            adapter_name, adapter_vendor, mft_name, low_latency_ok ? 1 : 0);
+            adapter_name, adapter_vendor, mft_name, low_latency_ok ? 1 : 0, cbr_ok ? 1 : 0, flush_each_frame ? 1 : 0);
         fflush(stderr);
     }
 
@@ -311,7 +346,7 @@ struct Encoder {
         stream.Enable = TRUE;
         stream.pInputSurface = in_view.Get();
         check("VideoProcessorBlt", video->VideoProcessorBlt(processor.Get(), out_views[current_slot].Get(), 0, 1, &stream));
-        context->Flush();
+        if (flush_each_frame) context->Flush();
     }
 
     bool capture(bool force) {
@@ -373,7 +408,7 @@ struct Encoder {
     }
 
     void feed(bool force) {
-        if (force || index % (2 * fps) == 0) {
+        if (force || index % (5 * fps) == 0) {
             (void)set_optional(CODECAPI_AVEncVideoForceKeyFrame, 1);
         }
         ComPtr<IMFMediaBuffer> buf;
@@ -389,17 +424,28 @@ struct Encoder {
         check("ProcessInput", mft->ProcessInput(0, sample.Get(), 0));
         need--;
         index++;
-        next = now + std::chrono::microseconds(1000000 / fps);
+        auto period = std::chrono::microseconds(1000000 / fps);
+        next += period;
+        if (next + period < now) {
+            next = now + period;
+        }
     }
 
     int read(const BYTE **out) {
         MFT_OUTPUT_DATA_BUFFER result{};
         ComPtr<IMFSample> sample;
         if (!(output.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
-            ComPtr<IMFMediaBuffer> buf;
-            check("MFCreateMemoryBuffer", MFCreateMemoryBuffer(std::max<DWORD>(output.cbSize, w * h * 2), &buf));
-            check("MFCreateOutputSample", MFCreateSample(&sample));
-            check("OutputSampleAddBuffer", sample->AddBuffer(buf.Get()));
+            DWORD needed = std::max<DWORD>(output.cbSize, w * h * 2);
+            if (!reusable_output_buf || reusable_output_cap < needed) {
+                reusable_output_buf.Reset();
+                reusable_output_sample.Reset();
+                check("MFCreateMemoryBuffer", MFCreateMemoryBuffer(needed, &reusable_output_buf));
+                check("MFCreateOutputSample", MFCreateSample(&reusable_output_sample));
+                check("OutputSampleAddBuffer", reusable_output_sample->AddBuffer(reusable_output_buf.Get()));
+                reusable_output_cap = needed;
+            }
+            check("OutputBufferResetLen", reusable_output_buf->SetCurrentLength(0));
+            sample = reusable_output_sample;
             result.pSample = sample.Get();
         }
         DWORD status = 0;
@@ -412,18 +458,23 @@ struct Encoder {
         ComPtr<IMFMediaBuffer> data;
         check("ConvertToContiguousBuffer", sample->ConvertToContiguousBuffer(&data));
         DWORD n = 0;
-        check("GetCurrentLength", data->GetCurrentLength(&n));
-        if (!n || n > 8 * 1024 * 1024) check("OutputLengthRange", E_FAIL);
-        bytes.resize(n);
         BYTE *p = nullptr;
-        check("OutputBufferLock", data->Lock(&p, nullptr, nullptr));
-        memcpy(bytes.data(), p, n);
-        data->Unlock();
-        *out = bytes.data();
+        DWORD capacity = 0;
+        check("OutputBufferLock", data->Lock(&p, &capacity, &n));
+        // Rust borrows this compressed buffer only until ss_release_output.
+        output_sample.Attach(sample.Detach());
+        locked_output.Attach(data.Detach());
+        if (!p || !n || n > capacity || n > 8 * 1024 * 1024 - 17) {
+            release_output();
+            check("OutputLengthRange", E_FAIL);
+        }
+        *out = p;
         return static_cast<int>(n);
     }
 
     int poll(bool force, const BYTE **out) {
+        // Output events may return before the transform accepts the next input.
+        pending_idr |= force;
         for (int i = 0; i < 16; i++) {
             ComPtr<IMFMediaEvent> event;
             HRESULT hr = events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
@@ -439,8 +490,10 @@ struct Encoder {
             if (kind == MEError) check("MEError", E_FAIL);
         }
         if (need && Clock::now() >= next) {
-            if (capture(force)) feed(force);
-            else Sleep(1);
+            if (capture(pending_idr)) {
+                feed(pending_idr);
+                pending_idr = false;
+            } else Sleep(1);
         } else {
             Sleep(1);
         }
@@ -475,6 +528,14 @@ extern "C" int ss_next(void *p, int force, const BYTE **out) {
         fflush(stderr);
         return -1;
     }
+}
+
+extern "C" void ss_release_output(void *p) {
+    static_cast<Encoder *>(p)->release_output();
+}
+
+extern "C" int ss_set_bitrate(void *p, UINT bitrate) {
+    return p ? static_cast<Encoder *>(p)->set_bitrate(bitrate) : -1;
 }
 
 extern "C" void ss_close(void *p) {

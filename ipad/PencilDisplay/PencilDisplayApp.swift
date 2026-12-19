@@ -11,7 +11,98 @@ struct PencilDisplayApp: App {
     }
 }
 
+@MainActor
+final class HostThumbnailStore: ObservableObject {
+    static let shared = HostThumbnailStore()
+    @Published private(set) var revision = 0
+    private var cache: [String: UIImage] = [:]
+    private let queue = DispatchQueue(label: "strokespan.thumbs", qos: .utility)
+
+    private var directory: URL? {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        let dir = base?.appendingPathComponent("host-thumbs", isDirectory: true)
+        if let dir {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func fileURL(for hostID: String) -> URL? {
+        let safe = hostID.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        guard !safe.isEmpty else { return nil }
+        return directory?.appendingPathComponent(safe + ".jpg")
+    }
+
+    func image(for hostID: String) -> UIImage? {
+        if let cached = cache[hostID] { return cached }
+        guard let url = fileURL(for: hostID),
+              let data = try? Data(contentsOf: url),
+              let img = UIImage(data: data) else { return nil }
+        cache[hostID] = img
+        return img
+    }
+
+    func save(_ image: UIImage, for hostID: String) {
+        guard let url = fileURL(for: hostID) else { return }
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return }
+        let maxEdge: CGFloat = 640
+        let scale = min(1, maxEdge / max(size.width, size.height))
+        let target = CGSize(width: max(1, (size.width * scale).rounded()),
+                            height: max(1, (size.height * scale).rounded()))
+        queue.async { [weak self] in
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let resized = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: target))
+            }
+            guard let data = resized.jpegData(compressionQuality: 0.65) else { return }
+            try? data.write(to: url, options: .atomic)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.cache[hostID] = resized
+                self.revision &+= 1
+            }
+        }
+    }
+
+    func remove(for hostID: String) {
+        cache.removeValue(forKey: hostID)
+        if let url = fileURL(for: hostID) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        revision &+= 1
+    }
+}
+
+enum StudioTheme {
+    static func rail(_ dark: Bool) -> Color {
+        dark ? Color(red: 20/255, green: 20/255, blue: 23/255) : Color(red: 235/255, green: 235/255, blue: 239/255)
+    }
+    static func canvas(_ dark: Bool) -> Color {
+        dark ? Color(red: 17/255, green: 17/255, blue: 19/255) : Color(red: 247/255, green: 247/255, blue: 248/255)
+    }
+    static func surface(_ dark: Bool) -> Color {
+        dark ? Color(red: 24/255, green: 24/255, blue: 27/255) : .white
+    }
+    static func inset(_ dark: Bool) -> Color {
+        dark ? Color(red: 31/255, green: 31/255, blue: 35/255) : Color(red: 242/255, green: 242/255, blue: 245/255)
+    }
+    static func line(_ dark: Bool) -> Color {
+        dark ? Color(red: 39/255, green: 39/255, blue: 42/255) : Color(red: 220/255, green: 220/255, blue: 224/255)
+    }
+    static func accent(_ dark: Bool) -> Color {
+        dark ? Color(red: 59/255, green: 130/255, blue: 246/255) : Color(red: 29/255, green: 78/255, blue: 216/255)
+    }
+}
+
 private struct DisplayScreen: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("appLanguage") private var appLanguage = Locale.preferredLanguages.first?.hasPrefix("ko") == true ? "ko" : "en"
+    @Environment(\.displayScale) private var displayScale
+    private var dark: Bool { colorScheme == .dark }
+    private func L(_ ko: String, _ en: String) -> String { appLanguage == "en" ? en : ko }
+    @AppStorage("adaptiveVideoQuality") private var adaptiveQuality = true
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @StateObject private var connection = DisplayConnection()
@@ -21,8 +112,10 @@ private struct DisplayScreen: View {
     @State private var showSettings = false
     @State private var isSignUpMode = false
     @State private var useUSBWithoutAccount = false
-    @AppStorage("inputMode") private var mode: InputMode = .smart
+    @AppStorage("inputMode") private var mode: InputMode = .tap
+    @AppStorage("annotationMirrorToPC") private var mirrorAnnotations = false
     @State private var erasing = false
+    @State private var writingMode = false
     private var virtualPen: Bool { usb.active ? usb.virtualPen : connection.virtualPen }
     @State private var barCollapsed = false
     @State private var snapshot: UIImage?
@@ -31,6 +124,12 @@ private struct DisplayScreen: View {
     @State private var linkText = ""
     @State private var showManualLAN = false
     @State private var hostPendingDelete: RegisteredHost?
+    @State private var confirmDisconnect = false
+    @State private var setupTab = 0 // 0: Wi-Fi, 1: USB, 2: Manual LAN
+    @AppStorage("railCollapsed") private var railCollapsed = false
+    @AppStorage("devMode") private var devMode = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "").contains("beta")
+    @StateObject private var thumbnails = HostThumbnailStore.shared
+    @State private var lastThumbSave: Date = .distantPast
     @State private var didAutoConnect = false
 
     /// Keeps the last picture on screen while the connection recovers, so a
@@ -41,7 +140,13 @@ private struct DisplayScreen: View {
     var body: some View {
         Group {
             if let snapshot {
-                AnnotationCanvas(frame: snapshot) { self.snapshot = nil }
+                AnnotationCanvas(
+                    frame: snapshot,
+                    send: { sample in
+                        if usb.active { usb.send(sample) } else { connection.send(sample) }
+                    },
+                    mirrorToPC: $mirrorAnnotations
+                ) { self.snapshot = nil }
             } else if let frame = displayedFrame {
                 stream(frame)
             } else if !center.signedIn && !useUSBWithoutAccount {
@@ -49,6 +154,22 @@ private struct DisplayScreen: View {
             } else {
                 setup
             }
+        }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { updateViewport(proxy.size) }
+                    .onChange(of: proxy.size) { updateViewport($0) }
+                    .onChange(of: barCollapsed) { _ in updateViewport(proxy.size) }
+                    .onChange(of: displayScale) { _ in updateViewport(proxy.size) }
+            }
+        }
+        .onChange(of: adaptiveQuality) { enabled in
+            connection.setAdaptiveQuality(enabled)
+            usb.setAdaptiveQuality(enabled)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .strokeSpanPCMRequired)) { notification in
+            if let id = notification.object as? UUID { connection.usePCM(for: id) }
         }
         .onChange(of: connection.frame) { frame in
             if let frame { heldFrame = frame }
@@ -61,6 +182,7 @@ private struct DisplayScreen: View {
         }
         .onChange(of: virtualPen) { _ in erasing = false }
         .onChange(of: mode) { _ in erasing = false }
+        .onChange(of: writingMode) { _ in sendOverlay(.clear) }
         .onChange(of: connection.status) { status in
             UIApplication.shared.isIdleTimerDisabled = status == .streaming || usb.active
         }
@@ -68,7 +190,7 @@ private struct DisplayScreen: View {
             MicrophoneStopButton(mic: usb.active ? usb.microphone : connection.microphone)
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(settings: settings, mode: $mode, mic: usb.active ? usb.microphone : connection.microphone)
+            SettingsSheet(settings: settings, adaptiveQuality: $adaptiveQuality, mode: $mode, mic: usb.active ? usb.microphone : connection.microphone)
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
             connection.microphone.stop()
@@ -84,6 +206,7 @@ private struct DisplayScreen: View {
                 if usb.microphone.active { usb.microphone.stop() }
             }
             guard phase == .background else { return }
+            writingMode = false
             connection.microphone.stop()
             usb.microphone.stop()
             requestID = UUID()
@@ -96,8 +219,35 @@ private struct DisplayScreen: View {
 
     // MARK: - Streaming
 
+    private func updateViewport(_ size: CGSize) {
+        let width = Int(size.width * displayScale)
+        let height = Int((size.height - (barCollapsed ? 0 : 52)) * displayScale)
+        guard width >= 128, height >= 128 else { return }
+        let view = VideoViewport(width: width, height: height, adaptive: adaptiveQuality)
+        connection.updateViewport(view)
+        usb.viewport = view
+    }
+
+    private func sendOverlay(_ command: PenSample.OverlayCommand) {
+        let sample = PenSample.command(command)
+        if usb.active { usb.send(sample) } else { connection.send(sample) }
+    }
+
+    private var streamHealthColor: Color {
+        let fps = usb.active ? usb.liveFPS : connection.liveFPS
+        if !usb.active, let rtt = connection.rttMS {
+            if rtt >= 100 || fps < 25 { return .red }
+            if rtt >= 50 || fps < 45 { return .orange }
+            return .green
+        }
+        if fps >= 45 { return .green }
+        if fps >= 25 { return .orange }
+        return .red
+    }
+
     private var streamMetrics: String {
         var labels = [String]()
+        if writingMode { labels.append("Write") }
         if let latency = usb.active ? usb.decodeLatencyMS : connection.decodeLatencyMS {
             labels.append("Decode \(latency) ms")
         }
@@ -110,33 +260,54 @@ private struct DisplayScreen: View {
             if !barCollapsed {
                 HStack(spacing: 12) {
                     HStack(spacing: 8) {
-                        Text(usb.active ? "USB · \(usb.liveFPS) fps" : "Wi-Fi · \(connection.liveFPS) fps")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.secondary.opacity(0.16), in: Capsule())
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(streamHealthColor)
+                                .frame(width: 7, height: 7)
+                            Text(usb.active ? "USB · \(usb.liveFPS) fps" : "Wi-Fi · \(connection.liveFPS) fps")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.secondary.opacity(0.16), in: Capsule())
                         Text(streamMetrics)
-                            .font(.caption)
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    Picker("Input mode", selection: $mode) {
-                        ForEach(InputMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
+                    if !writingMode {
+                        Picker("Input mode", selection: $mode) {
+                            ForEach(InputMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .controlSize(.large)
+                        .frame(width: 220)
+                        if virtualPen && mode == .pen {
+                            Button { erasing.toggle() } label: {
+                                Image(systemName: erasing ? "eraser.fill" : "eraser")
+                                    .frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel("Eraser")
+                            .accessibilityValue(erasing ? "On" : "Off")
                         }
                     }
-                    .pickerStyle(.segmented)
-                    .controlSize(.large)
-                    .frame(width: 220)
-                    if virtualPen && mode == .pen {
-                        Button { erasing.toggle() } label: {
-                            Image(systemName: erasing ? "eraser.fill" : "eraser")
-                                .frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("Eraser")
-                        .accessibilityValue(erasing ? "On" : "Off")
+                    Button {
+                        writingMode.toggle()
+                    } label: {
+                        Label(L("필기", "Write"), systemImage: writingMode ? "pencil.circle.fill" : "pencil.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .frame(height: 34)
+                            .background(writingMode ? StudioTheme.accent(dark) : StudioTheme.inset(dark), in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(writingMode ? Color.clear : StudioTheme.line(dark), lineWidth: 1))
+                            .foregroundStyle(writingMode ? Color.white : Color.primary)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Writing mode")
+                    .accessibilityValue(writingMode ? "On" : "Off")
                     Button {
                         settings.audioMuted.toggle()
                     } label: {
@@ -147,6 +318,7 @@ private struct DisplayScreen: View {
                     }
                     .accessibilityLabel(settings.audioMuted ? "Unmute PC audio" : "Mute PC audio")
                     Button {
+                        writingMode = false
                         snapshot = frame
                     } label: {
                         Image(systemName: "pencil.and.outline").frame(width: 44, height: 44)
@@ -169,42 +341,91 @@ private struct DisplayScreen: View {
                     }
                     .accessibilityLabel("Hide toolbar")
                     Button {
-                        heldFrame = nil
-                        connection.disconnect()
-                        usb.stop()
+                        confirmDisconnect = true
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.title3)
                             .frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("Disconnect")
+                    .confirmationDialog(
+                        L("이 PC와의 연결을 해제할까요?", "Disconnect from this PC?"),
+                        isPresented: $confirmDisconnect,
+                        titleVisibility: .visible
+                    ) {
+                        Button(L("연결 해제", "Disconnect"), role: .destructive) {
+                            if let id = connection.registeredHost, let current = displayedFrame {
+                                thumbnails.save(current, for: id)
+                            }
+                            writingMode = false
+                            heldFrame = nil
+                            connection.disconnect()
+                            usb.stop()
+                        }
+                        Button(L("취소", "Cancel"), role: .cancel) {}
+                    }
                 }
-                .padding(.horizontal, 16)
-                .frame(height: 52)
-                .background(.bar)
+                .padding(.horizontal, 14)
+                .frame(height: 48)
+                .background(StudioTheme.surface(dark))
+                .overlay(alignment: .bottom) { Rectangle().fill(StudioTheme.line(dark)).frame(height: 1) }
             }
 
             PencilSurface(
                 frame: frame,
                 mode: mode,
                 virtualPen: virtualPen, erasing: erasing,
+                writingMode: writingMode,
+                connected: usb.active || connection.status == .streaming,
                 send: { sample in
                     if usb.active { usb.send(sample) } else { connection.send(sample) }
+                },
+                sendSnapshot: { snapshot in
+                    if usb.active { usb.send(snapshot) } else { connection.send(snapshot) }
                 },
                 onCycleMode: {
                     mode = mode.nextMode
                 }
             )
+            .onChange(of: connection.frame) { newFrame in
+                guard let newFrame, let id = connection.registeredHost else { return }
+                if Date().timeIntervalSince(lastThumbSave) >= 30 {
+                    lastThumbSave = Date()
+                    thumbnails.save(newFrame, for: id)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if devMode && !usb.active {
+                    let diag = connection.udpDiagnostics
+                    let line = diag.active
+                        ? diag.summaryLine
+                        : "\(diag.stateLabel) \(connection.liveFPS)fps rtt:\(connection.rttMS ?? 0)ms dec:\(connection.decodeLatencyMS ?? 0)ms"
+                    Text(line)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 6))
+                        .padding(10)
+                        .allowsHitTesting(false)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if barCollapsed {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) { barCollapsed = false }
                     } label: {
-                        Label(mode.title, systemImage: mode.symbol)
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(streamHealthColor)
+                                .frame(width: 6, height: 6)
+                            Label(writingMode ? "Write" : mode.title,
+                                  systemImage: writingMode ? "pencil.circle.fill" : mode.symbol)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
                     }
                     .padding(12)
                     .accessibilityLabel("Show toolbar")
@@ -356,7 +577,8 @@ private struct DisplayScreen: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(20)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
 
                 VStack(spacing: 10) {
                     Divider()
@@ -380,87 +602,240 @@ private struct DisplayScreen: View {
 
     // MARK: - Home / Account Setup
 
-    private var setup: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("StrokeSpan")
-                            .font(.largeTitle.bold())
-                        Text("Draw in Windows apps with your Apple Pencil.")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    HStack(spacing: 8) {
-                        if !center.signedIn {
-                            Button("Sign in") {
-                                useUSBWithoutAccount = false
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .frame(minHeight: 40)
-                        }
-                        Button {
-                            showSettings = true
-                        } label: {
-                            Label("Settings", systemImage: "gearshape")
-                                .font(.subheadline.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .frame(minHeight: 40)
+    private func navRow(_ idx: Int, _ title: String, _ symbol: String, live: Bool = false) -> some View {
+        let selected = setupTab == idx
+        return Button {
+            setupTab = idx
+        } label: {
+            HStack(spacing: railCollapsed ? 0 : 10) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(width: 22, height: 22)
+                    if railCollapsed && live {
+                        Circle().fill(Color.green).frame(width: 6, height: 6).offset(x: 3, y: -2)
                     }
                 }
+                if !railCollapsed {
+                    Text(title)
+                        .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                        .lineLimit(1)
+                    Spacer()
+                    if live {
+                        Circle().fill(Color.green).frame(width: 7, height: 7)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, railCollapsed ? 0 : 10)
+            .frame(height: 38)
+            .foregroundStyle(selected ? StudioTheme.accent(dark) : Color.primary)
+            .background(selected ? StudioTheme.surface(dark) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(selected ? StudioTheme.line(dark) : Color.clear, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
 
+    private var setupWorkspace: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
                 statusRow
 
                 if let update = center.availableUpdate {
                     HStack(spacing: 12) {
-                        Label("New version available: \(update.version)", systemImage: "arrow.down.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.blue)
+                        Label(
+                            L("새 버전: \(update.version)", "Update available: \(update.version)"),
+                            systemImage: "arrow.down.circle"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(StudioTheme.accent(dark))
                         Spacer()
                         if let url = update.installURL {
-                            Button("Update") { openURL(url) }
+                            Button(L("업데이트", "Update")) { openURL(url) }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
                         }
                     }
                     .padding(12)
-                    .background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                    .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(StudioTheme.accent(dark).opacity(0.4), lineWidth: 1))
                 }
 
-                // Unified Connection Cards: USB Wired + Wireless (Wi-Fi)
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Connections · USB & Wi-Fi")
-                        .font(.headline)
+                switch setupTab {
+                case 1:
                     usbCard
-                    centerEntry
-                }
-
-                Divider()
-
-                // Secondary fallback: manual LAN pairing link
-                DisclosureGroup("Manual LAN pairing link", isExpanded: $showManualLAN) {
-                    VStack(alignment: .leading, spacing: 14) {
+                case 2:
+                    VStack(alignment: .leading, spacing: 16) {
                         if connection.hasSavedLink {
-                            Button("Reconnect last manual link") { connectSaved() }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.large)
+                            HStack(spacing: 10) {
+                                Button(L("이전 링크로 재연결", "Reconnect saved link")) { connectSaved() }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.large)
+                                    .frame(minHeight: 44)
+                                    .disabled(isConnecting)
+                                Button(L("저장 정보 삭제", "Forget"), role: .destructive) {
+                                    connection.forget()
+                                }
+                                .buttonStyle(.bordered)
                                 .frame(minHeight: 44)
-                                .disabled(isConnecting)
-                            Button("Forget saved pairing", role: .destructive) {
-                                connection.forget()
                             }
-                            .frame(minHeight: 44)
+                            Divider()
                         }
                         linkEntry
                     }
-                    .padding(.top, 12)
+                    .padding(18)
+                    .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
+                default:
+                    centerEntry
                 }
             }
-            .frame(maxWidth: 600, alignment: .leading)
+            .frame(maxWidth: 620, alignment: .leading)
             .padding(24)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(StudioTheme.canvas(dark))
+    }
+
+    private var setup: some View {
+        GeometryReader { geo in
+            if geo.size.width >= 760 {
+                HStack(spacing: 0) {
+                    VStack(alignment: railCollapsed ? .center : .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            if !railCollapsed {
+                                Text("StrokeSpan")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            Button {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    railCollapsed.toggle()
+                                }
+                            } label: {
+                                Image(systemName: "sidebar.left")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .frame(width: 32, height: 32)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel(railCollapsed ? L("메뉴 펼치기", "Expand sidebar") : L("메뉴 접기", "Collapse sidebar"))
+                        }
+                        .padding(.horizontal, railCollapsed ? 0 : 6)
+                        .padding(.bottom, 12)
+
+                        navRow(0, L("무선 (Wi-Fi)", "Wi-Fi"), "wifi", live: connection.status == .streaming)
+                        navRow(1, L("USB 유선", "USB"), "cable.connector", live: usb.active || usb.listening)
+                        navRow(2, L("수동 LAN", "Manual LAN"), "link")
+
+                        Spacer()
+
+                        Divider().padding(.vertical, 6)
+
+                        if !center.signedIn && !railCollapsed {
+                            Button {
+                                useUSBWithoutAccount = false
+                            } label: {
+                                Label(L("계정 로그인", "Sign in"), systemImage: "person.crop.circle")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.bordered)
+                            .frame(minHeight: 38)
+                        }
+
+                        if railCollapsed {
+                            Button {
+                                appLanguage = appLanguage == "en" ? "ko" : "en"
+                            } label: {
+                                Text(appLanguage == "en" ? "KO" : "EN")
+                                    .font(.caption2.weight(.semibold))
+                                    .frame(width: 36, height: 32)
+                            }
+                            .buttonStyle(.bordered)
+                            Button {
+                                showSettings = true
+                            } label: {
+                                Image(systemName: "gearshape")
+                                    .frame(width: 36, height: 32)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel(L("설정", "Settings"))
+                        } else {
+                            HStack(spacing: 8) {
+                                Button {
+                                    appLanguage = appLanguage == "en" ? "ko" : "en"
+                                } label: {
+                                    Text(appLanguage == "en" ? "한국어" : "EN")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 34)
+                                }
+                                .buttonStyle(.bordered)
+
+                                Button {
+                                    showSettings = true
+                                } label: {
+                                    Image(systemName: "gearshape")
+                                        .frame(width: 38, height: 34)
+                                }
+                                .buttonStyle(.bordered)
+                                .accessibilityLabel(L("설정", "Settings"))
+                            }
+                        }
+                    }
+                    .padding(railCollapsed ? 8 : 14)
+                    .frame(width: railCollapsed ? 52 : 232)
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
+                    .background(StudioTheme.rail(dark))
+                    .overlay(alignment: .trailing) {
+                        Rectangle().fill(StudioTheme.line(dark)).frame(width: 1)
+                    }
+
+                    setupWorkspace
+                }
+            } else {
+                VStack(spacing: 0) {
+                    VStack(spacing: 12) {
+                        HStack {
+                            Text("StrokeSpan")
+                                .font(.system(size: 18, weight: .bold))
+                            Spacer()
+                            Button {
+                                appLanguage = appLanguage == "en" ? "ko" : "en"
+                            } label: {
+                                Text(appLanguage == "en" ? "한국어" : "EN")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .frame(minHeight: 36)
+                            Button {
+                                showSettings = true
+                            } label: {
+                                Image(systemName: "gearshape")
+                                    .frame(width: 36, height: 36)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel(L("설정", "Settings"))
+                        }
+                        Picker("", selection: $setupTab) {
+                            Text(L("무선", "Wi-Fi")).tag(0)
+                            Text("USB").tag(1)
+                            Text("LAN").tag(2)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(StudioTheme.surface(dark))
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(StudioTheme.line(dark)).frame(height: 1)
+                    }
+
+                    setupWorkspace
+                }
+            }
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable { await center.refresh() }
@@ -509,7 +884,8 @@ private struct DisplayScreen: View {
                 }
             }
             .padding(12)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
         case .connecting:
             HStack(spacing: 10) {
                 ProgressView()
@@ -570,20 +946,21 @@ private struct DisplayScreen: View {
     private var usbCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
-                Label("USB Wired", systemImage: "cable.connector")
+                Label(L("USB 유선 연결", "USB Wired"), systemImage: "cable.connector")
                     .font(.headline)
                 Spacer()
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(usb.active ? Color.green : (usb.listening ? Color.blue : Color.secondary.opacity(0.5)))
-                        .frame(width: 8, height: 8)
-                    Text(usb.active ? "Connected" : (usb.listening ? "Listening" : "Off"))
+                        .fill(usb.active ? Color.green : (usb.listening ? StudioTheme.accent(dark) : Color.secondary.opacity(0.5)))
+                        .frame(width: 7, height: 7)
+                    Text(usb.active ? L("연결됨", "Connected") : (usb.listening ? L("대기 중", "Listening") : L("꺼짐", "Off")))
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(usb.active ? .green : (usb.listening ? .blue : .secondary))
+                        .foregroundStyle(usb.active ? .green : (usb.listening ? StudioTheme.accent(dark) : .secondary))
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 4)
-                .background(.thinMaterial, in: Capsule())
+                .background(StudioTheme.inset(dark), in: Capsule())
+                .overlay(Capsule().stroke(StudioTheme.line(dark), lineWidth: 1))
             }
 
             Text(usb.status)
@@ -616,10 +993,10 @@ private struct DisplayScreen: View {
                 }
 
                 HStack(spacing: 10) {
-                    Button("New 6-digit code") { usb.reissueCode() }
+                    Button(L("새 6자리 코드", "New 6-digit code")) { usb.reissueCode() }
                         .buttonStyle(.bordered)
                         .frame(minHeight: 44)
-                    Button("Stop USB") { usb.stop() }
+                    Button(L("USB 중지", "Stop USB")) { usb.stop() }
                         .buttonStyle(.bordered)
                         .frame(minHeight: 44)
                 }
@@ -631,7 +1008,7 @@ private struct DisplayScreen: View {
                     didAutoConnect = true
                     usb.start()
                 } label: {
-                    Label("Listen over USB", systemImage: "cable.connector")
+                    Label(L("USB 연결 대기 시작", "Start USB listening"), systemImage: "cable.connector")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -658,11 +1035,12 @@ private struct DisplayScreen: View {
             }
         }
         .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
     }
 
     private var centerEntry: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 22) {
             if center.signedIn {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -724,11 +1102,12 @@ private struct DisplayScreen: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
                 } else {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 240), spacing: 12)],
-                        spacing: 12
+                        columns: [GridItem(.adaptive(minimum: 240), spacing: 20)],
+                        spacing: 20
                     ) {
                         ForEach(center.hosts) { host in
                             hostCard(host)
@@ -757,7 +1136,8 @@ private struct DisplayScreen: View {
                     }
                 }
                 .padding(16)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
@@ -823,7 +1203,8 @@ private struct DisplayScreen: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(16)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .background(StudioTheme.surface(dark), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
             }
 
             if center.busy {
@@ -842,46 +1223,86 @@ private struct DisplayScreen: View {
     }
 
     private func hostCard(_ host: RegisteredHost) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        let _ = thumbnails.revision
+        let isOnline = host.online == true
+        let thumb = thumbnails.image(for: host.id)
+        return VStack(alignment: .leading, spacing: 0) {
             Button {
                 requestGrant { await center.connectHost(host.id) }
             } label: {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Label(host.name, systemImage: "wifi")
-                            .font(.headline)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        hostBadge(host)
+                Color.clear
+                    .aspectRatio(16 / 10, contentMode: .fit)
+                    .overlay {
+                        if let thumb {
+                            Image(uiImage: thumb)
+                                .resizable()
+                                .scaledToFill()
+                                .saturation(isOnline ? 1 : 0.25)
+                                .opacity(isOnline ? 1 : 0.72)
+                        } else {
+                            ZStack {
+                                StudioTheme.inset(dark)
+                                Image(systemName: "display")
+                                    .font(.system(size: 26, weight: .light))
+                                    .foregroundStyle(.secondary.opacity(0.6))
+                            }
+                        }
                     }
-                    Text(lastSeenText(host))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .clipped()
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(StudioTheme.line(dark)).frame(height: 1)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(center.busy || isConnecting)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(host.name), \(hostStatusText(host))")
-            .accessibilityHint("Connects to this PC")
 
-            Button(role: .destructive) {
-                hostPendingDelete = host
-            } label: {
-                Image(systemName: "trash")
-                    .font(.body)
-                    .frame(width: 44, height: 44)
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    requestGrant { await center.connectHost(host.id) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(isOnline ? Color.green : Color.secondary.opacity(0.45))
+                                .frame(width: 7, height: 7)
+                            Text(host.name)
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        Text(lastSeenText(host))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(center.busy || isConnecting)
+
+                Menu {
+                    Button(role: .destructive) {
+                        hostPendingDelete = host
+                    } label: {
+                        Label(L("PC 삭제", "Remove PC"), systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                }
+                .disabled(center.busy)
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .disabled(center.busy)
-            .accessibilityLabel("Remove \(host.name)")
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
         }
-        .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .background(StudioTheme.surface(dark))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(StudioTheme.line(dark), lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(host.name), \(hostStatusText(host))")
     }
 
     private func hostBadge(_ host: RegisteredHost) -> some View {
@@ -974,7 +1395,12 @@ private struct MicrophoneStopButton: View {
 }
 
 private struct SettingsSheet: View {
+    @AppStorage("appLanguage") private var appLanguage = Locale.preferredLanguages.first?.hasPrefix("ko") == true ? "ko" : "en"
+    @AppStorage("devMode") private var devMode = false
+    @State private var versionTaps = 0
+    private func L(_ ko: String, _ en: String) -> String { appLanguage == "en" ? en : ko }
     @ObservedObject var settings: AppSettings
+    @Binding var adaptiveQuality: Bool
     @Binding var mode: InputMode
     @ObservedObject var mic: Microphone
     @State private var confirmMic = false
@@ -984,6 +1410,14 @@ private struct SettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Toggle("Automatic Video Quality", isOn: $adaptiveQuality)
+                        .frame(minHeight: 44)
+                } header: {
+                    Text("Video Mirroring")
+                } footer: {
+                    Text("Adjust video quality and frame rate when the connection slows down. When off, the host keeps its selected quality. Both modes fit the iPad window at connection time.")
+                }
                 Section("Audio Mirroring") {
                     Toggle("Play PC Audio on iPad", isOn: $settings.audioEnabled)
                     Toggle("Mute Speaker", isOn: $settings.audioMuted)
@@ -1035,12 +1469,23 @@ private struct SettingsSheet: View {
                             Text(item.title).tag(item)
                         }
                     }
+                    Text(mode.summary).font(.footnote)
+                    Text("Write uses the live palette. Turn it off to control the PC. Double-tap Apple Pencil to switch between Mouse and Pen.")
+                        .font(.footnote)
                     Toggle("Natural 2-Finger Scroll", isOn: $settings.naturalScroll)
                 }
 
-                Section("About") {
+                Section(L("언어 / Language", "Language / 언어")) {
+                    Picker(L("표시 언어", "Display Language"), selection: $appLanguage) {
+                        Text("한국어").tag("ko")
+                        Text("English").tag("en")
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section(L("정보", "About")) {
                     HStack {
-                        Text("Version")
+                        Text(L("버전", "Version"))
                         Spacer()
                         let info = Bundle.main.infoDictionary
                         let version = info?["CFBundleShortVersionString"] as? String ?? "–"
@@ -1048,12 +1493,23 @@ private struct SettingsSheet: View {
                         Text("\(version) (Build \(build))")
                             .foregroundStyle(.secondary)
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        versionTaps += 1
+                        if versionTaps >= 5 {
+                            versionTaps = 0
+                            devMode.toggle()
+                        }
+                    }
+                    if devMode {
+                        Toggle(L("개발자 진단 오버레이", "Developer diagnostics overlay"), isOn: $devMode)
+                    }
                 }
             }
-            .navigationTitle("Settings")
+            .navigationTitle(L("설정", "Settings"))
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(L("완료", "Done")) { dismiss() }
                 }
             }
         }

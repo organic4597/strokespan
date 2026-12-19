@@ -108,6 +108,17 @@ async fn main() -> Result<()> {
                 "Login center listening on {listen}; terminate public HTTPS at a reverse proxy."
             );
             let socket = tokio::net::TcpListener::bind(listen).await?;
+            let log_cleanup = center.clone();
+            tokio::spawn(async move {
+                let mut timer = tokio::time::interval(std::time::Duration::from_secs(3600));
+                timer.tick().await;
+                loop {
+                    timer.tick().await;
+                    if let Err(err) = log_cleanup.prune_account_logs() {
+                        eprintln!("center: account log cleanup failed: {err}");
+                    }
+                }
+            });
             axum::serve(socket, center.router())
                 .with_graceful_shutdown(async {
                     let _ = tokio::signal::ctrl_c().await;

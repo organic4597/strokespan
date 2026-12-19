@@ -7,7 +7,8 @@ use futures_util::{SinkExt, StreamExt};
 use jpeg_encoder::{ColorType, Encoder};
 use pencil_display::protocol::{DisplayRect, PenPhase, PixelPen};
 use pencil_display::session::{
-    BoundSessionServer, FrameSource, PenSink, SESSION_PATH, SessionBackend, SessionServerOptions,
+    BoundSessionServer, FrameSource, InputEvent, PenSink, SESSION_PATH, SessionBackend,
+    SessionServerOptions,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
@@ -64,7 +65,18 @@ impl PenSink for RecordingPenSink {
     }
 }
 
+#[derive(Clone, Default)]
+struct RecordingOverlay(Arc<Mutex<usize>>);
+impl pencil_display::session::OverlaySink for RecordingOverlay {
+    fn replace(&mut self, snapshot: &pencil_display::protocol::OverlaySnapshot) -> Result<()> {
+        *self.0.lock().unwrap() = snapshot.strokes.iter().map(|s| s.points.len() / 3).sum();
+        Ok(())
+    }
+}
+
 struct TestBackend {
+    overlay: RecordingOverlay,
+    audio: Mutex<Option<tokio::sync::broadcast::Sender<axum::body::Bytes>>>,
     fail_at: &'static [usize],
     events: Arc<Mutex<Vec<PixelPen>>>,
     notify: Arc<Notify>,
@@ -73,6 +85,8 @@ struct TestBackend {
 impl TestBackend {
     fn new() -> Self {
         Self {
+            overlay: RecordingOverlay::default(),
+            audio: Mutex::new(None),
             fail_at: &[],
             events: Arc::new(Mutex::new(Vec::new())),
             notify: Arc::new(Notify::new()),
@@ -80,26 +94,51 @@ impl TestBackend {
     }
 }
 
-struct StaticScreen;
+struct StaticScreen {
+    codec: pencil_display::video::Codec,
+}
 impl pencil_display::video::Encoder for StaticScreen {
     fn next(&mut self, force_idr: bool) -> Result<Option<Vec<u8>>> {
         if force_idr {
-            return Ok(Some(vec![
-                0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0x80,
-            ]));
+            let keyframe = match self.codec {
+                pencil_display::video::Codec::H264 => {
+                    vec![0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0x80]
+                }
+                pencil_display::video::Codec::Hevc => vec![
+                    0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 1, 0x42, 0x01, 0x0c, 0, 0, 1, 0x44, 0x01,
+                    0x0c, 0, 0, 1, 0x26, 0x01, 0x0c,
+                ],
+            };
+            return Ok(Some(keyframe));
         }
         std::thread::sleep(Duration::from_millis(2));
         Ok(None)
     }
 }
 impl SessionBackend for TestBackend {
+    fn audio_enabled(&self) -> bool {
+        true
+    }
+    fn start_audio(
+        &self,
+        sender: tokio::sync::broadcast::Sender<axum::body::Bytes>,
+    ) -> Option<pencil_display::audio::AudioCaptureGuard> {
+        *self.audio.lock().unwrap() = Some(sender);
+        None
+    }
+    fn open_overlay(
+        &self,
+        _: DisplayRect,
+    ) -> Result<Box<dyn pencil_display::session::OverlaySink>> {
+        Ok(Box::new(self.overlay.clone()))
+    }
     fn open_video(
         &self,
         _: DisplayRect,
-        _: pencil_display::video::Codec,
+        codec: pencil_display::video::Codec,
         _: Duration,
     ) -> Result<Box<dyn pencil_display::video::Encoder>> {
-        Ok(Box::new(StaticScreen))
+        Ok(Box::new(StaticScreen { codec }))
     }
     fn open_capture(&self, _display: DisplayRect) -> Result<Box<dyn FrameSource>> {
         Ok(Box::new(TestFrameSource { counter: 0 }))
@@ -626,7 +665,7 @@ fn inject_script(phases: &[PenPhase], fail_at: &'static [usize]) -> (Result<()>,
     });
     let (tx, rx) = tokio::sync::mpsc::channel(phases.len());
     for (i, &phase) in phases.iter().enumerate() {
-        tx.try_send(PenSample {
+        tx.try_send(InputEvent::Sample(PenSample {
             phase,
             x: i as f64 / 10.0,
             y: 0.5,
@@ -635,7 +674,9 @@ fn inject_script(phases: &[PenPhase], fail_at: &'static [usize]) -> (Result<()>,
             tilt_y: 0.,
             click: None,
             scroll_y: None,
-        })
+            overlay: None,
+            style: None,
+        }))
         .unwrap();
     }
     drop(tx);
@@ -688,7 +729,7 @@ fn a_one_shot_click_is_never_replayed_as_an_up_retry() {
         ..TestBackend::new()
     });
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    tx.try_send(PenSample {
+    tx.try_send(InputEvent::Sample(PenSample {
         phase: PenPhase::Up,
         x: 0.,
         y: 0.,
@@ -697,7 +738,9 @@ fn a_one_shot_click_is_never_replayed_as_an_up_retry() {
         tilt_y: 0.,
         click: Some(ClickButton::Left),
         scroll_y: None,
-    })
+        overlay: None,
+        style: None,
+    }))
     .unwrap();
     drop(tx);
     let _ = pencil_display::session::inject_samples(
@@ -725,15 +768,249 @@ async fn negotiated_video_recovers_on_a_static_desktop_then_returns_to_jpeg() {
     let (mut socket, _) = client_async(request, server.connect_tls().await)
         .await
         .unwrap();
-    assert_eq!(next_binary_frame(&mut socket).await, b"VSELh264");
+    assert_eq!(next_binary_frame(&mut socket).await, b"VSELhevc");
     for seq in 0..=1u32 {
         let frame = next_binary_frame(&mut socket).await;
-        assert_eq!(&frame[..5], b"VID1\x07");
+        assert_eq!(&frame[..5], b"VID1\x0f");
         assert_eq!(&frame[5..9], &seq.to_le_bytes());
         let cmd = if seq == 0 { "video:idr" } else { "video:jpeg" };
         socket.send(WsMessage::Text(cmd.into())).await.unwrap();
     }
     assert_valid_jpeg(&next_binary_frame(&mut socket).await);
     socket.close(None).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn wifi_mic_allows_large_replacement_before_desktop_input() {
+    let server = TestServer::start().await;
+    let mut request = format!("wss://{}{SESSION_PATH}", server.addr)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", server.token).parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert("x-strokespan-mic", HeaderValue::from_static("MIC1"));
+    let (mut socket, _) = client_async(request, server.connect_tls().await)
+        .await
+        .unwrap();
+    let drawing =
+        serde_json::json!({"overlay":"replace","strokes":[{"points":vec![32768u16; 65537*3]}]});
+    socket
+        .send(WsMessage::Text(drawing.to_string().into()))
+        .await
+        .unwrap();
+    socket
+        .send(WsMessage::Text(
+            r#"{"phase":"up","click":"left","x":0.5,"y":0.5,"pressure":0.5,"tilt_x":0,"tilt_y":0}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.wait_for_pen_events(1).await[0].click,
+        Some(pencil_display::protocol::ClickButton::Left)
+    );
+    assert_eq!(*server.backend.overlay.0.lock().unwrap(), 65_537);
+    socket.close(None).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn audio_lane_is_single_use_and_ends_with_video() {
+    exercise_lane(false).await;
+}
+
+#[tokio::test]
+async fn opus_lane_failure_restores_pcm_and_keeps_video() {
+    exercise_lane(true).await;
+}
+
+async fn exercise_lane(opus: bool) {
+    let server = TestServer::start().await;
+    let mut request = format!("wss://{}{SESSION_PATH}", server.addr)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", server.token).parse().unwrap(),
+    );
+    request.headers_mut().insert(
+        "x-strokespan-audio",
+        HeaderValue::from_static(if opus { "split1-opus" } else { "split1" }),
+    );
+    let (mut video, _) = client_async(request, server.connect_tls().await)
+        .await
+        .unwrap();
+    let ticket = next_binary_frame(&mut video).await;
+    assert!(ticket.starts_with(b"SND1"));
+    let key = std::str::from_utf8(&ticket[4..]).unwrap();
+    let audio_request = |token: &str| {
+        let mut req = format!("wss://{}/audio", server.addr)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        req
+    };
+    assert!(
+        matches!(client_async(audio_request(&server.token),server.connect_tls().await).await,Err(WsError::Http(r)) if r.status()==StatusCode::UNAUTHORIZED)
+    );
+    let (mut audio, _) = client_async(audio_request(key), server.connect_tls().await)
+        .await
+        .unwrap();
+    assert_eq!(next_binary_frame(&mut audio).await, b"AOK1");
+    assert!(
+        matches!(client_async(audio_request(key),server.connect_tls().await).await,Err(WsError::Http(r)) if r.status()==StatusCode::UNAUTHORIZED)
+    );
+    // Leave the video socket unread while sending a synthetic audio stream.
+    let sender = server.backend.audio.lock().unwrap().clone().unwrap();
+    if opus {
+        let pcm = pencil_display::audio::encode_pcm16_packet(48_000, 2, &[1; 1920]);
+        sender.send(pcm.clone()).unwrap();
+        assert!(next_binary_frame(&mut audio).await.starts_with(b"AUD2"));
+        audio.close(None).await.unwrap();
+        let mut resumed = false;
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                sender.send(pcm.clone()).unwrap();
+                let frame = next_binary_frame(&mut video).await;
+                if frame == b"PCM1" {
+                    resumed = true;
+                    continue;
+                }
+                if frame == pcm {
+                    assert!(resumed);
+                    break;
+                }
+                assert_valid_jpeg(&frame);
+            }
+        })
+        .await
+        .unwrap();
+        video.close(None).await.unwrap();
+        server.shutdown().await;
+        return;
+    }
+    for i in 0..64u8 {
+        let packet = axum::body::Bytes::from(vec![i; 3840]);
+        sender.send(packet.clone()).unwrap();
+        assert_eq!(next_binary_frame(&mut audio).await, packet);
+    }
+    video.close(None).await.unwrap();
+    let ended = timeout(TEST_TIMEOUT, audio.next()).await.unwrap();
+    assert!(matches!(
+        ended,
+        None | Some(Err(_)) | Some(Ok(WsMessage::Close(_)))
+    ));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn rtt_feedback_is_negotiated_only_for_capable_clients() {
+    let server = TestServer::start().await;
+    let request = |feedback: bool, ack: bool| {
+        let mut req = format!("wss://{}{SESSION_PATH}", server.addr)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", server.token).parse().unwrap(),
+        );
+        req.headers_mut().insert(
+            "x-strokespan-view",
+            HeaderValue::from_static("view1:1536:2048:1"),
+        );
+        req.headers_mut()
+            .insert("x-strokespan-codecs", HeaderValue::from_static("h264,jpeg"));
+        if feedback {
+            req.headers_mut()
+                .insert("x-strokespan-feedback", HeaderValue::from_static("rtt1"));
+        }
+        if ack {
+            req.headers_mut().insert(
+                "x-strokespan-feedback-ack",
+                HeaderValue::from_static("ack1"),
+            );
+        }
+        req
+    };
+    let (mut old, _) = client_async(request(false, false), server.connect_tls().await)
+        .await
+        .unwrap();
+    assert_eq!(next_binary_frame(&mut old).await, b"QOK1");
+    assert_ne!(next_binary_frame(&mut old).await, b"FOK1");
+    old.close(None).await.unwrap();
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            match old.next().await {
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let (mut new, _) = client_async(request(true, false), server.connect_tls().await)
+        .await
+        .unwrap();
+    assert_eq!(next_binary_frame(&mut new).await, b"QOK1");
+    assert_eq!(next_binary_frame(&mut new).await, b"FOK1");
+    new.send(WsMessage::Text("video:rtt:80".into()))
+        .await
+        .unwrap();
+    // Feed the first encoder until its selection tag arrives, then rotate.
+    let mut first = Vec::new();
+    while first != b"VSELh264" {
+        first = next_binary_frame(&mut new).await;
+    }
+    new.send(WsMessage::Text("video:view:1200:1600".into()))
+        .await
+        .unwrap();
+    let mut restarted = Vec::new();
+    while restarted != b"VSELh264" {
+        restarted = next_binary_frame(&mut new).await;
+    }
+    new.close(None).await.unwrap();
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            match new.next().await {
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let (mut ack, _) = client_async(request(true, true), server.connect_tls().await)
+        .await
+        .unwrap();
+    assert_eq!(next_binary_frame(&mut ack).await, b"QOK1");
+    assert_eq!(next_binary_frame(&mut ack).await, b"FOK2");
+    let mut frame = Vec::new();
+    while frame != b"VSELh264" {
+        frame = next_binary_frame(&mut ack).await;
+    }
+    while !frame.starts_with(b"VID1") {
+        frame = next_binary_frame(&mut ack).await;
+    }
+    ack.send(WsMessage::Text("video:ack:0".into()))
+        .await
+        .unwrap();
+    ack.send(WsMessage::Text("video:view:1100:1500".into()))
+        .await
+        .unwrap();
+    let mut restarted = Vec::new();
+    while restarted != b"VSELh264" {
+        restarted = next_binary_frame(&mut ack).await;
+    }
+    ack.close(None).await.unwrap();
     server.shutdown().await;
 }

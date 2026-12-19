@@ -102,6 +102,8 @@ final class USBConnection: ObservableObject {
     private let queue = DispatchQueue(label: "StrokeSpan.usb")
     private var pending = PenQueue()
     private var decoder: StreamDecoder?
+    var viewport: VideoViewport?
+    private var supportsQuality = false
     private var writing = false
     private var fpsFrameCount = 0
     private var fpsWindowStart: TimeInterval = 0
@@ -241,6 +243,7 @@ final class USBConnection: ObservableObject {
                     self.failPending(connection, reply: nil, message: "USB connection closed during handshake.")
                     return
                 }
+                self.pairingServer.viewOffer = self.viewport?.offer
                 self.pairingServer.supportedCodecs = H264Decoder.codecs + ["mic1", "pen1"]
                 let outcome = self.pairingServer.handleFirstMessage(data, store: self.store)
                 switch outcome {
@@ -341,7 +344,10 @@ final class USBConnection: ObservableObject {
                     return
                 }
                 guard let data, data.count <= 8 * 1024 * 1024 else { connection.cancel(); return }
-                if data == Data("POK1".utf8) {
+                if data == Data("QOK1".utf8) {
+                    self.supportsQuality = true
+                    if let viewport = self.viewport { self.setAdaptiveQuality(viewport.adaptive) }
+                } else if data == Data("POK1".utf8) {
                     self.virtualPen = true
                 } else if data == Data("MOK1".utf8), let id = self.authenticatedID {
                     if !self.microphone.available {
@@ -362,16 +368,48 @@ final class USBConnection: ObservableObject {
         }
     }
 
+    func setAdaptiveQuality(_ enabled: Bool) {
+        viewport?.adaptive = enabled
+        guard supportsQuality, let viewport, let peer else { return }
+        write(Data(viewport.command.utf8), on: peer) { error in
+            if error != nil { peer.cancel() }
+        }
+    }
+
     func send(_ sample: PenSample) {
         guard active, let peer else { return }
         guard pending.enqueue(sample) else { peer.cancel(); return }
         drain(peer)
     }
 
+    func send(_ snapshot: OverlaySnapshot) {
+        guard active, let peer else { return }
+        pending.enqueue(snapshot: snapshot)
+        drain(peer)
+    }
+
     private func drain(_ connection: NWConnection) {
-        guard peer === connection, !writing, let sample = pending.pop() else { return }
-        guard let data = try? JSONEncoder().encode(sample) else { connection.cancel(); return }
+        guard peer === connection, !writing, let item = pending.popOutgoing() else { return }
+        let data: Data
+        switch item {
+        case .sample(let sample):
+            guard let encoded = try? JSONEncoder().encode(sample) else { connection.cancel(); return }
+            data = encoded
+        case .snapshot(let snapshot):
+            writing = true
+            Task { [weak self] in
+                let encoded = try? await snapshot.encoded()
+                guard let self, self.peer === connection else { return }
+                guard let encoded else { connection.cancel(); return }
+                self.writePending(encoded, on: connection)
+            }
+            return
+        }
         writing = true
+        writePending(data, on: connection)
+    }
+
+    private func writePending(_ data: Data, on connection: NWConnection) {
         write(data, on: connection) { [weak self] error in
             Task { @MainActor in
                 guard let self, self.peer === connection else { return }
@@ -398,6 +436,7 @@ final class USBConnection: ObservableObject {
     }
 
     private func clearStream() {
+        supportsQuality = false
         virtualPen = false
         microphone.disconnect()
         authenticatedID = nil

@@ -79,7 +79,7 @@ static NSData *annexB(CMSampleBufferRef sample, BOOL hevc) {
     return data;
 }
 
-void *ss_open(int x,int y,unsigned w,unsigned h,unsigned fps,unsigned bitrate,int hevc) {
+void *ss_open(unsigned screen, int x,int y,unsigned w,unsigned h,unsigned fps,unsigned bitrate,int hevc) {
     @autoreleasepool {
         if (@available(macOS 12.3,*)) {
             if (!CGPreflightScreenCaptureAccess()) return NULL;
@@ -89,7 +89,7 @@ void *ss_open(int x,int y,unsigned w,unsigned h,unsigned fps,unsigned bitrate,in
                 completionHandler:^(SCShareableContent *content,NSError *error) {
                     for (SCDisplay *item in content.displays) {
                         CGRect bounds = CGDisplayBounds(item.displayID);
-                        if (lround(bounds.origin.x)==x && lround(bounds.origin.y)==y) {display=item;break;}
+                        if ((!screen || item.displayID == screen) && lround(bounds.origin.x)==x && lround(bounds.origin.y)==y) {display=item;break;}
                     }
                     dispatch_semaphore_signal(done);
                 }];
@@ -98,16 +98,25 @@ void *ss_open(int x,int y,unsigned w,unsigned h,unsigned fps,unsigned bitrate,in
             ctx.ready = dispatch_semaphore_create(0);
             ctx.hevc = hevc;
             VTCompressionSessionRef encoder = NULL;
-            NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
-            if (VTCompressionSessionCreate(NULL,w,h,hevc?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264,
-                (__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&encoder)) return NULL;
+            NSDictionary *spec = @{
+                (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES,
+                (__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl:@YES};
+            OSStatus created = VTCompressionSessionCreate(NULL,w,h,hevc?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264,
+                (__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&encoder);
+            if (created) {
+                spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
+                created = VTCompressionSessionCreate(NULL,w,h,hevc?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264,
+                    (__bridge CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&encoder);
+            }
+            if (created) return NULL;
             ctx.encoder = encoder;
             NSDictionary *props = @{
                 (__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
                 (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
                 (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:@(bitrate),
+                (__bridge NSString *)kVTCompressionPropertyKey_DataRateLimits:@[@((long long)(bitrate / 8 * 5 / 4)), @(1.0)],
                 (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:@(fps),
-                (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(fps*2)};
+                (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(fps*5)};
             if (VTSessionSetProperties(encoder,(__bridge CFDictionaryRef)props) || VTCompressionSessionPrepareToEncodeFrames(encoder)) return NULL;
             SCStreamConfiguration *cfg = [SCStreamConfiguration new];
             cfg.width=w; cfg.height=h; cfg.queueDepth=3; cfg.minimumFrameInterval=CMTimeMake(1,fps);
@@ -163,5 +172,17 @@ void ss_close(void *ptr) {
             [ctx.stream stopCaptureWithCompletionHandler:nil];
             ctx.stream=nil;
         }
+    }
+}
+int ss_set_bitrate(void *ptr,unsigned bitrate) {
+    @autoreleasepool {
+        if (@available(macOS 12.3,*)) {
+            SSVideo *ctx=(__bridge SSVideo *)ptr;
+            NSDictionary *props=@{
+                (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:@(bitrate),
+                (__bridge NSString *)kVTCompressionPropertyKey_DataRateLimits:@[@((long long)(bitrate / 8 * 5 / 4)), @(1.0)]};
+            return VTSessionSetProperties(ctx.encoder,(__bridge CFDictionaryRef)props);
+        }
+        return -1;
     }
 }

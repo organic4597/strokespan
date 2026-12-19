@@ -12,10 +12,14 @@ mod dxgi;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_overlay;
+#[cfg(windows)]
 pub use windows::{Capture, PenDevice, initialize, monitors};
+#[cfg(windows)]
+pub use windows_overlay::Overlay;
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{Capture, PenDevice, initialize, monitors};
 

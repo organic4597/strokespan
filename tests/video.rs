@@ -25,6 +25,10 @@ fn vid1_swift_vector_and_limits() {
     assert_eq!(select(&[Codec::Hevc], &[Codec::H264]), None);
     assert_eq!(
         select(&[Codec::Hevc, Codec::H264], &[Codec::H264, Codec::Hevc]),
+        Some(Codec::Hevc)
+    );
+    assert_eq!(
+        select(&[Codec::H264], &[Codec::H264, Codec::Hevc]),
         Some(Codec::H264)
     );
 }
@@ -52,4 +56,53 @@ fn hardware_profiles_limit_bitrate_and_even_dimensions() {
     assert_eq!(settings(1440, 2560, 1280), (720, 1280, 6_000_000));
     assert_eq!(settings(1365, 767, 1600), (1364, 766, 12_000_000));
     assert_eq!(settings(2560, 1440, 2560), (2560, 1440, 35_000_000));
+    assert_eq!(settings(1921, 1081, 2560), (1920, 1080, 20_000_000));
+    assert_eq!(settings(720, 1280, 2560), (720, 1280, 6_000_000));
+}
+
+#[test]
+fn hevc_candidates_keep_h264_fallback() {
+    use pencil_display::video::candidates;
+    assert_eq!(
+        candidates(&[Codec::H264, Codec::Hevc], &[Codec::H264, Codec::Hevc]),
+        vec![Codec::Hevc, Codec::H264]
+    );
+    assert_eq!(
+        candidates(&[Codec::H264], &[Codec::H264, Codec::Hevc]),
+        vec![Codec::H264]
+    );
+    assert_eq!(
+        candidates(&[Codec::Hevc], &[Codec::H264, Codec::Hevc]),
+        vec![Codec::Hevc]
+    );
+}
+
+#[test]
+fn congestion_reduces_bitrate_to_forty_percent() {
+    use pencil_display::video::congested_bitrate;
+    assert_eq!(congested_bitrate(20_000_000, 0), 20_000_000);
+    assert_eq!(congested_bitrate(20_000_000, 5), 17_000_000);
+    assert_eq!(congested_bitrate(20_000_000, 20), 8_000_000);
+    assert_eq!(congested_bitrate(20_000_000, 255), 8_000_000);
+}
+
+#[test]
+fn streamed_packet_owns_mixed_start_codes_across_polls() {
+    use pencil_display::video::Encoder;
+    struct Screen(Vec<u8>);
+    impl Encoder for Screen {
+        fn next(&mut self, _: bool) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(Some(std::mem::take(&mut self.0)))
+        }
+    }
+    let annex = [0, 0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0x80];
+    let mut screen = Screen(annex.to_vec());
+    let start = std::time::Instant::now();
+    let frame = screen
+        .next_packet(true, Codec::H264, 42, start)
+        .unwrap()
+        .unwrap();
+    assert!(screen.next_packet(false, Codec::H264, 43, start).is_err());
+    assert_eq!(&frame[..9], b"VID1\x07\x2a\0\0\0");
+    assert_eq!(&frame[17..], &annex);
 }

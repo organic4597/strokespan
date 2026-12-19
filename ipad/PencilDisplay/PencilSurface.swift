@@ -1,4 +1,5 @@
 import AVFoundation
+import PencilKit
 import SwiftUI
 import UIKit
 
@@ -7,7 +8,10 @@ struct PencilSurface: UIViewControllerRepresentable {
     let mode: InputMode
     let virtualPen: Bool
     let erasing: Bool
+    let writingMode: Bool
+    let connected: Bool
     let send: (PenSample) -> Void
+    let sendSnapshot: (OverlaySnapshot) -> Void
     let onCycleMode: () -> Void
 
     func makeUIViewController(context: Context) -> PencilSurfaceController {
@@ -17,10 +21,13 @@ struct PencilSurface: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: PencilSurfaceController, context: Context) {
         controller.pencilView.display(frame)
         controller.pencilView.send = send
+        controller.pencilView.sendSnapshot = sendSnapshot
         controller.pencilView.onCycleMode = onCycleMode
         controller.pencilView.virtualPen = virtualPen
         controller.pencilView.erasing = erasing
         controller.pencilView.mode = mode
+        controller.pencilView.connected = connected
+        controller.pencilView.writingMode = writingMode
     }
 }
 
@@ -38,34 +45,91 @@ final class PencilSurfaceController: UIViewController {
     }
 }
 
-final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
+final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecognizerDelegate, UIPencilInteractionDelegate, PKCanvasViewDelegate {
     private let imageView = UIImageView()
     private let video = AVSampleBufferDisplayLayer()
+    private let writingCanvas = PKCanvasView()
+    private let writingPicker = PKToolPicker()
+    private let pencilInteraction = UIPencilInteraction()
+    private var writingMirror = WritingMirror()
+    private var writingApplyingDrawing = false
+    private var writingDeferredSync = false
+    private var writingStrokeIDs: [WritingStrokeIdentity: UUID] = [:]
+    private var writingCache = StrokeSnapshotCache<WritingStroke>()
+    private var pencilMouse = PencilMouse()
+    private var holdTask: Task<Void, Never>?
+    private var desktopInputEnabled: Bool {
+        DesktopInput.enabled(writing: writingMode, connected: connected)
+    }
+    private var updateLink: AnyObject?
     private var current: UIImage?
+    private var videoFormat: CMVideoFormatDescription?
+    private var waitingForVideo = false
 
     func display(_ image: UIImage) {
         guard current !== image else { return }
+        let resized = current?.size != image.size
         current = image
+        if resized { updateWritingCanvasFrame() }
         if let buffer = image.ciImage?.pixelBuffer {
-            var format: CMVideoFormatDescription?
-            var sample: CMSampleBuffer?
-            var timing = CMSampleTimingInfo(duration: .invalid,
-                presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
-            if video.status == .failed || !video.isReadyForMoreMediaData { video.flush() }
-            if CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer,
-                formatDescriptionOut: &format) == noErr, let format,
-               CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer,
-                formatDescription: format, sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample {
-                imageView.image = nil
-                video.isHidden = false
-                video.enqueue(sample)
+            if video.status == .failed || video.requiresFlushToResumeDecoding {
+                stopWaitingForVideo()
+                video.flush()
+            }
+            guard !waitingForVideo else { return }
+            if !video.isReadyForMoreMediaData {
+                waitingForVideo = true
+                video.requestMediaDataWhenReady(on: .main) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.waitingForVideo, self.video.isReadyForMoreMediaData,
+                              let latest = self.current, let pixel = latest.ciImage?.pixelBuffer else { return }
+                        self.stopWaitingForVideo()
+                        self.enqueue(pixel, image: latest)
+                    }
+                }
                 return
             }
+            enqueue(buffer, image: image)
+        } else {
+            showStill(image)
         }
+    }
+
+    private func stopWaitingForVideo() {
+        guard waitingForVideo else { return }
+        waitingForVideo = false
+        video.stopRequestingMediaData()
+    }
+
+    private func enqueue(_ buffer: CVPixelBuffer, image: UIImage) {
+        if let format = videoFormat, !CMVideoFormatDescriptionMatchesImageBuffer(format, imageBuffer: buffer) {
+            videoFormat = nil
+        }
+        if videoFormat == nil {
+            guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer,
+                formatDescriptionOut: &videoFormat) == noErr else { showStill(image); return }
+        }
+        var sample: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(duration: .invalid,
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+        guard let videoFormat, CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer,
+            formatDescription: videoFormat, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
+            let sample else { showStill(image); return }
+        if video.isHidden {
+            imageView.image = nil
+            video.isHidden = false
+        }
+        video.enqueue(sample)
+    }
+
+    private func showStill(_ image: UIImage) {
+        stopWaitingForVideo()
         if !video.isHidden { video.flushAndRemoveImage(); video.isHidden = true }
         imageView.image = image
     }
+
     var send: ((PenSample) -> Void)?
+    var sendSnapshot: ((OverlaySnapshot) -> Void)?
     var onCycleMode: (() -> Void)?
 
     /// Palm rejection thresholds: ignore wide palm contacts (>28pt) and
@@ -74,6 +138,22 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     private let writingGuardSeconds: TimeInterval = 1.2
 
     var virtualPen = false
+    var connected = true {
+        didSet {
+            guard connected != oldValue, !connected else { return }
+            releasePencil()
+            releaseFingerDrag()
+        }
+    }
+    var writingMode = false {
+        didSet {
+            guard writingMode != oldValue else { return }
+            releasePencil()
+            releaseFingerDrag()
+            hidePointerNow()
+            updateWritingMode()
+        }
+    }
     var erasing = false
     var mode: InputMode = .smart {
         didSet {
@@ -147,6 +227,20 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         video.isHidden = true
         imageView.layer.addSublayer(video)
 
+        writingCanvas.isOpaque = false
+        writingCanvas.backgroundColor = .clear
+        writingCanvas.isScrollEnabled = false
+        writingCanvas.contentInsetAdjustmentBehavior = .never
+        writingCanvas.drawingPolicy = .pencilOnly
+        writingCanvas.overrideUserInterfaceStyle = .light
+        writingCanvas.delegate = self
+        writingCanvas.isHidden = true
+        writingCanvas.isUserInteractionEnabled = false
+        writingCanvas.accessibilityLabel = "Live writing canvas"
+        addSubview(writingCanvas)
+        writingPicker.overrideUserInterfaceStyle = .light
+        writingPicker.addObserver(writingCanvas)
+
         pointer.frame = CGRect(x: 0, y: 0, width: pointerDiameter, height: pointerDiameter)
         pointer.layer.cornerRadius = pointerDiameter / 2
         pointer.layer.borderWidth = 2
@@ -159,19 +253,25 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         let scribble = UIScribbleInteraction(delegate: self)
         addInteraction(scribble)
 
-        let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = self
         addInteraction(pencilInteraction)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
 
-        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
-        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
-        hover.cancelsTouchesInView = false
-        addGestureRecognizer(hover)
         addGestureRecognizer(scrollGesture)
         updateFingerRecognizers()
 
         isAccessibilityElement = true
         accessibilityLabel = "Desktop drawing display"
+    }
+
+    deinit {
+        if waitingForVideo { video.stopRequestingMediaData() }
+        NotificationCenter.default.removeObserver(self)
     }
 
     func scribbleInteraction(
@@ -181,17 +281,18 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     }
 
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        guard !writingMode else { return }
         onCycleMode?()
     }
 
     // MARK: - Palm Rejection (Radius + Writing Guard)
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard touch.type == .direct else { return false }
+        guard desktopInputEnabled, touch.type == .direct else { return false }
         if activePencil != nil { return false }
         let isTwoFingerScroll = (gestureRecognizer === scrollGesture)
         let now = ProcessInfo.processInfo.systemUptime
-        let guardWindow = isTwoFingerScroll ? 0.25 : writingGuardSeconds
+        let guardWindow = mode == .tap ? 0 : (isTwoFingerScroll ? 0.25 : writingGuardSeconds)
         if now - lastPencilActivity < guardWindow {
             return false
         }
@@ -221,16 +322,41 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
         }
         imageView.frame = bounds
         video.frame = imageView.bounds
+        updateWritingCanvasFrame()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if #available(iOS 18.0, *) {
+            if window != nil, updateLink == nil {
+                let link = UIUpdateLink(view: self)
+                link.wantsLowLatencyEventDispatch = true
+                link.isEnabled = true
+                updateLink = link
+            } else if window == nil {
+                (updateLink as? UIUpdateLink)?.isEnabled = false
+                updateLink = nil
+            }
+        }
+        if window != nil, writingMode {
+            activateWritingCanvas()
+        } else if window == nil {
+            releasePencil()
+            releaseFingerDrag()
+            writingPicker.setVisible(false, forFirstResponder: writingCanvas)
+            writingCanvas.resignFirstResponder()
+        }
     }
 
     // MARK: - Pen input
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard activePencil == nil, let touch = touches.first(where: { $0.type == .pencil })
-        else { return }
+        guard desktopInputEnabled, let touch = touches.first(where: { $0.type == .pencil }) else { return }
+        if activePencil != nil { releasePencil() }
         let region = imageRegion
         guard !region.isEmpty, region.contains(touch.location(in: self)) else { return }
         lastPencilActivity = ProcessInfo.processInfo.systemUptime
+        releaseFingerDrag()
         activePencil = touch
         publish(touch, phase: .down)
     }
@@ -254,24 +380,14 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = activePencil, touches.contains(touch) else { return }
+        guard activePencil != nil else { return }
         releasePencil()
-    }
-
-    @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
-        guard virtualPen, mode == .pen, activePencil == nil, !imageRegion.isEmpty else { return }
-        let point = gesture.location(in: self)
-        let inside = imageRegion.contains(point) && (gesture.state == .began || gesture.state == .changed)
-        send?(PenSample(phase: inside ? .move : .up,
-                        x: unit((point.x - imageRegion.minX) / imageRegion.width),
-                        y: unit((point.y - imageRegion.minY) / imageRegion.height),
-                        pressure: 0, tilt_x: 0, tilt_y: 0, click: .hover))
     }
 
     private func publish(_ touch: UITouch, phase: PenSample.Phase) {
         let location = touch.location(in: self)
         let region = imageRegion
-        guard !region.isEmpty else { return }
+        guard desktopInputEnabled, !region.isEmpty else { releasePencil(); return }
 
         if phase == .up {
             hidePointerNow()
@@ -301,11 +417,33 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
             tilt_y: isMouseOnly ? 0 : clampTilt(atan2(Double(direction.dy) * horizontal, vertical) * 180 / .pi),
             click: clickKind
         )
-        lastPoint = point
-        send?(point)
+        guard isMouseOnly else {
+            lastPoint = point
+            send?(point)
+            return
+        }
+        if phase == .down {
+            pencilMouse.begin(point)
+            holdTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: 300_000_000) }
+                catch { return }
+                guard !Task.isCancelled, let self, let down = self.pencilMouse.hold() else { return }
+                self.send?(down)
+            }
+        } else {
+            if phase == .up {
+                holdTask?.cancel()
+                holdTask = nil
+            }
+            let events = pencilMouse.update(point, width: Double(region.width), height: Double(region.height))
+            for event in events { send?(event) }
+        }
     }
 
     private func releasePencil() {
+        holdTask?.cancel()
+        holdTask = nil
+        if let up = pencilMouse.cancel() { send?(up) }
         if var point = lastPoint, activePencil != nil {
             point.phase = .up
             point.pressure = 0
@@ -344,12 +482,13 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     private func updateFingerRecognizers() {
         let mouseRecognizers: [UIGestureRecognizer] = [singleTap, doubleTap, dragGesture]
         for recognizer in mouseRecognizers {
-            if mode == .tap {
+            if mode == .tap, !writingMode {
                 addGestureRecognizer(recognizer)
             } else {
                 removeGestureRecognizer(recognizer)
             }
         }
+        scrollGesture.isEnabled = !writingMode
     }
 
     @objc private func handleSingleTap(_ gesture: UITapGestureRecognizer) {
@@ -361,7 +500,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     }
 
     @objc private func handleTwoFingerScroll(_ gesture: UIPanGestureRecognizer) {
-        guard activePencil == nil else { return }
+        guard desktopInputEnabled, activePencil == nil else { return }
         let region = imageRegion
         guard !region.isEmpty else { return }
         let location = gesture.location(in: self)
@@ -396,7 +535,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     }
 
     @objc private func handleFingerDrag(_ gesture: UIPanGestureRecognizer) {
-        guard activePencil == nil else { return }
+        guard desktopInputEnabled, mode == .tap, activePencil == nil else { return }
         let location = gesture.location(in: self)
         let region = imageRegion
         guard !region.isEmpty else { return }
@@ -451,7 +590,7 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
     private func click(_ button: PenSample.Click, at location: CGPoint) {
         let region = imageRegion
         guard !region.isEmpty, region.contains(location) else { return }
-        guard activePencil == nil else { return }
+        guard desktopInputEnabled, mode == .tap, activePencil == nil else { return }
 
         showPointer(at: location, autoHide: true)
 
@@ -466,6 +605,183 @@ final class PencilView: UIView, UIScribbleInteractionDelegate, UIGestureRecogniz
                 click: button
             )
         )
+    }
+
+    // MARK: - Live writing canvas
+
+    private func updateWritingMode() {
+        updateWritingCanvasFrame()
+        updateFingerRecognizers()
+        pencilInteraction.isEnabled = !writingMode
+        if writingMode {
+            writingApplyingDrawing = true
+            writingCanvas.drawing = PKDrawing()
+            writingApplyingDrawing = false
+            writingMirror.reset()
+            writingStrokeIDs.removeAll()
+            writingCache.removeAll()
+            writingDeferredSync = false
+            writingCanvas.isHidden = false
+            writingCanvas.isUserInteractionEnabled = true
+            if window != nil {
+                activateWritingCanvas()
+            }
+        } else {
+            writingPicker.setVisible(false, forFirstResponder: writingCanvas)
+            writingCanvas.resignFirstResponder()
+            writingCanvas.isUserInteractionEnabled = false
+            writingCanvas.isHidden = true
+            writingApplyingDrawing = true
+            writingCanvas.drawing = PKDrawing()
+            writingApplyingDrawing = false
+            writingMirror.reset()
+            writingStrokeIDs.removeAll()
+            writingCache.removeAll()
+            writingDeferredSync = false
+        }
+    }
+
+    private func updateWritingCanvasFrame() {
+        let region = imageRegion
+        guard !region.isEmpty, writingCanvas.frame != region else { return }
+        writingCanvas.frame = region
+        writingCanvas.contentSize = region.size
+    }
+
+    private func activateWritingCanvas() {
+        guard writingMode, window != nil else { return }
+        updateWritingCanvasFrame()
+        writingCanvas.isHidden = false
+        writingCanvas.isUserInteractionEnabled = true
+        writingPicker.setVisible(true, forFirstResponder: writingCanvas)
+        writingCanvas.becomeFirstResponder()
+    }
+
+    @objc private func handleAppDidBecomeActive() {
+        guard writingMode else { return }
+        activateWritingCanvas()
+    }
+
+    private func currentWritingStrokes() -> [WritingStroke] {
+        let canvasWidth = max(Double(writingCanvas.bounds.width), 1)
+        let raw = writingCanvas.drawing.strokes
+        let keys = raw.map { stroke in
+            (
+                id: WritingStrokeIdentity(
+                    creationDate: stroke.path.creationDate,
+                    randomSeed: stroke.randomSeed
+                ),
+                signature: stroke.path.count
+            )
+        }
+        return writingCache.values(keys: keys) { index in
+            let stroke = raw[index]
+            let samples = Array(stroke.path.interpolatedPoints(by: .distance(2)))
+            let points = samples.map { point -> AnnotationMirrorPoint in
+                let location = point.location.applying(stroke.transform)
+                return AnnotationMirrorPoint(
+                    x: Double(location.x),
+                    y: Double(location.y),
+                    force: Double(point.force)
+                )
+            }
+            let maxWidth = samples.map { Double($0.size.width) }.max() ?? 4
+            let style = writingStyle(for: stroke, maxWidth: maxWidth, canvasWidth: canvasWidth)
+            return WritingStroke(id: writingStrokeID(stroke), style: style, points: points)
+        }
+    }
+
+    private func writingStyle(
+        for stroke: PKStroke,
+        maxWidth: Double,
+        canvasWidth: Double
+    ) -> PenSample.InkStyle {
+        let color = stroke.ink.color.resolvedColor(with: traitCollection)
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 1
+        if !color.getRed(&red, green: &green, blue: &blue, alpha: &alpha) {
+            red = 0
+            green = 0
+            blue = 0
+        }
+        func byte(_ value: CGFloat) -> UInt32 {
+            UInt32(max(0, min(255, (value * 255).rounded())))
+        }
+        let rgb = (byte(red) << 16) | (byte(green) << 8) | byte(blue)
+        let inkType = stroke.ink.inkType
+        let tool: PenSample.InkTool
+        if inkType == .marker {
+            tool = .marker
+        } else if inkType == .pencil {
+            tool = .pencil
+        } else {
+            tool = .pen
+        }
+        let width = max(0.001, min(0.25, maxWidth / canvasWidth))
+        let opacity = tool == .marker ? 0.45 : Double(alpha)
+        return PenSample.InkStyle(color: rgb, width: width, opacity: opacity, tool: tool)
+    }
+
+    private func writingStrokeID(_ stroke: PKStroke) -> UUID {
+        let key = WritingStrokeIdentity(
+            creationDate: stroke.path.creationDate,
+            randomSeed: stroke.randomSeed
+        )
+        if let id = writingStrokeIDs[key] { return id }
+        let id = UUID()
+        writingStrokeIDs[key] = id
+        return id
+    }
+
+    private func sendWritingSamples(_ samples: [PenSample]) {
+        for sample in samples { send?(sample) }
+    }
+
+    func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+        guard writingMode else { return }
+        writingDeferredSync = !(canvasView.tool is PKInkingTool)
+    }
+
+    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+        guard writingMode, !writingApplyingDrawing, !writingDeferredSync else { return }
+        let width = Double(canvasView.bounds.width)
+        let height = Double(canvasView.bounds.height)
+        guard width > 0, height > 0 else { return }
+        switch writingMirror.update(
+            strokes: currentWritingStrokes(),
+            canvasWidth: width,
+            canvasHeight: height
+        ) {
+        case .samples(let samples):
+            sendWritingSamples(samples)
+        case .snapshot(let snapshot):
+            sendSnapshot?(snapshot)
+        }
+    }
+
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        guard writingMode, !writingApplyingDrawing else { return }
+        let width = Double(canvasView.bounds.width)
+        let height = Double(canvasView.bounds.height)
+        guard width > 0, height > 0 else { return }
+        if writingDeferredSync {
+            writingDeferredSync = false
+            // Eraser, lasso and undo can change any stroke; refresh them once.
+            writingCache.removeAll()
+            sendSnapshot?(
+                writingMirror.rebuild(
+                    strokes: currentWritingStrokes(),
+                    canvasWidth: width,
+                    canvasHeight: height
+                )
+            )
+        } else {
+            sendWritingSamples(
+                writingMirror.finish(canvasWidth: width, canvasHeight: height)
+            )
+        }
     }
 
     // MARK: - Geometry

@@ -289,6 +289,7 @@ impl UsbPanel {
 struct StrokeSpanApp {
     active_tab: NavTab,
     dark_mode: bool,
+    lang_en: bool,
     settings_open: bool,
     confirm_usb_switch: bool,
     switch_action: Option<UsbConnectAction>,
@@ -417,6 +418,7 @@ impl StrokeSpanApp {
             usb,
             active_tab: NavTab::Usb,
             dark_mode: false,
+            lang_en: false,
             settings_open: false,
             confirm_usb_switch: false,
             switch_action: None,
@@ -1399,20 +1401,40 @@ impl StrokeSpanApp {
     }
 }
 
-fn phase_label_and_color(phase: &HostPhase) -> (&str, egui::Color32) {
+fn phase_label_and_color(phase: &HostPhase, en: bool) -> (&'static str, egui::Color32) {
     match phase {
-        HostPhase::Stopped => ("중지됨", egui::Color32::from_rgb(110, 118, 129)),
-        HostPhase::Preparing => ("준비 중", egui::Color32::from_rgb(59, 130, 246)),
-        HostPhase::PendingApproval { .. } => ("승인 대기", egui::Color32::from_rgb(217, 119, 6)),
-        HostPhase::WaitingForIpad => ("iPad 연결 대기", egui::Color32::from_rgb(16, 185, 129)),
-        HostPhase::Connected { .. } => ("연결됨", egui::Color32::from_rgb(34, 197, 94)),
-        HostPhase::RetryingNetwork { .. } => {
-            ("네트워크 재시도", egui::Color32::from_rgb(234, 179, 8))
-        }
-        HostPhase::ReauthRequired { .. } => {
-            ("다시 로그인 필요", egui::Color32::from_rgb(239, 68, 68))
-        }
-        HostPhase::Error { .. } => ("오류", egui::Color32::from_rgb(220, 38, 38)),
+        HostPhase::Stopped => (
+            tr(en, "중지됨", "Stopped"),
+            egui::Color32::from_rgb(110, 118, 129),
+        ),
+        HostPhase::Preparing => (
+            tr(en, "준비 중", "Preparing"),
+            egui::Color32::from_rgb(59, 130, 246),
+        ),
+        HostPhase::PendingApproval { .. } => (
+            tr(en, "승인 대기", "Awaiting approval"),
+            egui::Color32::from_rgb(217, 119, 6),
+        ),
+        HostPhase::WaitingForIpad => (
+            tr(en, "iPad 연결 대기", "Waiting for iPad"),
+            egui::Color32::from_rgb(16, 185, 129),
+        ),
+        HostPhase::Connected { .. } => (
+            tr(en, "연결됨", "Connected"),
+            egui::Color32::from_rgb(34, 197, 94),
+        ),
+        HostPhase::RetryingNetwork { .. } => (
+            tr(en, "네트워크 재시도", "Retrying network"),
+            egui::Color32::from_rgb(234, 179, 8),
+        ),
+        HostPhase::ReauthRequired { .. } => (
+            tr(en, "다시 로그인 필요", "Sign-in required"),
+            egui::Color32::from_rgb(239, 68, 68),
+        ),
+        HostPhase::Error { .. } => (
+            tr(en, "오류", "Error"),
+            egui::Color32::from_rgb(220, 38, 38),
+        ),
     }
 }
 
@@ -1440,31 +1462,31 @@ struct Palette {
 impl Palette {
     const fn light() -> Self {
         Self {
-            canvas: Color32::from_rgb(246, 245, 242), // #F6F5F2 warm studio paper
-            sidebar: Color32::from_rgb(238, 235, 229), // #EEEBE5 tactile rail
-            surface: Color32::from_rgb(255, 255, 255), // #FFFFFF crisp card
-            inset: Color32::from_rgb(243, 241, 236),  // #F3F1EC recessed field
-            line: Color32::from_rgb(224, 220, 212),   // #E0DCD4 1px hairline
-            ink: Color32::from_rgb(24, 24, 27),       // #18181B crisp ink
-            muted: Color32::from_rgb(107, 106, 102),  // #6B6A66 calm secondary
-            accent: Color32::from_rgb(37, 99, 235),   // #2563EB single brand accent
-            selected_bg: Color32::from_rgb(232, 238, 252), // subtle selection wash
-            warn: Color32::from_rgb(217, 119, 6),     // #D97706 amber
+            canvas: Color32::from_rgb(247, 247, 248),      // #F7F7F8
+            sidebar: Color32::from_rgb(235, 235, 239),     // #EBEBEF
+            surface: Color32::from_rgb(255, 255, 255),     // #FFFFFF
+            inset: Color32::from_rgb(242, 242, 245),       // #F2F2F5
+            line: Color32::from_rgb(220, 220, 224),        // #DCDCE0
+            ink: Color32::from_rgb(17, 17, 20),            // #111114
+            muted: Color32::from_rgb(98, 98, 107),         // #62626B
+            accent: Color32::from_rgb(29, 78, 216),        // #1D4ED8
+            selected_bg: Color32::from_rgb(232, 238, 252), // #E8EEFC
+            warn: Color32::from_rgb(217, 119, 6),          // #D97706
         }
     }
 
     const fn dark() -> Self {
         Self {
-            canvas: Color32::from_rgb(22, 22, 24), // #161618 neutral graphite
-            sidebar: Color32::from_rgb(18, 18, 20), // #121214 deep rail
-            surface: Color32::from_rgb(30, 30, 34), // #1E1E22 card surface
-            inset: Color32::from_rgb(24, 24, 27),  // #18181B recessed field
-            line: Color32::from_rgb(46, 46, 52),   // #2E2E34 1px hairline
-            ink: Color32::from_rgb(244, 244, 245), // #F4F4F5 off-white
-            muted: Color32::from_rgb(158, 158, 168), // #9E9EA8 secondary
-            accent: Color32::from_rgb(59, 130, 246), // #3B82F6 single brand accent
-            selected_bg: Color32::from_rgb(37, 42, 54), // subtle selection wash
-            warn: Color32::from_rgb(245, 158, 11), // #F59E0B amber
+            canvas: Color32::from_rgb(17, 17, 19),      // #111113
+            sidebar: Color32::from_rgb(20, 20, 23),     // #141417
+            surface: Color32::from_rgb(24, 24, 27),     // #18181B
+            inset: Color32::from_rgb(31, 31, 35),       // #1F1F23
+            line: Color32::from_rgb(39, 39, 42),        // #27272A
+            ink: Color32::from_rgb(250, 250, 250),      // #FAFAFA
+            muted: Color32::from_rgb(161, 161, 170),    // #A1A1AA
+            accent: Color32::from_rgb(59, 130, 246),    // #3B82F6
+            selected_bg: Color32::from_rgb(30, 41, 59), // #1E293B
+            warn: Color32::from_rgb(245, 158, 11),      // #F59E0B
         }
     }
 }
@@ -1474,6 +1496,10 @@ const MUTED: Color32 = Color32::from_rgb(107, 106, 102);
 const BLUE: Color32 = Color32::from_rgb(37, 99, 235);
 const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 const WARN: Color32 = Color32::from_rgb(217, 119, 6);
+
+fn tr<'a>(en: bool, ko: &'a str, en_text: &'a str) -> &'a str {
+    if en { en_text } else { ko }
+}
 
 fn short_device(serial: &str) -> String {
     let tail = serial
@@ -1676,22 +1702,35 @@ impl eframe::App for StrokeSpanApp {
                     });
                     ui.image((logo.id(), vec2(28.0, 28.0)));
                     ui.label(RichText::new("StrokeSpan").size(18.0).strong().color(p.ink));
-                    ui.label(RichText::new("v0.3").size(12.0).color(p.muted));
+                    ui.label(
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("종료").clicked() {
                             self.shutdown_and_quit(&ctx);
                         }
-                        if self.tray.is_some() && ui.button("트레이").clicked() {
+                        if self.tray.is_some()
+                            && ui
+                                .button(if self.lang_en { "Tray" } else { "트레이" })
+                                .clicked()
+                        {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                         }
-                        let theme_btn = if self.dark_mode {
-                            "라이트"
-                        } else {
-                            "다크"
+                        let theme_btn = match (self.lang_en, self.dark_mode) {
+                            (true, true) => "Light",
+                            (true, false) => "Dark",
+                            (false, true) => "라이트",
+                            (false, false) => "다크",
                         };
                         if ui.button(theme_btn).clicked() {
                             self.dark_mode = !self.dark_mode;
                             apply_theme(&ctx, self.dark_mode);
+                        }
+                        let lang_btn = if self.lang_en { "한국어" } else { "EN" };
+                        if ui.button(lang_btn).clicked() {
+                            self.lang_en = !self.lang_en;
                         }
                     });
                 });
@@ -1710,23 +1749,29 @@ impl eframe::App for StrokeSpanApp {
                         let tabs = [
                             (
                                 NavTab::Usb,
-                                if usb_live {
-                                    "● USB 유선"
-                                } else {
-                                    "USB 유선"
+                                match (self.lang_en, usb_live) {
+                                    (true, true) => "● USB",
+                                    (true, false) => "USB",
+                                    (false, true) => "● USB 유선",
+                                    (false, false) => "USB 유선",
                                 },
                                 true,
                             ),
                             (
                                 NavTab::Wireless,
-                                if wifi_live {
-                                    "● 무선 (Wi-Fi)"
-                                } else {
-                                    "무선 (Wi-Fi)"
+                                match (self.lang_en, wifi_live) {
+                                    (true, true) => "● Wi-Fi",
+                                    (true, false) => "Wi-Fi",
+                                    (false, true) => "● 무선 (Wi-Fi)",
+                                    (false, false) => "무선 (Wi-Fi)",
                                 },
                                 true,
                             ),
-                            (NavTab::Settings, "설정", self.usb.worker.is_none()),
+                            (
+                                NavTab::Settings,
+                                if self.lang_en { "Settings" } else { "설정" },
+                                self.usb.worker.is_none(),
+                            ),
                         ];
                         ui.columns(3, |cols| {
                             for (idx, (tab, label, enabled)) in tabs.into_iter().enumerate() {
@@ -1769,7 +1814,9 @@ impl eframe::App for StrokeSpanApp {
                     .id_salt(self.active_tab as u8)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if let Some(err) = &self.error_notice {
+                        let mut clear_error = false;
+                        let mut clear_notice = false;
+                        if let Some(err) = self.error_notice.clone() {
                             egui::Frame::NONE
                                 .fill(p.inset)
                                 .stroke(Stroke::new(1.0, p.warn))
@@ -1777,12 +1824,52 @@ impl eframe::App for StrokeSpanApp {
                                 .inner_margin(10)
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    ui.colored_label(p.warn, err);
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(p.warn, err);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(tr(self.lang_en, "닫기", "Close"))
+                                                    .clicked()
+                                                {
+                                                    clear_error = true;
+                                                }
+                                            },
+                                        );
+                                    });
                                 });
                             ui.add_space(10.0);
-                        } else if let Some(notice) = &self.status_notice {
-                            ui.label(RichText::new(notice).size(12.5).color(p.muted));
-                            ui.add_space(6.0);
+                        } else if let Some(notice) = self.status_notice.clone() {
+                            egui::Frame::NONE
+                                .fill(p.inset)
+                                .stroke(Stroke::new(1.0, p.line))
+                                .corner_radius(8)
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(notice).size(12.5).color(p.muted));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(tr(self.lang_en, "닫기", "Close"))
+                                                    .clicked()
+                                                {
+                                                    clear_notice = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(14.0);
+                        }
+                        if clear_error {
+                            self.error_notice = None;
+                        }
+                        if clear_notice {
+                            self.status_notice = None;
                         }
 
                         match self.active_tab {
@@ -1792,7 +1879,7 @@ impl eframe::App for StrokeSpanApp {
                             NavTab::Wireless => {
                                 card_with(p).show(ui, |ui| self.network(ui));
                                 if self.usb.worker.is_none() {
-                                    ui.add_space(12.0);
+                                    ui.add_space(16.0);
                                     self.account(ui);
                                 }
                             }
@@ -1816,8 +1903,13 @@ impl StrokeSpanApp {
 
     fn network(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        let (label, color) = phase_label_and_color(&self.snapshot.phase);
-        section_title(ui, "무선 연결", label, color);
+        let (label, color) = phase_label_and_color(&self.snapshot.phase, self.lang_en);
+        section_title(
+            ui,
+            tr(self.lang_en, "무선 연결", "Wi-Fi Connection"),
+            label,
+            color,
+        );
         let address = display_address(
             self.running
                 .as_ref()
@@ -1839,14 +1931,17 @@ impl StrokeSpanApp {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.weak(match address.source {
-                            AddressSource::Live => "내부 IPv4 · 사용 중",
-                            AddressSource::Configured => "내부 IPv4 · 설정값",
-                            AddressSource::Detected => "내부 IPv4 · 자동 감지",
-                            AddressSource::Checking => "내부 IPv4 · 확인 중",
-                            AddressSource::Unavailable => "내부 IPv4 · 미설정",
+                            AddressSource::Live => tr(self.lang_en, "내부 IPv4 · 사용 중", "Local IPv4 · Active"),
+                            AddressSource::Configured => tr(self.lang_en, "내부 IPv4 · 설정값", "Local IPv4 · Configured"),
+                            AddressSource::Detected => tr(self.lang_en, "내부 IPv4 · 자동 감지", "Local IPv4 · Detected"),
+                            AddressSource::Checking => tr(self.lang_en, "내부 IPv4 · 확인 중", "Local IPv4 · Checking"),
+                            AddressSource::Unavailable => tr(self.lang_en, "내부 IPv4 · 미설정", "Local IPv4 · Unset"),
                         });
                         ui.label(
-                            RichText::new(ip.map_or_else(|| "미설정".into(), |a| a.to_string()))
+                            RichText::new(ip.map_or_else(
+                                || tr(self.lang_en, "미설정", "Unset").into(),
+                                |a| a.to_string(),
+                            ))
                                 .monospace()
                                 .size(17.0),
                         );
@@ -1854,18 +1949,38 @@ impl StrokeSpanApp {
                     ui.add_space(12.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.weak("TCP 포트");
+                        ui.weak(tr(self.lang_en, "TCP 포트", "TCP Port"));
                         ui.label(RichText::new(port.to_string()).monospace().size(17.0));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(ip.is_some(), egui::Button::new("주소 복사"))
-                            .on_hover_text("IPv4:포트 복사")
+                            .add_enabled(
+                                ip.is_some(),
+                                egui::Button::new(tr(self.lang_en, "주소 복사", "Copy Address")),
+                            )
+                            .on_hover_text(tr(self.lang_en, "IPv4:포트 복사", "Copy IPv4:Port"))
                             .clicked()
                             && let Some(ip) = ip
                         {
                             ui.ctx().copy_text(format!("{ip}:{port}"));
                             self.status_notice = Some(format!("{ip}:{port} 복사 완료"));
+                        }
+                        if ui
+                            .button(tr(self.lang_en, "방화벽 허용 복사", "Copy Firewall Cmd"))
+                            .on_hover_text(tr(
+                                self.lang_en,
+                                "관리자 PowerShell용 인바운드 허용 명령 복사",
+                                "Copy elevated PowerShell rule command",
+                            ))
+                            .clicked()
+                        {
+                            let cmd = format!(
+                                "New-NetFirewallRule -DisplayName \"StrokeSpan TCP {port}\" -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -Profile Any"
+                            );
+                            ui.ctx().copy_text(cmd);
+                            self.status_notice = Some(format!(
+                                "관리자 PowerShell 방화벽 명령(TCP {port})을 복사했습니다."
+                            ));
                         }
                     });
                 });
@@ -1942,7 +2057,7 @@ impl StrokeSpanApp {
                     self.renew_approval_code();
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(16.0);
         }
 
         // Setup / Login or Device Selection
@@ -2061,7 +2176,7 @@ impl StrokeSpanApp {
                                     }
                                 }
                             });
-                ui.add_space(8.0);
+                ui.add_space(16.0);
             }
             SetupView::SelectDevice(session) => {
                 card_with(self.palette())
@@ -2102,7 +2217,7 @@ impl StrokeSpanApp {
                                     }
                                 });
                             });
-                ui.add_space(8.0);
+                ui.add_space(16.0);
             }
             SetupView::None => {}
         }
@@ -2354,7 +2469,7 @@ impl StrokeSpanApp {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(16.0);
 
         if matches!(self.setup, SetupView::None) {
             card_with(self.palette()).show(ui, |ui| {
@@ -2406,7 +2521,7 @@ pub fn run() -> Result<()> {
 
     let app = StrokeSpanApp::new(rt, single_instance)?;
     eframe::run_native(
-        "StrokeSpan Host v0.4",
+        concat!("StrokeSpan Host v", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx, false);
