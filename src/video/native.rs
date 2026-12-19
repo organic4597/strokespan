@@ -129,7 +129,7 @@ pub(crate) fn open_selected(
     let (width, height) = display.size();
     let (w, h, bitrate) = settings(width as u32, height as u32, edge);
     ensure!(w >= 16 && h >= 16, "unsupported video dimensions");
-    let fps = interval.as_secs_f64().recip().round().clamp(1., 60.) as u32;
+    let fps = interval.as_secs_f64().recip().round().clamp(1., 120.) as u32;
     let ctx = unsafe {
         ss_open(
             #[cfg(target_os = "macos")]

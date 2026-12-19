@@ -1,5 +1,14 @@
 # 변경 기록
 
+## v0.7.2 · iPad 0.7.2 (46) · Phase 1 성능 최적화 및 KO/EN 상태 레이블 마무리
+
+- **하드웨어 인코더 상한 해제 (`src/video/native.rs`)**: `60fps` 상한을 `120fps`로 확장했습니다.
+- **Windows MF 페이싱/Flush 최적화 (`src/video/windows_mf.cpp`)**:
+  - 드리프트 없는 고정 프레임 그리드(`next += period`)로 변경하고, 1프레임 이상 밀린 경우에만 재정렬합니다.
+  - 매 프레임 동기 `context->Flush()`를 기본 비활성화하고 `STROKESPAN_MF_FLUSH=1` 롤백 스위치를 추가했습니다(시작 로그 `flush=0/1`).
+- **macOS VideoToolbox 버스트 제한 (`src/video/macos_vt.m`)**: `kVTCompressionPropertyKey_DataRateLimits`로 1초 피크 전송량을 목표 비트레이트의 125%(bytes/sec) 이내로 제한했습니다.
+- **Windows GUI (`src/gui.rs`)**: 연결 상태 배지(`중지됨` / `준비 중` / `승인 대기` / `iPad 연결 대기` / `연결됨` / `오류` 등)의 `한국어 / English` 전환을 완료했습니다.
+
 ## v0.7.1 · iPad 0.7.1 (45) · iPad 썸네일 PC 카드, 접이식 아이콘 레일, 센터 디자인 통일
 
 - **iPad (`ipad/PencilDisplay/PencilDisplayApp.swift`)**:

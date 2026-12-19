@@ -87,6 +87,7 @@ struct Encoder {
     bool pending_idr = false;
     bool low_latency_ok = false;
     bool cbr_ok = false;
+    bool flush_each_frame = false;
     UINT64 index = 0;
     Clock::time_point start = Clock::now(), next = start;
     // A tracked sample may return to the transform's pool on its last Release.
@@ -328,11 +329,13 @@ struct Encoder {
         check("GetOutputStreamInfo", mft->GetOutputStreamInfo(0, &output));
         check("NotifyBeginStreaming", mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
         check("NotifyStartOfStream", mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+        wchar_t flush_env[4] = L"";
+        flush_each_frame = GetEnvironmentVariableW(L"STROKESPAN_MF_FLUSH", flush_env, 4) == 1 && flush_env[0] == L'1';
         start = next = Clock::now();
 
-        fprintf(stderr, "[video/mf] opened %s %ux%u -> %ux%u@%ufps %ubps adapter=\"%ls\" (0x%04x) mft=\"%ls\" low_latency=%d cbr=%d\n",
+        fprintf(stderr, "[video/mf] opened %s %ux%u -> %ux%u@%ufps %ubps adapter=\"%ls\" (0x%04x) mft=\"%ls\" low_latency=%d cbr=%d flush=%d\n",
             hevc ? "hevc" : "h264", src_w, src_h, w, h, fps, bitrate,
-            adapter_name, adapter_vendor, mft_name, low_latency_ok ? 1 : 0, cbr_ok ? 1 : 0);
+            adapter_name, adapter_vendor, mft_name, low_latency_ok ? 1 : 0, cbr_ok ? 1 : 0, flush_each_frame ? 1 : 0);
         fflush(stderr);
     }
 
@@ -343,7 +346,7 @@ struct Encoder {
         stream.Enable = TRUE;
         stream.pInputSurface = in_view.Get();
         check("VideoProcessorBlt", video->VideoProcessorBlt(processor.Get(), out_views[current_slot].Get(), 0, 1, &stream));
-        context->Flush();
+        if (flush_each_frame) context->Flush();
     }
 
     bool capture(bool force) {
@@ -421,7 +424,11 @@ struct Encoder {
         check("ProcessInput", mft->ProcessInput(0, sample.Get(), 0));
         need--;
         index++;
-        next = now + std::chrono::microseconds(1000000 / fps);
+        auto period = std::chrono::microseconds(1000000 / fps);
+        next += period;
+        if (next + period < now) {
+            next = now + period;
+        }
     }
 
     int read(const BYTE **out) {

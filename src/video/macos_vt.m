@@ -114,6 +114,7 @@ void *ss_open(unsigned screen, int x,int y,unsigned w,unsigned h,unsigned fps,un
                 (__bridge NSString *)kVTCompressionPropertyKey_RealTime:@YES,
                 (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering:@NO,
                 (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:@(bitrate),
+                (__bridge NSString *)kVTCompressionPropertyKey_DataRateLimits:@[@((long long)(bitrate / 8 * 5 / 4)), @(1.0)],
                 (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate:@(fps),
                 (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(fps*5)};
             if (VTSessionSetProperties(encoder,(__bridge CFDictionaryRef)props) || VTCompressionSessionPrepareToEncodeFrames(encoder)) return NULL;
@@ -177,7 +178,9 @@ int ss_set_bitrate(void *ptr,unsigned bitrate) {
     @autoreleasepool {
         if (@available(macOS 12.3,*)) {
             SSVideo *ctx=(__bridge SSVideo *)ptr;
-            NSDictionary *props=@{(__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:@(bitrate)};
+            NSDictionary *props=@{
+                (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate:@(bitrate),
+                (__bridge NSString *)kVTCompressionPropertyKey_DataRateLimits:@[@((long long)(bitrate / 8 * 5 / 4)), @(1.0)]};
             return VTSessionSetProperties(ctx.encoder,(__bridge CFDictionaryRef)props);
         }
         return -1;

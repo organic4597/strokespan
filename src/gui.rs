@@ -1401,20 +1401,40 @@ impl StrokeSpanApp {
     }
 }
 
-fn phase_label_and_color(phase: &HostPhase) -> (&str, egui::Color32) {
+fn phase_label_and_color(phase: &HostPhase, en: bool) -> (&'static str, egui::Color32) {
     match phase {
-        HostPhase::Stopped => ("중지됨", egui::Color32::from_rgb(110, 118, 129)),
-        HostPhase::Preparing => ("준비 중", egui::Color32::from_rgb(59, 130, 246)),
-        HostPhase::PendingApproval { .. } => ("승인 대기", egui::Color32::from_rgb(217, 119, 6)),
-        HostPhase::WaitingForIpad => ("iPad 연결 대기", egui::Color32::from_rgb(16, 185, 129)),
-        HostPhase::Connected { .. } => ("연결됨", egui::Color32::from_rgb(34, 197, 94)),
-        HostPhase::RetryingNetwork { .. } => {
-            ("네트워크 재시도", egui::Color32::from_rgb(234, 179, 8))
-        }
-        HostPhase::ReauthRequired { .. } => {
-            ("다시 로그인 필요", egui::Color32::from_rgb(239, 68, 68))
-        }
-        HostPhase::Error { .. } => ("오류", egui::Color32::from_rgb(220, 38, 38)),
+        HostPhase::Stopped => (
+            tr(en, "중지됨", "Stopped"),
+            egui::Color32::from_rgb(110, 118, 129),
+        ),
+        HostPhase::Preparing => (
+            tr(en, "준비 중", "Preparing"),
+            egui::Color32::from_rgb(59, 130, 246),
+        ),
+        HostPhase::PendingApproval { .. } => (
+            tr(en, "승인 대기", "Awaiting approval"),
+            egui::Color32::from_rgb(217, 119, 6),
+        ),
+        HostPhase::WaitingForIpad => (
+            tr(en, "iPad 연결 대기", "Waiting for iPad"),
+            egui::Color32::from_rgb(16, 185, 129),
+        ),
+        HostPhase::Connected { .. } => (
+            tr(en, "연결됨", "Connected"),
+            egui::Color32::from_rgb(34, 197, 94),
+        ),
+        HostPhase::RetryingNetwork { .. } => (
+            tr(en, "네트워크 재시도", "Retrying network"),
+            egui::Color32::from_rgb(234, 179, 8),
+        ),
+        HostPhase::ReauthRequired { .. } => (
+            tr(en, "다시 로그인 필요", "Sign-in required"),
+            egui::Color32::from_rgb(239, 68, 68),
+        ),
+        HostPhase::Error { .. } => (
+            tr(en, "오류", "Error"),
+            egui::Color32::from_rgb(220, 38, 38),
+        ),
     }
 }
 
@@ -1883,7 +1903,7 @@ impl StrokeSpanApp {
 
     fn network(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        let (label, color) = phase_label_and_color(&self.snapshot.phase);
+        let (label, color) = phase_label_and_color(&self.snapshot.phase, self.lang_en);
         section_title(
             ui,
             tr(self.lang_en, "무선 연결", "Wi-Fi Connection"),
