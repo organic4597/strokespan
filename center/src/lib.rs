@@ -33,7 +33,6 @@ use serde::{Deserialize, Serialize};
 const LOG_RETENTION_SECS: u64 = 3 * 24 * 60 * 60;
 const LOG_LIMIT_PER_ACCOUNT: usize = 1000;
 const SLOW_REQUEST_MS: u64 = 3000;
-const REQUEST_TIMEOUT_SECS: u64 = 20;
 
 pub struct Center {
     db: Mutex<Connection>,
@@ -228,6 +227,7 @@ impl Center {
                 detail TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS account_logs_owner_at ON account_logs(owner, at DESC);
+            CREATE INDEX IF NOT EXISTS account_logs_at ON account_logs(at);
             DELETE FROM refresh_grace WHERE hash NOT IN (SELECT hash FROM refresh);")?;
         prune_logs(&db, unix_time())?;
         Ok(Arc::new(Self {
@@ -382,9 +382,11 @@ impl Center {
         let token = bearer(headers)?;
         let db = self.db.lock().ok()?;
         let hash = hash(token);
-        db.query_row("SELECT owner FROM logins WHERE hash=?1", [&hash], |r| {
-            r.get(0)
-        })
+        db.query_row(
+            "SELECT owner FROM logins WHERE hash=?1 AND expires>?2",
+            params![&hash, unix_time()],
+            |r| r.get(0),
+        )
         .optional()
         .ok()
         .flatten()
@@ -1045,8 +1047,24 @@ fn route_label(path: &str) -> &'static str {
     }
 }
 
-/// Records failed, slow, and timed-out requests. Only fixed route labels and
-/// short status descriptions are stored; credentials and payloads are dropped.
+/// Records failed and slow requests without changing their timing or status.
+/// Only fixed route labels and short status descriptions are stored.
+async fn record_log(
+    center: Arc<Center>,
+    owner: String,
+    kind: &'static str,
+    method: &str,
+    route: &'static str,
+    status: StatusCode,
+    detail: &'static str,
+) {
+    let method = method.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        center.log_event(&owner, kind, &method, route, status, detail);
+    })
+    .await;
+}
+
 async fn observe_request(
     State(center): State<Arc<Center>>,
     request: Request,
@@ -1054,26 +1072,20 @@ async fn observe_request(
 ) -> Response {
     let method = request.method().as_str().to_owned();
     let route = route_label(request.uri().path());
-    let owner = center.owner_from_headers(request.headers());
-    let started = Instant::now();
-    let timed_out = tokio::time::timeout(
-        std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
-        next.run(request),
-    )
-    .await;
-    let (response, timed_out) = match timed_out {
-        Ok(response) => (response, false),
-        Err(_) => (
-            (StatusCode::REQUEST_TIMEOUT, "Request timed out.").into_response(),
-            true,
-        ),
+    let headers = request.headers().clone();
+    let owner = {
+        let center = Arc::clone(&center);
+        tokio::task::spawn_blocking(move || center.owner_from_headers(&headers))
+            .await
+            .ok()
+            .flatten()
     };
+    let started = Instant::now();
+    let response = next.run(request).await;
     let elapsed = started.elapsed().as_millis() as u64;
     if let Some(owner) = owner {
         let status = response.status();
-        let (kind, detail) = if timed_out {
-            ("timeout", "request timed out")
-        } else if status == StatusCode::TOO_MANY_REQUESTS {
+        let (kind, detail) = if status == StatusCode::TOO_MANY_REQUESTS {
             ("rate_limited", "rate limit exceeded")
         } else if status.is_server_error() {
             ("server_error", "server failed to process request")
@@ -1086,7 +1098,7 @@ async fn observe_request(
         } else {
             return response;
         };
-        center.log_event(&owner, kind, &method, route, status, detail);
+        record_log(center, owner, kind, &method, route, status, detail).await;
     }
     response
 }
@@ -1094,16 +1106,23 @@ async fn observe_request(
 async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>) -> Api<Login> {
     let email = body.email.trim().to_ascii_lowercase();
     let result = login_inner(Arc::clone(&center), email.clone(), body).await;
-    if let Err(Failure(status)) = &result
-        && let Some(owner) = center.owner_for_email(&email)
-    {
-        let detail = match *status {
-            StatusCode::UNAUTHORIZED => "invalid credentials",
-            StatusCode::TOO_MANY_REQUESTS => "rate limited",
-            StatusCode::BAD_REQUEST => "invalid login request",
-            _ => "login failed",
-        };
-        center.log_event(&owner, "auth_error", "POST", "auth.login", *status, detail);
+    if let Err(Failure(status)) = &result {
+        let center = Arc::clone(&center);
+        let email = email.clone();
+        let status = *status;
+        let _ = tokio::task::spawn_blocking(move || {
+            let Some(owner) = center.owner_for_email(&email) else {
+                return;
+            };
+            let detail = match status {
+                StatusCode::UNAUTHORIZED => "invalid credentials",
+                StatusCode::TOO_MANY_REQUESTS => "rate limited",
+                StatusCode::BAD_REQUEST => "invalid login request",
+                _ => "login failed",
+            };
+            center.log_event(&owner, "auth_error", "POST", "auth.login", status, detail);
+        })
+        .await;
     }
     result
 }
@@ -1190,36 +1209,27 @@ async fn refresh(
     Json(body): Json<RefreshRequest>,
 ) -> Api<Refreshed> {
     let token = body.refresh_token;
-    let owner = center.refresh_owner(&token)?;
-    let result = blocking({
-        let center = Arc::clone(&center);
-        let owner = owner.clone();
-        move || {
-            if let Some(owner) = owner {
+    blocking(move || {
+        let owner = center.refresh_owner(&token)?;
+        let result = (|| {
+            if let Some(owner) = &owner {
                 center.limit(format!("refresh:{owner}"), 10)?;
             }
             Ok(Json(center.refresh_at(&token, unix_time())?))
+        })();
+        if let Err(Failure(status)) = &result
+            && let Some(owner) = &owner
+        {
+            let detail = match *status {
+                StatusCode::TOO_MANY_REQUESTS => "refresh rate limited",
+                StatusCode::UNAUTHORIZED => "refresh token rejected",
+                _ => "refresh failed",
+            };
+            center.log_event(owner, "auth_error", "POST", "auth.refresh", *status, detail);
         }
+        result
     })
-    .await;
-    if let Err(Failure(status)) = &result
-        && let Some(owner) = owner
-    {
-        let detail = match *status {
-            StatusCode::TOO_MANY_REQUESTS => "refresh rate limited",
-            StatusCode::UNAUTHORIZED => "refresh token rejected",
-            _ => "refresh failed",
-        };
-        center.log_event(
-            &owner,
-            "auth_error",
-            "POST",
-            "auth.refresh",
-            *status,
-            detail,
-        );
-    }
-    result
+    .await
 }
 
 async fn register(
@@ -2216,7 +2226,7 @@ mod refresh_tests {
             db.execute(
                 "INSERT INTO account_logs(owner,at,kind,method,route,status,detail)
                  VALUES(?1,?2,'timeout','GET','auth.me',408,'fresh')",
-                params![owner, now - LOG_RETENTION_SECS + 10],
+                params![owner, now - 3600],
             )
             .unwrap();
         }

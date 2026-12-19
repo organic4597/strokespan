@@ -584,20 +584,26 @@ async function loadAdmin() {
   }
 }
 
-const logLabels = { auth_error: '인증 오류', request_error: '요청 오류', rate_limited: '요청 제한', server_error: '서버 오류', slow_request: '지연 응답', timeout: '시간 초과' };
+const logLabels = { auth_error: '인증 오류', request_error: '요청 오류', rate_limited: '요청 제한', server_error: '서버 오류', slow_request: '지연 응답' };
 async function loadLogs(user) {
   const msg = document.getElementById('adm-msg');
   document.getElementById('log-title').textContent = user.email + ' · 최근 오류 로그';
   const body = document.getElementById('adm-logs');
   body.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">불러오는 중…</td></tr>';
-  const res = await fetch('/v1/admin/logs?account=' + encodeURIComponent(user.id), { headers: authHeaders });
-  if (!res.ok) {
+  let res;
+  try {
+    res = await fetch('/v1/admin/logs?account=' + encodeURIComponent(user.id), { headers: authHeaders });
+  } catch (_) {
+    res = null;
+  }
+  if (!res || !res.ok) {
     msg.textContent = '계정 로그를 불러오지 못했습니다.';
     msg.className = 'msg err';
     body.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">기록을 표시할 수 없습니다.</td></tr>';
     return;
   }
-  const logs = await res.json();
+  let logs;
+  try { logs = await res.json(); } catch (_) { logs = []; }
   if (!logs.length) {
     body.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">최근 3일간 기록된 오류가 없습니다.</td></tr>';
     return;
