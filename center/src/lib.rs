@@ -7,6 +7,7 @@ use std::{
     net::Ipv4Addr,
     path::Path,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -14,7 +15,9 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_ha
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path as UrlPath, State},
+    extract::{Query, Request},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
@@ -26,6 +29,11 @@ use ring::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+
+const LOG_RETENTION_SECS: u64 = 3 * 24 * 60 * 60;
+const LOG_LIMIT_PER_ACCOUNT: usize = 1000;
+const SLOW_REQUEST_MS: u64 = 3000;
+const REQUEST_TIMEOUT_SECS: u64 = 20;
 
 pub struct Center {
     db: Mutex<Connection>,
@@ -209,7 +217,19 @@ impl Center {
                 user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
                 expires_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS account_logs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                at INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                method TEXT NOT NULL,
+                route TEXT NOT NULL,
+                status INTEGER NOT NULL,
+                detail TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS account_logs_owner_at ON account_logs(owner, at DESC);
             DELETE FROM refresh_grace WHERE hash NOT IN (SELECT hash FROM refresh);")?;
+        prune_logs(&db, unix_time())?;
         Ok(Arc::new(Self {
             db: Mutex::new(db),
             authority: Authority::from_pkcs8(key)?,
@@ -315,7 +335,7 @@ impl Center {
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new()
+        let routes = Router::new()
             .route("/healthz", get(|| async { "ok" }))
             .route("/v1/auth/signup", post(signup))
             .route("/v1/auth/login", post(login))
@@ -330,6 +350,7 @@ impl Center {
             .route("/v1/auth/browser/approve", post(oauth::browser_approve))
             .route("/v1/auth/browser/exchange", post(oauth::browser_exchange))
             .route("/v1/admin/overview", get(admin_overview))
+            .route("/v1/admin/logs", get(admin_logs))
             .route("/v1/admin/users/{id}/role", post(admin_set_role))
             .route("/v1/admin/users/{id}", delete(admin_delete_user))
             .route("/v1/admin/devices/{id}", delete(admin_delete_device))
@@ -342,7 +363,93 @@ impl Center {
             .layer(DefaultBodyLimit::max(8192))
             .with_state(Arc::clone(self))
             .merge(web_auth::router())
-            .merge(releases::router(self.releases.clone()))
+            .merge(releases::router(self.releases.clone()));
+        routes.layer(middleware::from_fn_with_state(
+            Arc::clone(self),
+            observe_request,
+        ))
+    }
+
+    /// Remove expired per-account diagnostics. Called at startup, hourly, and on writes.
+    pub fn prune_account_logs(&self) -> Result<usize> {
+        let db = self
+            .connection()
+            .map_err(|_| anyhow::anyhow!("database lock"))?;
+        Ok(prune_logs(&db, unix_time())?)
+    }
+
+    fn owner_from_headers(&self, headers: &HeaderMap) -> Option<String> {
+        let token = bearer(headers)?;
+        let db = self.db.lock().ok()?;
+        let hash = hash(token);
+        db.query_row("SELECT owner FROM logins WHERE hash=?1", [&hash], |r| {
+            r.get(0)
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .or_else(|| {
+            db.query_row(
+                "SELECT h.owner FROM host_state s JOIN hosts h ON h.id=s.host_id
+                     WHERE s.host_token_hash=?1",
+                [&hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+    }
+
+    fn owner_for_email(&self, email: &str) -> Option<String> {
+        self.db
+            .lock()
+            .ok()?
+            .query_row("SELECT id FROM users WHERE email=?1", [email], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn log_event(
+        &self,
+        owner: &str,
+        kind: &str,
+        method: &str,
+        route: &str,
+        status: StatusCode,
+        detail: &str,
+    ) {
+        let Ok(db) = self.db.lock() else { return };
+        let result: rusqlite::Result<()> = (|| {
+            let now = unix_time();
+            prune_logs(&db, now)?;
+            let tx = db.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO account_logs(owner,at,kind,method,route,status,detail)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    owner,
+                    now,
+                    kind,
+                    method,
+                    route,
+                    i64::from(status.as_u16()),
+                    detail
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM account_logs WHERE owner=?1 AND id NOT IN (
+                     SELECT id FROM account_logs WHERE owner=?1 ORDER BY id DESC LIMIT ?2
+                 )",
+                params![owner, LOG_LIMIT_PER_ACCOUNT as i64],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            eprintln!("center: account log write failed: {err}");
+        }
     }
 
     fn limit(&self, key: String, max: u32) -> std::result::Result<(), Failure> {
@@ -852,9 +959,157 @@ async fn admin_delete_device(
     .await
 }
 
+#[derive(Deserialize)]
+struct AccountLogQuery {
+    account: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct AccountLog {
+    account: String,
+    at: u64,
+    kind: String,
+    method: String,
+    route: String,
+    status: u16,
+    detail: String,
+}
+
+async fn admin_logs(
+    State(center): State<Arc<Center>>,
+    headers: HeaderMap,
+    Query(query): Query<AccountLogQuery>,
+) -> Api<Vec<AccountLog>> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 200) as i64;
+    let account = query.account.filter(|value| !value.is_empty());
+    blocking(move || {
+        let owner = center.owner(&headers)?;
+        let db = center.connection()?;
+        if !is_admin_id(&db, &owner)? {
+            return Err(Failure(StatusCode::FORBIDDEN));
+        }
+        prune_logs(&db, unix_time())?;
+        let mut statement = db.prepare(
+            "SELECT u.email, l.at, l.kind, l.method, l.route, l.status, l.detail
+             FROM account_logs l JOIN users u ON u.id=l.owner
+             WHERE (?1 IS NULL OR l.owner=?1)
+             ORDER BY l.id DESC LIMIT ?2",
+        )?;
+        let logs = statement
+            .query_map(params![account, limit], |row| {
+                Ok(AccountLog {
+                    account: row.get(0)?,
+                    at: row.get(1)?,
+                    kind: row.get(2)?,
+                    method: row.get(3)?,
+                    route: row.get(4)?,
+                    status: row.get(5)?,
+                    detail: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Json(logs))
+    })
+    .await
+}
+
+fn route_label(path: &str) -> &'static str {
+    match path {
+        "/v1/auth/signup" => "auth.signup",
+        "/v1/auth/login" => "auth.login",
+        "/v1/auth/logout" => "auth.logout",
+        "/v1/auth/refresh" => "auth.refresh",
+        "/v1/auth/me" => "auth.me",
+        "/v1/auth/password" => "auth.password",
+        "/v1/auth/google/callback" => "auth.google_callback",
+        "/v1/auth/browser/start" => "auth.browser_start",
+        "/v1/auth/browser/approve" => "auth.browser_approve",
+        "/v1/auth/browser/exchange" => "auth.browser_exchange",
+        "/v1/devices" => "devices",
+        "/v1/pairing/redeem" => "pairing.redeem",
+        "/v1/admin/overview" => "admin.overview",
+        "/v1/admin/logs" => "admin.logs",
+        "/v1/sessions" => "session.grant",
+        "/v1/releases" => "releases",
+        _ if path.starts_with("/v1/devices/") && path.ends_with("/heartbeat") => {
+            "devices.heartbeat"
+        }
+        _ if path.starts_with("/v1/devices/") && path.ends_with("/approval") => "devices.approval",
+        _ if path.starts_with("/v1/devices/") => "devices.item",
+        _ if path.starts_with("/v1/sessions/") => "session.grant",
+        _ if path.starts_with("/v1/admin/users/") => "admin.users",
+        _ if path.starts_with("/v1/admin/devices/") => "admin.devices",
+        _ => "other",
+    }
+}
+
+/// Records failed, slow, and timed-out requests. Only fixed route labels and
+/// short status descriptions are stored; credentials and payloads are dropped.
+async fn observe_request(
+    State(center): State<Arc<Center>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let method = request.method().as_str().to_owned();
+    let route = route_label(request.uri().path());
+    let owner = center.owner_from_headers(request.headers());
+    let started = Instant::now();
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
+        next.run(request),
+    )
+    .await;
+    let (response, timed_out) = match timed_out {
+        Ok(response) => (response, false),
+        Err(_) => (
+            (StatusCode::REQUEST_TIMEOUT, "Request timed out.").into_response(),
+            true,
+        ),
+    };
+    let elapsed = started.elapsed().as_millis() as u64;
+    if let Some(owner) = owner {
+        let status = response.status();
+        let (kind, detail) = if timed_out {
+            ("timeout", "request timed out")
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
+            ("rate_limited", "rate limit exceeded")
+        } else if status.is_server_error() {
+            ("server_error", "server failed to process request")
+        } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            ("auth_error", "authorization rejected")
+        } else if status.is_client_error() {
+            ("request_error", "request rejected")
+        } else if elapsed >= SLOW_REQUEST_MS {
+            ("slow_request", "slow response")
+        } else {
+            return response;
+        };
+        center.log_event(&owner, kind, &method, route, status, detail);
+    }
+    response
+}
+
 async fn login(State(center): State<Arc<Center>>, Json(body): Json<Credentials>) -> Api<Login> {
-    center.limit("all-logins".into(), 30)?;
     let email = body.email.trim().to_ascii_lowercase();
+    let result = login_inner(Arc::clone(&center), email.clone(), body).await;
+    if let Err(Failure(status)) = &result
+        && let Some(owner) = center.owner_for_email(&email)
+    {
+        let detail = match *status {
+            StatusCode::UNAUTHORIZED => "invalid credentials",
+            StatusCode::TOO_MANY_REQUESTS => "rate limited",
+            StatusCode::BAD_REQUEST => "invalid login request",
+            _ => "login failed",
+        };
+        center.log_event(&owner, "auth_error", "POST", "auth.login", *status, detail);
+    }
+    result
+}
+
+async fn login_inner(center: Arc<Center>, email: String, body: Credentials) -> Api<Login> {
+    center.limit("all-logins".into(), 30)?;
     if email.len() > 254 || body.password.len() > 1024 {
         return Err(Failure(StatusCode::BAD_REQUEST));
     }
@@ -934,14 +1189,37 @@ async fn refresh(
     State(center): State<Arc<Center>>,
     Json(body): Json<RefreshRequest>,
 ) -> Api<Refreshed> {
-    blocking(move || {
-        let owner = center.refresh_owner(&body.refresh_token)?;
-        if let Some(owner) = owner {
-            center.limit(format!("refresh:{owner}"), 10)?;
+    let token = body.refresh_token;
+    let owner = center.refresh_owner(&token)?;
+    let result = blocking({
+        let center = Arc::clone(&center);
+        let owner = owner.clone();
+        move || {
+            if let Some(owner) = owner {
+                center.limit(format!("refresh:{owner}"), 10)?;
+            }
+            Ok(Json(center.refresh_at(&token, unix_time())?))
         }
-        Ok(Json(center.refresh_at(&body.refresh_token, unix_time())?))
     })
-    .await
+    .await;
+    if let Err(Failure(status)) = &result
+        && let Some(owner) = owner
+    {
+        let detail = match *status {
+            StatusCode::TOO_MANY_REQUESTS => "refresh rate limited",
+            StatusCode::UNAUTHORIZED => "refresh token rejected",
+            _ => "refresh failed",
+        };
+        center.log_event(
+            &owner,
+            "auth_error",
+            "POST",
+            "auth.refresh",
+            *status,
+            detail,
+        );
+    }
+    result
 }
 
 async fn register(
@@ -1408,6 +1686,11 @@ pub(crate) fn internal(category: &'static str) -> Failure {
     );
     Failure(StatusCode::INTERNAL_SERVER_ERROR)
 }
+fn prune_logs(db: &Connection, now: u64) -> rusqlite::Result<usize> {
+    let cutoff = now.saturating_sub(LOG_RETENTION_SECS);
+    db.execute("DELETE FROM account_logs WHERE at<=?1", [cutoff])
+}
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("Authorization")?
@@ -1911,6 +2194,59 @@ mod refresh_tests {
             .query_row("SELECT COUNT(*) FROM refresh_grace", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn account_logs_expire_after_three_days_and_stay_bounded() {
+        let center =
+            Center::open(Path::new(":memory:"), &Authority::generate_pkcs8().unwrap()).unwrap();
+        center
+            .add_user("logs@example.com", "original-password")
+            .unwrap();
+        let owner = center.owner_for_email("logs@example.com").unwrap();
+        let now = unix_time();
+        {
+            let db = center.connection().unwrap();
+            db.execute(
+                "INSERT INTO account_logs(owner,at,kind,method,route,status,detail)
+                 VALUES(?1,?2,'auth_error','POST','auth.login',401,'old')",
+                params![owner, now - LOG_RETENTION_SECS - 1],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO account_logs(owner,at,kind,method,route,status,detail)
+                 VALUES(?1,?2,'timeout','GET','auth.me',408,'fresh')",
+                params![owner, now - LOG_RETENTION_SECS + 10],
+            )
+            .unwrap();
+        }
+        assert_eq!(center.prune_account_logs().unwrap(), 1);
+        for _ in 0..LOG_LIMIT_PER_ACCOUNT + 25 {
+            center.log_event(
+                &owner,
+                "request_error",
+                "POST",
+                "auth.login",
+                StatusCode::BAD_REQUEST,
+                "request rejected",
+            );
+        }
+        let db = center.connection().unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM account_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count as usize, LOG_LIMIT_PER_ACCOUNT);
+        let (kind, detail): (String, String) = db
+            .query_row(
+                "SELECT kind,detail FROM account_logs ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (kind.as_str(), detail.as_str()),
+            ("request_error", "request rejected")
+        );
     }
 
     #[test]

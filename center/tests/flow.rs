@@ -1939,3 +1939,63 @@ async fn browser_device_auth_and_providers_flow() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn account_logs_record_failures_for_admins_without_credentials() {
+    let fixture = AdminFixture::new();
+    let center = &fixture.center;
+    center.set_admin("operator01", true).unwrap();
+    let admin = login_token(center, "operator01", "original-password").await;
+    let (status, _) = call(
+        center,
+        "POST",
+        "/v1/auth/login",
+        None,
+        json!({"email":"operator01","password":"wrong-password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        center,
+        "POST",
+        "/v1/auth/password",
+        Some(&admin),
+        json!({"current_password":"wrong-password","new_password":"new-password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, logs) = call(
+        center,
+        "GET",
+        "/v1/admin/logs?account=missing",
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(logs, json!([]));
+    let (status, me) = call(center, "GET", "/v1/auth/me", Some(&admin), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let owner = me["id"].as_str().unwrap();
+    let (status, logs) = call(
+        center,
+        "GET",
+        &format!("/v1/admin/logs?account={owner}"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let logs = logs.as_array().unwrap();
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0]["detail"], "authorization rejected");
+    assert_eq!(logs[0]["route"], "auth.password");
+    assert_eq!(logs[0]["status"], 401);
+    assert_eq!(logs[1]["detail"], "invalid credentials");
+    assert_eq!(logs[1]["route"], "auth.login");
+    let text = serde_json::to_string(&logs).unwrap();
+    assert!(!text.contains("wrong-password") && !text.contains(&admin));
+    let other = login_token(center, "other02", "other-password").await;
+    let (status, _) = call(center, "GET", "/v1/admin/logs", Some(&other), json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
