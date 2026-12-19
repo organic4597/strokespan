@@ -62,7 +62,7 @@ New-Item -ItemType Directory -Force -Path $Output | Out-Null
     --name PencilDisplay `
     --bundle-id dev.pencildisplay.ios `
     --developer 'Pencil Display' `
-    --version 0.7.1 --build-number 44 `
+    --version 0.7.1 --build-number 45 `
     --min-ios 16.0 `
     --device ipad `
     --framework SwiftUI --framework UIKit --framework Foundation --framework Combine `

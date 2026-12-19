@@ -113,7 +113,7 @@ final class DisplayConnection: ObservableObject {
 
     @Published private(set) var virtualPen = false
     let microphone = Microphone()
-    private var registeredHost: String?
+    private(set) var registeredHost: String?
     private let defaults = UserDefaults.standard
     private var session: URLSession?
     private var socket: URLSessionWebSocketTask?

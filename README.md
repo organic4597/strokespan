@@ -10,7 +10,7 @@ iPad에서 PC 화면을 저지연으로 보고 Apple Pencil로 그리며 양방�
 
 > **v0.7.1 정식 릴리스** · Write 필기 모드와 별개로 Mouse/Pen/Smart 입력 모드에서 Apple Pencil로 PC를 조작할 수 있습니다. Write에서는 기존 PencilKit 도구 팔레트로 라이브 PC 화면에 쓰고 선택한 모니터의 투명 오버레이로 실시간 미러링합니다. Apple Silicon과 macOS 13 이상의 네이티브 GUI도 포함합니다. [설치, 권한 및 연결 안내](docs/MACOS-GUI.md)를 확인하세요.
 
-## 주요 기능 (`v0.7.1` · `iPad 0.7.1 (44)`)
+## 주요 기능 (`v0.7.1` · `iPad 0.7.1 (45)`)
 
 - **하드웨어 H.264 / HEVC 스트리밍 (`VID1`)**: Windows D3D11 + Media Foundation(NVENC/QSV/AMF), macOS ScreenCaptureKit + VideoToolbox, iPadOS VideoToolbox 하드웨어 가속을 지원하며, 미지원 환경이나 오류 시 **DXGI + 4스레드 병렬 JPEG**로 자동 복귀합니다.
 - **무드라이버 단일 실행**: 별도 커널 드라이버나 테스트 서명 없이 Windows 단일 실행 파일(`pencil-display.exe`)만으로 동작합니다.
@@ -50,7 +50,7 @@ USB와 Wi-Fi의 승인 코드는 입력 방향이 반대입니다. USB에는 로
 |---|---|---|
 | Windows x64 | `strokespan-windows-x64.zip` | 압축 해제 후 `pencil-display.exe` 실행. 하드웨어 H.264/HEVC + DXGI 병렬 JPEG, 트레이, 모니터 선택, 필기 모드 투명 오버레이, PC 오디오 미러링, VB-CABLE 마이크 연동 |
 | macOS Apple Silicon | `strokespan-macos-arm64.dmg` | 네이티브 연결 창·메뉴 막대, ScreenCaptureKit + VideoToolbox 및 CLI 호스트. 화면 기록·손쉬운 사용 권한 필요 |
-| iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | `0.7.1 (44)`, TrollStore 호환 환경용 임시 서명 (일반 App Store 설치 파일 아님) |
+| iPadOS 16 이상 | `StrokeSpan-iPad.ipa` | `0.7.1 (45)`, TrollStore 호환 환경용 임시 서명 (일반 App Store 설치 파일 아님) |
 | Linux x64 | `strokespan-center-linux-x64.tar.gz` | 계정·장치·다운로드 센터를 직접 운영할 때만 필요 |
 
 ## 그리기와 주석
