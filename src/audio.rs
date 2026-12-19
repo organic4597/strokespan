@@ -90,6 +90,29 @@ pub fn spawn_loopback_capture(tx: broadcast::Sender<Bytes>) -> Option<AudioCaptu
     })
 }
 
+#[cfg(any(windows, test))]
+fn loopback_packet(rate: u32, channels: u16, samples: &mut [i16]) -> Bytes {
+    if channels <= 2 {
+        return encode_pcm16_packet(rate, channels, samples);
+    }
+    // WASAPI surround: keep front stereo and mix the other channels into both sides.
+    let stride = usize::from(channels);
+    let frames = samples.len() / stride;
+    for i in 0..frames {
+        let frame = &samples[i * stride..(i + 1) * stride];
+        let mix = frame[2..].iter().map(|&v| i32::from(v)).sum::<i32>() / (stride - 2) as i32;
+        let pair = [frame[0], frame[1]].map(|v| ((i32::from(v) + mix) / 2) as i16);
+        samples[i * 2..i * 2 + 2].copy_from_slice(&pair);
+    }
+    encode_pcm16_packet(rate, 2, &samples[..frames * 2])
+}
+
+#[test]
+fn surround_loopback_preserves_center_and_stereo() {
+    let packet = loopback_packet(48000, 6, &mut [100, -100, 800, 0, 0, 0, 200, 0, 0, 0, 0, 0]);
+    assert_eq!(packet, encode_pcm16_packet(48000, 2, &[150, 50, 100, 0]));
+}
+
 #[cfg(windows)]
 fn run_wasapi_loopback(tx: broadcast::Sender<Bytes>, stop_rx: std::sync::mpsc::Receiver<()>) {
     use cpal::SampleFormat;
@@ -133,7 +156,7 @@ fn run_wasapi_loopback(tx: broadcast::Sender<Bytes>, stop_rx: std::sync::mpsc::R
                                 silent_chunks = 0;
                             }
                             if silent_chunks <= 25 {
-                                let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
+                                let pkt = loopback_packet(sample_rate, channels, &mut acc);
                                 let _ = tx.send(pkt);
                             }
                             acc.clear();
@@ -160,7 +183,7 @@ fn run_wasapi_loopback(tx: broadcast::Sender<Bytes>, stop_rx: std::sync::mpsc::R
                                 silent_chunks = 0;
                             }
                             if silent_chunks <= 25 {
-                                let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
+                                let pkt = loopback_packet(sample_rate, channels, &mut acc);
                                 let _ = tx.send(pkt);
                             }
                             acc.clear();
@@ -179,7 +202,7 @@ fn run_wasapi_loopback(tx: broadcast::Sender<Bytes>, stop_rx: std::sync::mpsc::R
                     for &s in data {
                         acc.push((i32::from(s) - 32768) as i16);
                         if acc.len() >= chunk_samples {
-                            let pkt = encode_pcm16_packet(sample_rate, channels, &acc);
+                            let pkt = loopback_packet(sample_rate, channels, &mut acc);
                             let _ = tx.send(pkt);
                             acc.clear();
                         }

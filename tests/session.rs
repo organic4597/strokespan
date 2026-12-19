@@ -875,11 +875,17 @@ async fn exercise_lane(opus: bool) {
         sender.send(pcm.clone()).unwrap();
         assert!(next_binary_frame(&mut audio).await.starts_with(b"AUD2"));
         audio.close(None).await.unwrap();
+        let mut resumed = false;
         timeout(TEST_TIMEOUT, async {
             loop {
                 sender.send(pcm.clone()).unwrap();
                 let frame = next_binary_frame(&mut video).await;
+                if frame == b"PCM1" {
+                    resumed = true;
+                    continue;
+                }
                 if frame == pcm {
+                    assert!(resumed);
                     break;
                 }
                 assert_valid_jpeg(&frame);

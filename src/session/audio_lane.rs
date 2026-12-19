@@ -75,7 +75,6 @@ pub(super) async fn stream(
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.tick().await;
     let mut last_reply = Instant::now();
-    active.send_replace(true);
     let mut message = Message::Binary(Bytes::from_static(b"AOK1"));
     loop {
         if !matches!(
@@ -83,6 +82,10 @@ pub(super) async fn stream(
             Ok(Ok(()))
         ) {
             break;
+        }
+        if !*active.borrow() {
+            packets = audio.resubscribe();
+            active.send_replace(true);
         }
         message = tokio::select! {
             packet=crate::audio::next_audio(&mut packets,&mut dropped) => {
@@ -99,6 +102,8 @@ pub(super) async fn stream(
             }
         };
     }
-    active.send_replace(false);
+    if *active.borrow() {
+        active.send_replace(false);
+    }
     eprintln!("audio lane ended; returning to PCM (skipped={dropped})");
 }

@@ -9,6 +9,13 @@ struct StreamPolicyChecks {
 
     @MainActor
     static func main() async {
+        var route = AudioRoute()
+        precondition(route.accept(dedicated: false))
+        precondition(route.accept(dedicated: true))
+        precondition(!route.accept(dedicated: false))
+        route.resumePCM()
+        precondition(!route.accept(dedicated: true))
+        precondition(route.accept(dedicated: false))
         for click: PenSample.Click? in [nil, .smart] {
             var queue = PenQueue(capacity: 4)
             precondition(queue.enqueue(sample(0, .down, click)))

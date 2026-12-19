@@ -190,7 +190,7 @@ impl Control {
                 && level > 0
                 && !waiting
             {
-                let delay = if bitrate_failed { 20 } else { level };
+                let delay = if bitrate_failed { 40 } else { 20 + level };
                 if let Some(remaining) =
                     (interval * u32::from(delay) / 20).checked_sub(sent.elapsed())
                 {

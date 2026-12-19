@@ -80,12 +80,14 @@ final class AudioMirrorPlayer {
     private var isMuted = false
     private var volume: Float = 1.0
     private var audioQueue = AudioQueuePolicy()
+    private var route = AudioRoute()
     private var wifiSession: UUID?
     private var opusDecoder: AVAudioConverter?
     private var requestedPCM = false
 
     func beginWiFi(_ id: UUID) {
         queue.async {
+            self.route = AudioRoute()
             self.wifiSession = id
             self.requestedPCM = false
             self.opusDecoder = nil
@@ -112,10 +114,19 @@ final class AudioMirrorPlayer {
         }
     }
 
-    func enqueue(packet: Data, session: UUID? = nil) {
+    func resumePCM(session: UUID) {
+        queue.async {
+            if self.wifiSession == session { self.route.resumePCM() }
+        }
+    }
+
+    func enqueue(packet: Data, session: UUID? = nil, dedicated: Bool = false) {
         guard Self.isAudioPacket(packet) else { return }
         queue.async {
-            guard self.isEnabled, session == nil || session == self.wifiSession else { return }
+            if let session {
+                guard session == self.wifiSession, self.route.accept(dedicated: dedicated) else { return }
+            }
+            guard self.isEnabled else { return }
             guard let header = AudioPacketHeader(packet) else {
                 if packet.starts(with: "AUD2".utf8) { self.requirePCM(session) }
                 return

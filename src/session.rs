@@ -826,8 +826,9 @@ async fn stream_until(
                     biased;
                     Ok(()) = quality.changed()=>{budget.set_adaptive(*quality.borrow_and_update());continue;}
                     Ok(()) = split_audio.changed() => {
-                        if !*split_audio.borrow_and_update() { audio_rx = audio_rx.resubscribe(); }
-                        continue;
+                        if *split_audio.borrow_and_update() { continue; }
+                        audio_rx = audio_rx.resubscribe();
+                        Message::Binary(Bytes::from_static(b"PCM1"))
                     }
                     Some(audio_pkt) = crate::audio::next_audio(&mut audio_rx, &mut skipped_audio), if !*split_audio.borrow() => Message::Binary(audio_pkt),
                     Some(packet)=compressed.recv()=>{

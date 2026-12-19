@@ -248,6 +248,22 @@ final class LatestFrameDecoder<Output: Sendable> {
     }
 }
 
+// PCM1 follows any old inline audio on the ordered video socket.
+struct AudioRoute {
+    private var split = false
+    private var resumed = false
+
+    mutating func accept(dedicated: Bool) -> Bool {
+        if dedicated && !resumed { split = true }
+        return dedicated == split
+    }
+
+    mutating func resumePCM() {
+        resumed = true
+        split = false
+    }
+}
+
 struct AudioPacketHeader {
     static let size = 12
     let sampleRate: Double

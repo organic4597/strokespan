@@ -284,6 +284,8 @@ final class DisplayConnection: ObservableObject {
                         await self?.openAudio(ticket: data.dropFirst(4), endpoint: pairing.endpoint, playback: playback)
                     } else if data.count == 4 && (data == Data("POK1".utf8) || data == Data("MOK1".utf8) || data == Data("QOK1".utf8)) {
                         await self?.acknowledge(data, on: socket, micID: micID)
+                    } else if data.count == 4 && data == Data("PCM1".utf8) {
+                        AudioMirrorPlayer.shared.resumePCM(session: playback)
                     } else if AudioMirrorPlayer.isAudioPacket(data) {
                         AudioMirrorPlayer.shared.enqueue(packet: data, session: playback)
                     } else {
@@ -355,7 +357,7 @@ final class DisplayConnection: ObservableObject {
                     guard !Task.isCancelled, case let .data(data) = message else { return }
                     if data == Data("AOK1".utf8) { continue }
                     guard AudioMirrorPlayer.isAudioPacket(data) else { return }
-                    AudioMirrorPlayer.shared.enqueue(packet: data, session: playback)
+                    AudioMirrorPlayer.shared.enqueue(packet: data, session: playback, dedicated: true)
                 }
             } catch {
                 // The host resumes PCM over the main socket when this connection closes.
